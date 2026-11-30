@@ -68,6 +68,30 @@ def principal_from_header(store, header: str) -> Principal:
 RANK = {"none": 0, "viewer": 1, "member": 2, "admin": 3, "owner": 4}
 
 
+def effective_role(tx, user: dict, project_id: str) -> str:
+    if user["role"] == "owner":
+        return "owner"
+    grant = tx.get("project_permissions", {"project_id": project_id, "user_id": user["id"]})
+    return grant["role"] if grant is not None else user["role"]
+
+
+def require_project_role(tx, principal: Principal, project_id: str, minimum: str) -> None:
+    """Raise unless the principal may act at `minimum` level in the project.
+
+    Agents pass only for minimum == "viewer": agents read everything (D13)
+    and get their write rights from their agent role, checked by the caller.
+    """
+    if principal.kind == "agent":
+        if minimum != "viewer":
+            raise ApiError("forbidden", "Agents cannot do this.")
+        return
+    role = effective_role(tx, principal.row, project_id)
+    if RANK[role] < RANK["viewer"]:
+        raise ApiError("not_found", "No such resource.")   # hidden project (D16)
+    if RANK[role] < RANK[minimum]:
+        raise ApiError("forbidden", f"This needs the role {minimum} in the project.")
+
+
 def require_global_role(principal: Principal, minimum: str) -> None:
     if principal.kind != "user" or RANK[principal.row["role"]] < RANK[minimum]:
         raise ApiError("forbidden", f"This needs the global role {minimum}.")

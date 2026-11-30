@@ -44,7 +44,7 @@ def _check_agent_row(tx, row: dict) -> None:
     fields = []
     if row["role"] == "worker" and row["endpoint_id"] is None:
         fields.append(("endpoint_id", "required when the role is worker"))
-    if row["role"] == "worker" and row["model"] is None and row["endpoint_id"] is not None:
+    if row["role"] == "worker" and row["model"] is None:
         fields.append(("model", "required when the role is worker"))
     if row["endpoint_id"] is not None and tx.get("model_endpoints", {"id": row["endpoint_id"]}) is None:
         fields.append(("endpoint_id", "no such endpoint"))

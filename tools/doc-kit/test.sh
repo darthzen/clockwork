@@ -12,6 +12,20 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 TMP="$(mktemp -d)"
+
+# sed_in <script> <file> — sed in place, on GNU and BSD sed alike
+# (`sed -i` takes a backup suffix on BSD and none on GNU).
+sed_in() {
+  local script="$1" file="$2" tmp="$2.sed-tmp"
+  sed -e "$script" "$file" > "$tmp" && mv "$tmp" "$file"
+}
+
+# insert_line <line-number> <text> <file> — put text before a line
+# (one-line `sed Ni text` is GNU-only).
+insert_line() {
+  local at="$1" text="$2" file="$3" tmp="$3.ins-tmp"
+  awk -v at="$at" -v text="$text" 'NR == at { print text } { print }' "$file" > "$tmp" && mv "$tmp" "$file"
+}
 trap 'rm -rf "$TMP"' EXIT
 
 pass=0
@@ -58,11 +72,11 @@ expect_fail() {
 }
 
 make_sample
-sed -i '2i ## 1. One' "$TMP/PLAN.md"
+insert_line 2 '## 1. One' "$TMP/PLAN.md"
 expect_fail "duplicate heading"
 
 make_sample
-sed -i '3i ## 1. One' "$TMP/PLAN.md"
+insert_line 3 '## 1. One' "$TMP/PLAN.md"
 expect_fail "heading appears twice"
 
 make_sample
@@ -73,26 +87,26 @@ printf '## 2. Two\n' > "$TMP/spec/02-two.md"
 expect_fail "empty section"
 
 make_sample
-sed -i 's/D1//g' "$TMP/PLAN.md"
-sed -i 's/D1//g' "$TMP/spec/01-one.md"
+sed_in 's/D1//g' "$TMP/PLAN.md"
+sed_in 's/D1//g' "$TMP/spec/01-one.md"
 expect_fail "missing decision citation"
 
 make_sample
-sed -i 's/Body one, decided per D1./Body one, decided per D1 (B1)./' "$TMP/spec/01-one.md"
+sed_in 's/Body one, decided per D1./Body one, decided per D1 (B1)./' "$TMP/spec/01-one.md"
 bash "$SCRIPT_DIR/build.sh" "$TMP" "$TMP/PLAN.md"
 expect_fail "leftover review tag"
 
 make_sample
-sed -i 's/Body two, decided per D2./Body two, decided per D2 (C3)./' "$TMP/spec/02-two.md"
+sed_in 's/Body two, decided per D2./Body two, decided per D2 (C3)./' "$TMP/spec/02-two.md"
 bash "$SCRIPT_DIR/build.sh" "$TMP" "$TMP/PLAN.md"
 expect_fail "leftover review tag (bare id in parens)"
 
 make_sample
-sed -i 's/decisions=D1 D2/decisions=D1 D2 D3/' "$TMP/doc-kit.config"
+sed_in 's/decisions=D1 D2/decisions=D1 D2 D3/' "$TMP/doc-kit.config"
 expect_fail "decision never cited"
 
 make_sample
-sed -i 's/Body one, decided per D1./Body one, decided per D1. TODO rest/' "$TMP/spec/01-one.md"
+sed_in 's/Body one, decided per D1./Body one, decided per D1. TODO rest/' "$TMP/spec/01-one.md"
 bash "$SCRIPT_DIR/build.sh" "$TMP" "$TMP/PLAN.md"
 expect_fail "leftover TODO"
 
@@ -102,7 +116,7 @@ bash "$SCRIPT_DIR/build.sh" "$TMP" "$TMP/PLAN.md"
 expect_fail "odd fence count"
 
 make_sample
-sed -i 's/More body./More body, see 9.9/' "$TMP/spec/01-one.md"
+sed_in 's/More body./More body, see 9.9/' "$TMP/spec/01-one.md"
 bash "$SCRIPT_DIR/build.sh" "$TMP" "$TMP/PLAN.md"
 expect_fail "dangling N.M reference"
 

@@ -31,7 +31,10 @@ fail() { echo "FAIL: $1" >&2; exit 1; }
 [ -f "$DOC" ] || fail "document not found: $DOC"
 
 # required headings: the config lines after sections=, up to the next key
-mapfile -t REQUIRED < <(awk '/^sections=/{f=1; next} f && /^[a-z_]+=/{exit} f' "$CONFIG" | grep -v '^#' | grep -v '^$')
+REQUIRED=()
+while IFS= read -r line; do
+  REQUIRED+=("$line")
+done < <(awk '/^sections=/{f=1; next} f && /^[a-z_]+=/{exit} f' "$CONFIG" | grep -v '^#' | grep -v '^$')
 DECISIONS=$(get decisions)
 REVIEW_IDS=$(get review_ids)
 

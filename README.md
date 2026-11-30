@@ -17,14 +17,14 @@ claims tickets and runs agents over plain HTTP.
 
 ## Status
 
-Specification, no implementation yet. Decisions D1–D18 are fixed. The spec is
+Specification, no implementation yet. Decisions D1–D23 are fixed. The spec is
 written to be implemented one work package at a time by a mid-size local
 model, so it carries the schema, the state machines, reference code and test
 vectors rather than leaving them to the implementer.
 
 ## Where to start reading
 
-- `DECISIONS.md` — the fixed decisions D1–D18 the spec implements.
+- `DECISIONS.md` — the fixed decisions D1–D23 the spec implements.
 - `PLAN.md` — the assembled spec. One file per section lives in `spec/`.
   - Sections 1–2: purpose and the conventions every other section relies on.
   - Sections 3–4: the PostgreSQL schema and the ticket and run state machines.
@@ -65,4 +65,4 @@ matches what the build produces.
 
 ## License
 
-No license file yet — the owner has not chosen one.
+GNU General Public License, version 3 only (SPDX: GPL-3.0-only). See `LICENSE`.

@@ -576,10 +576,28 @@ def test_ac_12_admin_cannot_change_owner(client, new_user):
     member = new_user(role="member")
     clock.set_for_tests(FIXED)
 
-    for values in ({"role": "admin"}, {"is_active": False}, {"password": "owner-new-password"}):
+    for values in ({"role": "admin"}, {"is_active": False}, {"password": "owner-new-password"},
+                   {"display_name": "Renamed"}):
         r = client.patch("/api/v1/users/" + owner["id"], json=values,
                          headers=admin["headers"])
         expect_error(r, 403, "forbidden")
+
+    admin2 = new_user(role="admin")
+    expect_error(client.patch("/api/v1/users/" + owner["id"], json={"display_name": "Renamed"},
+                              headers=admin2["headers"]), 403, "forbidden")
+    r = client.patch("/api/v1/users/" + admin2["id"], json={"display_name": "Renamed"},
+                     headers=admin2["headers"])
+    assert r.status_code == 200
+    no_secrets(r)
+    assert r.json()["display_name"] == "Renamed"
+    member2 = new_user(role="member")
+    expect_error(client.patch("/api/v1/users/" + admin2["id"], json={"display_name": "Renamed"},
+                              headers=member2["headers"]), 403, "forbidden")
+    r = client.patch("/api/v1/users/" + member["id"], json={"display_name": "Renamed"},
+                     headers=admin["headers"])
+    assert r.status_code == 200
+    no_secrets(r)
+    assert r.json()["display_name"] == "Renamed"
     assert login(client, owner["email"], owner["password"]).status_code == 200
 
     expect_error(client.patch("/api/v1/users/" + member["id"],

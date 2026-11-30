@@ -119,3 +119,35 @@ def new_agent(store):
         }
 
     return _make
+
+
+@pytest.fixture
+def new_project(store):
+    """Factory: a project with optional grants, built through the store.
+
+    Call as new_project(key=None, status="active", grants=None).
+    Returns a dict with id and key.
+    """
+    from clockwork import ids
+    from tests.store.conftest import make_project
+
+    counter = 0
+
+    def _make(key=None, status="active", grants=None):
+        nonlocal counter
+        counter += 1
+        key = key or "PRJ{}".format(counter)
+        with store.transaction("system") as tx:
+            project = make_project(tx, key=key)
+            if status != "active":
+                project = tx.update("projects", {"id": project["id"]},
+                                    {"status": status})
+            for user_id, role in (grants or {}).items():
+                tx.insert("project_permissions", {
+                    "project_id": project["id"],
+                    "user_id": user_id,
+                    "role": role,
+                })
+        return {"id": project["id"], "key": project["key"]}
+
+    return _make

@@ -156,6 +156,8 @@ def _may_change(tx, principal, target: dict, role: str | None, is_active: bool |
     if caller_rank < auth.RANK["owner"]:
         if role is not None and role not in ROLES[:3]:
             raise ApiError("forbidden", "An admin can only set a role below admin.")
+        if auth.RANK[target["role"]] >= auth.RANK["admin"]:
+            raise ApiError("forbidden", "An admin cannot change an admin or owner.")
     demotes = (role is not None and role != target["role"]) or (is_active is False)
     if demotes and target["role"] == "owner" and target["is_active"] and tx.count_active_owners() == 1:
         raise ApiError("last_owner", "The last active owner cannot be demoted or deactivated.")

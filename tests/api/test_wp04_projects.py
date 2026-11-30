@@ -167,3 +167,46 @@ def test_ac_14_create_validation(client, new_user):
     invalid({"key": "OK5", "name": "x", "default_min_tier": 5}, ["default_min_tier"])
     invalid({"key": "OK6", "name": "x", "default_max_attempts": 0}, ["default_max_attempts"])
     invalid({"key": "OK7", "name": "x", "default_max_attempts": 21}, ["default_max_attempts"])
+
+
+# --- AC-15: a grant replaces the global role ---------------------------------
+
+
+def test_ac_15_grant_upwards_allows(client, new_user, new_project):
+    proj = new_project(key="ALP", grants={})
+    viewer = new_user(role="viewer")
+    owner = new_user(role="owner")
+    grant(client, owner["headers"], proj["id"], viewer["id"], "admin")
+
+    r = client.patch("/api/v1/projects/{}".format(proj["id"]), headers=viewer["headers"],
+                     json={"name": "Renamed"})
+    assert r.status_code == 200
+    p = assert_project(r.json())
+    assert p["name"] == "Renamed"
+    assert p["updated_by"] == viewer["ref"]
+    assert p["key"] == "ALP"
+    r = client.get("/api/v1/projects/{}".format(proj["id"]), headers=owner["headers"])
+    assert r.status_code == 200
+    assert r.json()["name"] == "Renamed"
+    r = client.get("/api/v1/projects/{}/permissions".format(proj["id"]), headers=viewer["headers"])
+    assert r.status_code == 200
+
+
+def test_ac_15_grant_downwards_forbids(client, new_user, new_project):
+    proj = new_project(key="BRA")
+    admin = new_user(role="admin")
+    owner = new_user(role="owner")
+    grant(client, owner["headers"], proj["id"], admin["id"], "viewer")
+
+    r = client.get("/api/v1/projects/{}".format(proj["id"]), headers=admin["headers"])
+    assert r.status_code == 200
+    for method, url in [("PATCH", "/api/v1/projects/{}".format(proj["id"])),
+                        ("DELETE", "/api/v1/projects/{}".format(proj["id"])),
+                        ("GET", "/api/v1/projects/{}/permissions".format(proj["id"])),
+                        ("PUT", "/api/v1/projects/{}/permissions/{}".format(proj["id"], admin["id"]))]:
+        expect_error(client.request(method, url, headers=admin["headers"),
+                     403, "forbidden")
+    r = client.get("/api/v1/projects/{}".format(proj["id"]), headers=owner["headers"])
+    assert r.status_code == 200
+    assert r.json()["name"] == "BRA"
+    assert r.json()["status"] == "active"

@@ -134,6 +134,123 @@ ORDER BY p.id;""",
             {"user_id": user["id"], "global_role": user["role"]}).fetchall()
         return [r["id"] for r in rows]
 
+    def next_ticket_number(self, project_id: str) -> int:
+        row = self.conn.execute(
+            """UPDATE projects
+SET next_ticket_number = next_ticket_number + 1
+WHERE id = %(project_id)s
+RETURNING next_ticket_number - 1 AS number;""",
+            {"project_id": project_id}).fetchone()
+        return int(row["number"])
+
+    def unmet_dependencies(self, ticket_id: str) -> list[dict]:
+        return self.conn.execute(
+            """SELECT dt.*
+FROM ticket_dependencies d
+JOIN tickets dt ON dt.id = d.depends_on_ticket_id
+WHERE d.ticket_id = %(ticket_id)s AND dt.status <> 'done'
+ORDER BY dt.id;""",
+            {"ticket_id": ticket_id}).fetchall()
+
+    def dependency_edges(self, project_id: str,
+                         excluding_ticket_id: str | None) -> list[tuple[str, str]]:
+        rows = self.conn.execute(
+            """SELECT d.ticket_id AS ticket_id, d.depends_on_ticket_id
+FROM ticket_dependencies d
+JOIN tickets t ON t.id = d.ticket_id
+WHERE t.project_id = %(project_id)s
+  AND d.ticket_id <> %(excluding)s
+ORDER BY d.ticket_id, d.depends_on_ticket_id;""",
+            {"project_id": project_id, "excluding": excluding_ticket_id}).fetchall()
+        return [(r["ticket_id"], r["depends_on_ticket_id"]) for r in rows]
+
+    def replace_labels(self, ticket_id: str, labels: list[str]) -> None:
+        self.delete("ticket_labels", {"ticket_id": ticket_id})
+        for label in labels:
+            self.insert("ticket_labels", {"ticket_id": ticket_id, "label": label})
+
+    def replace_dependencies(self, ticket_id: str, ticket_ids: list[str]) -> None:
+        self.delete("ticket_dependencies", {"ticket_id": ticket_id})
+        for other in ticket_ids:
+            self.insert("ticket_dependencies",
+                        {"ticket_id": ticket_id,
+                         "depends_on_ticket_id": other})
+
+    def ticket_extras(self, ticket_ids: list[str]) -> dict:
+        out = {t: {"labels": [], "depends_on": [], "ready": True} for t in ticket_ids}
+        if not ticket_ids:
+            return out
+        rows = self.conn.execute(
+            "SELECT ticket_id, label FROM ticket_labels"
+            " WHERE ticket_id = ANY(%s) ORDER BY label", (ticket_ids,)).fetchall()
+        for r in rows:
+            out[r["ticket_id"]]["labels"].append(r["label"])
+        rows = self.conn.execute(
+            "SELECT ticket_id, depends_on_ticket_id FROM ticket_dependencies"
+            " WHERE ticket_id = ANY(%s) ORDER BY depends_on_ticket_id",
+            (ticket_ids,)).fetchall()
+        for r in rows:
+            out[r["ticket_id"]]["depends_on"].append(r["depends_on_ticket_id"])
+        rows = self.conn.execute(
+            """SELECT t.id
+FROM tickets t
+WHERE t.id = ANY(%(ticket_ids)s)
+  AND (t.status <> 'open' OR EXISTS (
+        SELECT 1
+        FROM ticket_dependencies d
+        JOIN tickets dt ON dt.id = d.depends_on_ticket_id
+        WHERE d.ticket_id = t.id AND dt.status <> 'done'));""",
+            {"ticket_ids": ticket_ids}).fetchall()
+        for r in rows:
+            out[r["id"]]["ready"] = False
+        return out
+
+    def find_tickets(self, filters: dict, limit: int | None = None,
+                     before: str | None = None) -> list[dict]:
+        parts: list[str] = []
+        params: list = []
+        if filters.get("project_ids") is not None:
+            parts.append("t.project_id = ANY(%s)")
+            params.append(filters["project_ids"])
+        if filters.get("project_id") is not None:
+            parts.append("t.project_id = %s")
+            params.append(filters["project_id"])
+        if filters.get("statuses") is not None:
+            parts.append("t.status = ANY(%s)")
+            params.append(filters["statuses"])
+        for key in ("type", "priority", "assignee_agent_id", "parent_id"):
+            if filters.get(key) is not None:
+                parts.append("t.{} = %s".format(key))
+                params.append(filters[key])
+        if filters.get("label") is not None:
+            parts.append(
+                "EXISTS (SELECT 1 FROM ticket_labels l"
+                " WHERE l.ticket_id = t.id AND l.label = %s)")
+            params.append(filters["label"])
+        if filters.get("ready") is True:
+            parts.append(
+                "t.status = 'open' AND NOT EXISTS ("
+                "SELECT 1 FROM ticket_dependencies d"
+                " JOIN tickets dt ON dt.id = d.depends_on_ticket_id"
+                " WHERE d.ticket_id = t.id AND dt.status <> 'done')")
+        if filters.get("ready") is False:
+            parts.append(
+                "(t.status <> 'open' OR EXISTS ("
+                "SELECT 1 FROM ticket_dependencies d"
+                " JOIN tickets dt ON dt.id = d.depends_on_ticket_id"
+                " WHERE d.ticket_id = t.id AND dt.status <> 'done'))")
+        if before is not None:
+            parts.append("t.id < %s")
+            params.append(before)
+        query = ("SELECT t.* FROM tickets t"
+                 + (" WHERE " + " AND ".join(parts) if parts else "")
+                 + " ORDER BY t.id DESC"
+                 + (" LIMIT %s" if limit is not None else ""))
+        if limit is not None:
+            params.append(limit)
+        return self.conn.execute(query, params).fetchall()
+
+
 class PostgresStore:
     def __init__(self, database_url: str, min_size: int = 2, max_size: int = 10):
         self.pool = ConnectionPool(database_url, min_size=min_size, max_size=max_size,

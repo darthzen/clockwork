@@ -5,6 +5,8 @@ from typing import Annotated
 
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, field_validator
 
+from clockwork import canonical
+
 
 class _Base(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
@@ -88,3 +90,71 @@ class ProjectPatchBody(_Base):
 
 class PermissionBody(_Base):
     role: str = Field(pattern="^(none|viewer|member|admin|owner)$")
+
+
+NAME_PATTERN = "^[a-z0-9][a-z0-9_-]*$"
+
+
+def _params_ok(v: dict) -> dict:
+    if len(canonical.canonical_parameters(v)) > 16384:
+        raise ValueError("parameters is too large")
+    return v
+
+
+class AgentCreateBody(_Base):
+    name: str = Field(min_length=1, max_length=100, pattern=NAME_PATTERN)
+    role: str = Field(default="worker", pattern="^(worker|verifier|runner)$")
+    endpoint_id: str | None = None
+    model: str | None = Field(default=None, min_length=1)
+    parameters: dict = Field(default_factory=dict)
+    tools: list[str] = Field(default_factory=list, max_length=100)
+    tier: int = Field(default=2, ge=1, le=4)
+    is_active: bool = True
+
+    @field_validator("parameters")
+    @classmethod
+    def _parameters(cls, v: dict) -> dict:
+        return _params_ok(v)
+
+
+class AgentPatchBody(_Base):
+    endpoint_id: str | None = None
+    model: str | None = Field(default=None, min_length=1)
+    parameters: Annotated[dict | None, BeforeValidator(_no_null)] = None
+    tools: Annotated[list[str] | None, BeforeValidator(_no_null)] = Field(
+        default=None, max_length=100)
+    tier: Annotated[int | None, BeforeValidator(_no_null)] = Field(
+        default=None, ge=1, le=4)
+    is_active: Annotated[bool | None, BeforeValidator(_no_null)] = None
+
+    @field_validator("parameters")
+    @classmethod
+    def _parameters(cls, v: dict | None) -> dict | None:
+        return v if v is None else _params_ok(v)
+
+
+class EndpointCreateBody(_Base):
+    name: str = Field(min_length=1, max_length=100, pattern=NAME_PATTERN)
+    kind: str = Field(pattern="^(cloud|local)$")
+    base_url: str | None = None
+    provider_api: str = Field(default="none", pattern="^(none|openrouter)$")
+    per_gpu_hour_usd: float | None = Field(default=None, ge=0)
+    gpu_count: int = Field(default=1, ge=1)
+    is_active: bool = True
+
+
+class EndpointPatchBody(_Base):
+    base_url: str | None = None
+    provider_api: Annotated[str | None, BeforeValidator(_no_null)] = Field(
+        default=None, pattern="^(none|openrouter)$")
+    per_gpu_hour_usd: float | None = Field(default=None, ge=0)
+    gpu_count: Annotated[int | None, BeforeValidator(_no_null)] = Field(
+        default=None, ge=1)
+    is_active: Annotated[bool | None, BeforeValidator(_no_null)] = None
+
+
+class PriceBody(_Base):
+    model: str = Field(min_length=1)
+    input_per_mtok: float = Field(ge=0)
+    output_per_mtok: float = Field(ge=0)
+    cache_read_per_mtok: float = Field(default=0, ge=0)

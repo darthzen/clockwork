@@ -14,9 +14,8 @@ ACTOR = "user:alice"
 def test_contract_01_audit_columns(store):
     from clockwork import ids
 
-    fixed = clock.now()
     with store.transaction(ACTOR) as tx:
-        assert tx.now is fixed
+        fixed = tx.now  # the transaction's own clock.now(), captured at entry
         row = tx.insert("users", {
             "id": ids.new_id(), "email": "a@b.c", "display_name": "A",
             "password_hash": "x", "role": "owner"})
@@ -25,18 +24,20 @@ def test_contract_01_audit_columns(store):
         assert row["updated_by"] == ACTOR
         assert row["updated_at"] == fixed
 
-        later = clock.now().replace(microsecond=fixed.microsecond + 1)
-        clock.set_for_tests(later)
-        try:
-            with store.transaction("user:bob") as tx2:
-                updated = tx2.update("users", {"id": row["id"]},
-                                     {"display_name": "A2"})
-        finally:
-            clock.set_for_tests(None)
-        assert updated["updated_by"] == "user:bob"
-        assert updated["updated_at"] == later
-        assert updated["created_by"] == ACTOR
-        assert updated["created_at"] == fixed
+    # A second, committed transaction must see the row (10.5 contract 1:
+    # audit columns come from the transaction's actor and clock).
+    later = clock.now().replace(microsecond=fixed.microsecond + 1)
+    clock.set_for_tests(later)
+    try:
+        with store.transaction("user:bob") as tx2:
+            updated = tx2.update("users", {"id": row["id"]},
+                                 {"display_name": "A2"})
+    finally:
+        clock.set_for_tests(None)
+    assert updated["updated_by"] == "user:bob"
+    assert updated["updated_at"] == later
+    assert updated["created_by"] == ACTOR
+    assert updated["created_at"] == fixed
 
 
 def test_contract_02_get_missing_update_missing(store):
@@ -71,11 +72,14 @@ def test_contract_04_find_pagination(store):
                 "role": "member"})
 
     pages, seen = [], []
+    cursor = None
     with store.transaction(ACTOR) as tx:
         for _ in range(3):
-            page = tx.find("users", order_by="id", descending=True, limit=4)
+            page = tx.find("users", order_by="id", descending=True, limit=4,
+                           before=cursor)
             pages.append(page)
             seen.extend(r["id"] for r in page)
+            cursor = page[-1]["id"]
     assert len(pages[0]) == 4 and len(pages[1]) == 4 and len(pages[2]) == 2
     assert len(set(seen)) == 10
     ordered = [r["id"] for page in pages for r in page]

@@ -34,8 +34,9 @@ def test_ac_03_readyz_not_ready(client, monkeypatch):
 
     monkeypatch.setenv("CLOCKWORK_DATABASE_URL",
                        "postgresql://postgres:test@127.0.0.1:59999/nope")
+    # open=False: pool creation must not block; ping's connect timeout handles the wait.
     unreachable = PostgresStore(
-        "postgresql://postgres:test@127.0.0.1:59999/nope")
+        "postgresql://postgres:test@127.0.0.1:59999/nope", min_size=0, open=False)
     try:
         start = time.monotonic()
         r = _readyz_client(unreachable).get("/readyz")

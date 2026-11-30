@@ -1,7 +1,6 @@
 from pathlib import Path
 
 import psycopg
-from psycopg import OperationalError
 
 from contextlib import contextmanager
 from datetime import datetime
@@ -122,12 +121,9 @@ class PostgresTx:
 
 
 class PostgresStore:
-    def __init__(self, database_url: str, min_size: int = 2, max_size: int = 10,
-                 open: bool = True):
-        # open=False defers connecting to first use (spec 10.2 code shows no
-        # such parameter; tests need it so pool creation never blocks).
+    def __init__(self, database_url: str, min_size: int = 2, max_size: int = 10):
         self.pool = ConnectionPool(database_url, min_size=min_size, max_size=max_size,
-                                   kwargs={"row_factory": dict_row}, open=open)
+                                   kwargs={"row_factory": dict_row}, open=True)
 
     @contextmanager
     def transaction(self, actor: str):
@@ -156,11 +152,11 @@ class PostgresStore:
     def ping(self) -> bool:
         """10.4: SELECT 1; True when the database answers, False otherwise.
 
-        A short connect timeout keeps /readyz fast when it cannot.
+        A 1s connect timeout keeps /readyz answering 503 in about a second.
         """
         try:
-            with self.pool.connection(timeout=2) as conn:
+            with self.pool.connection(timeout=1) as conn:
                 conn.execute("SELECT 1")
             return True
-        except (OperationalError, psycopg.Error):
+        except psycopg.Error:
             return False

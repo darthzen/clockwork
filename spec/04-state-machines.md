@@ -165,11 +165,11 @@ Worked example, default policy, agents at tiers 2 and 4 only:
 
 ### 4.5 Heartbeats and timeouts
 
-- The harness sends `POST /runs/{id}/heartbeat` at least every 30 seconds while the run is `running`. Each heartbeat sets `last_heartbeat_at` to the server time.
+- The harness sends `POST /runs/{id}/heartbeat` at least every 30 seconds while the run is `running` (D22). Each heartbeat sets `last_heartbeat_at` to the server time.
 - A `running` run whose `last_heartbeat_at` is older than `CLOCKWORK_HEARTBEAT_TIMEOUT_SECONDS` (default 120) has timed out.
 - The sweeper job checks every `CLOCKWORK_SWEEP_INTERVAL_SECONDS` (default 15).
 - A timeout is not a counted failure, because it says nothing about the model: the harness or its host died. The run becomes `abandoned` and `timeout_count` rises by 1.
-- When `timeout_count` reaches 5 the ticket becomes `needs_human`; otherwise it returns to `open`. `min_tier` does not change.
+- When `timeout_count` reaches 5 the ticket becomes `needs_human`; otherwise it returns to `open` (D22). `min_tier` does not change.
 - A late `complete`, `fail`, `release` or `heartbeat` on the abandoned run is 409 `run_not_running`.
 
 Reference code, file `clockwork/jobs.py`:

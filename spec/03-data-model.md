@@ -272,7 +272,7 @@ CREATE TABLE ticket_comments (
 CREATE INDEX ticket_comments_ticket_idx ON ticket_comments (ticket_id, id);
 ```
 
-- A dependency says `ticket_id` cannot be claimed until `depends_on_ticket_id` is `done` (4.6). Both tickets are in the same project.
+- A dependency says `ticket_id` cannot be claimed until `depends_on_ticket_id` is `done` (4.6, D20). Both tickets are in the same project.
 - Comments are markdown text written by users and agents. They are never edited or deleted. `created_by` is the author.
 
 ### 3.9 runs

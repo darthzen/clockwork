@@ -204,7 +204,7 @@ def test_ac_15_grant_downwards_forbids(client, new_user, new_project):
                         ("DELETE", "/api/v1/projects/{}".format(proj["id"])),
                         ("GET", "/api/v1/projects/{}/permissions".format(proj["id"])),
                         ("PUT", "/api/v1/projects/{}/permissions/{}".format(proj["id"], admin["id"]))]:
-        expect_error(client.request(method, url, headers=admin["headers"),
+        expect_error(client.request(method, url, headers=admin["headers"]),
                      403, "forbidden")
     r = client.get("/api/v1/projects/{}".format(proj["id"]), headers=owner["headers"])
     assert r.status_code == 200
@@ -282,7 +282,7 @@ def test_ac_15_agents_read_everything_write_nothing(client, new_user, new_agent,
                         ("GET", "/api/v1/projects/{}/permissions".format(plain["id"])),
                         ("PUT", "/api/v1/projects/{}/permissions/{}".format(
                             plain["id"], owner["id"]))]:
-        expect_error(client.request(method, url, headers=agent["headers"),
+        expect_error(client.request(method, url, headers=agent["headers"]),
                      403, "forbidden")
 
 
@@ -310,7 +310,7 @@ def test_ac_16_none_grant_hides_project(client, new_user, new_project):
                         ("GET", "/api/v1/projects/{}/permissions".format(a["id"])),
                         ("PUT", "/api/v1/projects/{}/permissions/{}".format(
                             a["id"], member["id"]))]:
-        expect_error(client.request(method, url, headers=member["headers"),
+        expect_error(client.request(method, url, headers=member["headers"]),
                      404, "not_found")
     r = list_projects(client, member["headers"])
     assert r.status_code == 200

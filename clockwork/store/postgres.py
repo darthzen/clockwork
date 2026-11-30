@@ -148,7 +148,6 @@ class PostgresStore:
                     conn.execute("INSERT INTO schema_migrations (version, applied_at) "
                                  "VALUES (%s, now())", [version])
 
-
     def ping(self) -> bool:
         """10.4: SELECT 1; True when the database answers, False otherwise.
 

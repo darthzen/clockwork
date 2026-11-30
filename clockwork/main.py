@@ -9,12 +9,12 @@ from clockwork import runtime
 from clockwork.api.health import router as health_router
 from clockwork.config import Settings
 from clockwork.errors import ApiError, error_response
+from clockwork.store.postgres import PostgresStore
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     settings = Settings.from_env()
-    from clockwork.store.postgres import PostgresStore
 
     store = PostgresStore(settings.database_url, settings.db_pool_min,
                           settings.db_pool_max)

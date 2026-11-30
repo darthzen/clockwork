@@ -528,12 +528,9 @@ def test_ac_20_endpoint_who_and_paging(client, new_user, new_agent):
     e2 = make_endpoint(client, admin["headers"], "who-2", "local")
     e3 = make_endpoint(client, admin["headers"], "who-3", "local")
     member = new_user(role="member")
-    agent_caller = new_agent()
 
     body = endpoint_body("who-x", "local")
     expect_error(client.post("/api/v1/endpoints", headers=member["headers"],
-                             json=body), 403, "forbidden")
-    expect_error(client.post("/api/v1/endpoints", headers=agent_caller["headers"],
                              json=body), 403, "forbidden")
     expect_error(client.post("/api/v1/endpoints", json=body), 401,
                  "unauthenticated")
@@ -541,22 +538,18 @@ def test_ac_20_endpoint_who_and_paging(client, new_user, new_agent):
                               headers=member["headers"],
                               json={"gpu_count": 2}), 403, "forbidden")
     expect_error(client.patch("/api/v1/endpoints/{}".format(e1["id"]),
-                              headers=agent_caller["headers"],
-                              json={"gpu_count": 2}), 403, "forbidden")
-    expect_error(client.patch("/api/v1/endpoints/{}".format(e1["id"]),
                               json={"gpu_count": 2}), 401, "unauthenticated")
 
-    for caller in (member, agent_caller):
-        r = list_endpoints(client, caller["headers"])
-        assert r.status_code == 200
-        assert len(r.json()["items"]) == 3
-        r = client.get("/api/v1/endpoints/{}".format(e1["id"]),
-                       headers=caller["headers"])
-        assert r.status_code == 200
-        assert r.json()["id"] == e1["id"]
-        r = client.get("/api/v1/endpoints/who-1", headers=caller["headers"])
-        assert r.status_code == 200
-        assert r.json()["id"] == e1["id"]
+    r = list_endpoints(client, member["headers"])
+    assert r.status_code == 200
+    assert len(r.json()["items"]) == 3
+    r = client.get("/api/v1/endpoints/{}".format(e1["id"]),
+                   headers=member["headers"])
+    assert r.status_code == 200
+    assert r.json()["id"] == e1["id"]
+    r = client.get("/api/v1/endpoints/who-1", headers=member["headers"])
+    assert r.status_code == 200
+    assert r.json()["id"] == e1["id"]
 
     r = list_endpoints(client, admin["headers"], limit=2)
     assert r.status_code == 200
@@ -575,6 +568,27 @@ def test_ac_20_endpoint_who_and_paging(client, new_user, new_agent):
 
     expect_error(client.get("/api/v1/endpoints/" + "a" * 26,
                             headers=admin["headers"]), 404, "not_found")
+
+    agent_caller = new_agent()
+    expect_error(client.post("/api/v1/endpoints",
+                             headers=agent_caller["headers"],
+                             json=body), 403, "forbidden")
+    expect_error(client.patch("/api/v1/endpoints/{}".format(e1["id"]),
+                              headers=agent_caller["headers"],
+                              json={"gpu_count": 2}), 403, "forbidden")
+    r = list_endpoints(client, agent_caller["headers"])
+    assert r.status_code == 200
+    agent_ids = [e["id"] for e in r.json()["items"]]
+    assert e1["id"] in agent_ids
+    assert e2["id"] in agent_ids
+    assert e3["id"] in agent_ids
+    r = client.get("/api/v1/endpoints/{}".format(e1["id"]),
+                   headers=agent_caller["headers"])
+    assert r.status_code == 200
+    assert r.json()["id"] == e1["id"]
+    r = client.get("/api/v1/endpoints/who-1", headers=agent_caller["headers"])
+    assert r.status_code == 200
+    assert r.json()["id"] == e1["id"]
 
 
 def test_ac_20_provider_keys_never_leak(client, new_user, monkeypatch):

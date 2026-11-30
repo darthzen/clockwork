@@ -14,8 +14,16 @@ from clockwork.errors import ApiError, error_response
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     settings = Settings.from_env()
-    runtime.configure(None, None, settings)
-    yield
+    from clockwork.store.postgres import PostgresStore
+
+    store = PostgresStore(settings.database_url, settings.db_pool_min,
+                          settings.db_pool_max)
+    store.migrate()
+    runtime.configure(store, None, settings)
+    try:
+        yield
+    finally:
+        store.close()
 
 
 def create_app() -> FastAPI:

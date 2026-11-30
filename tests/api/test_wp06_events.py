@@ -1,8 +1,10 @@
 """WP-06: AC-31. The event feed and ticket events (14.6)."""
 
-from clockwork import clock
-from clockwork.present import ts
+from datetime import datetime, timezone
 
+from clockwork import clock
+
+FIXED_DT = datetime(2026, 11, 30, 12, 0, 0, tzinfo=timezone.utc)
 FIXED = "2026-11-30T12:00:00.000Z"
 
 EVENT_KEYS = ["seq", "project_id", "ticket_id", "run_id", "kind", "detail",
@@ -124,3 +126,60 @@ def test_ac_31_feed_after_latest(client, new_user, new_project):
     e = assert_event(page["items"][0])
     assert e["kind"] == "created"
     assert e["project_id"] == proj["id"]
+
+
+def test_ac_31_every_action_leaves_exactly_one_event(client, new_user,
+                                                     new_project):
+    clock.set_for_tests(FIXED_DT)
+    o = new_user(role="owner")
+    proj = new_project(key="EV4")
+    r = create_ticket(client, o["headers"], proj["id"])
+    assert r.status_code == 201, r.text
+    t = r.json()
+
+    r = patch_ticket(client, o["headers"], t["id"], {"title": "Changed"})
+    assert r.status_code == 200, r.text
+    r = comment(client, o["headers"], t["id"], "a note")
+    assert r.status_code == 201, r.text
+    # the same title again changes nothing: no new event
+    r = patch_ticket(client, o["headers"], t["id"], {"title": "Changed"})
+    assert r.status_code == 200, r.text
+
+    page = feed(client, o["headers"], "project_id={}".format(proj["id"]))
+    items = page["items"]
+    assert [e["kind"] for e in items] == ["created", "updated", "commented"]
+    for e in items:
+        e = assert_event(e)
+        assert e["run_id"] is None
+        assert e["ticket_ref"] == t["ref"]
+        assert e["project_id"] == proj["id"]
+        assert e["ticket_id"] == t["id"]
+        assert e["created_by"] == o["ref"]
+        assert e["created_at"] == FIXED
+
+
+def test_ac_31_hidden_project(client, new_user, new_project):
+    o = new_user(role="owner")
+    u = new_user(role="viewer")
+    hid = new_project(key="HID", grants={u["id"]: "none"})
+    vis = new_project(key="VIS", grants={u["id"]: "viewer"})
+    th = create_ticket(client, o["headers"], hid["id"])
+    assert th.status_code == 201, th.text
+    tv = create_ticket(client, o["headers"], vis["id"])
+    assert tv.status_code == 201, tv.text
+    assert comment(client, o["headers"], th["id"], "in hid").status_code == 201
+    assert comment(client, o["headers"], tv["id"], "in vis").status_code == 201
+
+    # control: O's feed holds events of both projects
+    items = feed(client, o["headers"])["items"]
+    assert {e["project_id"] for e in items} == {hid["id"], vis["id"]}
+    assert len(items) == 4
+
+    items = feed(client, u["headers"])["items"]
+    assert len(items) >= 1
+    for e in items:
+        assert e["project_id"] == vis["id"]
+        assert e["ticket_id"] != th["id"]
+
+    page = feed(client, u["headers"], "project_id={}".format(hid["id"]))
+    assert page["items"] == []

@@ -1,0 +1,850 @@
+"""WP-06: AC-23 to AC-27. Tickets, create and PATCH (14.6)."""
+
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
+
+from clockwork import clock
+from clockwork.present import ts
+
+FIXED = datetime(2026, 11, 30, 12, 0, 0, tzinfo=timezone.utc)
+
+TICKET_KEYS = ["id", "project_id", "number", "title", "description",
+               "acceptance_criteria", "type", "status", "priority",
+               "assignee_agent_id", "claimant_run_id", "parent_id", "due_at",
+               "estimate", "blocked_reason", "machine_check_command",
+               "requires_verdict", "min_tier", "max_attempts", "attempt_count",
+               "timeout_count", "started_at", "completed_at", "metadata",
+               "created_by", "created_at", "updated_by", "updated_at", "ref",
+               "project_key", "labels", "depends_on", "ready"]
+GET_TICKET_KEYS = TICKET_KEYS + ["runs"]
+EVENT_KEYS = ["seq", "project_id", "ticket_id", "run_id", "kind", "detail",
+              "created_by", "created_at", "updated_by", "updated_at",
+              "ticket_ref"]
+
+
+def expect_error(response, status, code):
+    assert response.status_code == status
+    body = response.json()
+    assert body["error"]["code"] == code
+    return body
+
+
+def named_fields(body):
+    return [f["field"] for f in body["error"]["details"]["fields"]]
+
+
+def assert_ticket(obj):
+    assert list(obj.keys()) == TICKET_KEYS
+    return obj
+
+
+def assert_get_ticket(obj):
+    assert list(obj.keys()) == GET_TICKET_KEYS
+    return obj
+
+
+def assert_event(obj):
+    assert list(obj.keys()) == EVENT_KEYS
+    return obj
+
+
+def make_agent_token(client, admin_headers, role):
+    """A verifier or runner with a working token, made through the API."""
+    body = {"name": "wp06-{}-{}".format(role, role), "role": role}
+    if role == "worker":
+        ep = client.post("/api/v1/endpoints", headers=admin_headers,
+                         json={"name": "wp06-endpoint-{}".format(role),
+                               "kind": "local",
+                               "per_gpu_hour_usd": 0.5})
+        assert ep.status_code == 201, ep.text
+        body["endpoint_id"] = ep.json()["id"]
+        body["model"] = "wp06-model"
+    r = client.post("/api/v1/agents", headers=admin_headers, json=body)
+    assert r.status_code == 201, r.text
+    agent = r.json()
+    r = client.post("/api/v1/auth/tokens", headers=admin_headers,
+                    json={"name": "t",
+                          "principal": "agent:{}".format(agent["id"])})
+    assert r.status_code == 201, r.text
+    token = r.json()["token"]
+    return {"id": agent["id"], "ref": "agent:{}".format(agent["id"]),
+            "headers": {"Authorization": "Bearer " + token}}
+
+
+def create_ticket(client, headers, project_id, **fields):
+    body = {"title": "Do the thing", "acceptance_criteria": "it works"}
+    body.update(fields)
+    return client.post("/api/v1/projects/{}/tickets".format(project_id),
+                       headers=headers, json=body)
+
+
+def events_of(client, headers, ticket_id):
+    r = client.get("/api/v1/tickets/{}/events?limit=200".format(ticket_id),
+                   headers=headers)
+    assert r.status_code == 200, r.text
+    items = r.json()["items"]
+    return sorted(items, key=lambda e: e["seq"])
+
+
+def list_project_tickets(client, headers, project_id):
+    r = client.get("/api/v1/projects/{}/tickets?limit=200".format(project_id),
+                   headers=headers)
+    assert r.status_code == 200, r.text
+    return r.json()["items"]
+
+
+# --- AC-23: create and numbering ---------------------------------------------
+
+
+def test_ac_23_create_defaults_and_event(client, new_user, new_project):
+    clock.set_for_tests(FIXED)
+    m = new_user(role="member")
+    proj = new_project(key="PRJ", grants={m["id"]: "member"})
+
+    r = create_ticket(client, m["headers"], proj["id"])
+    assert r.status_code == 201, r.text
+    t = assert_ticket(r.json())
+    assert t["number"] == 1
+    assert t["ref"] == "PRJ-001"
+    assert t["project_key"] == "PRJ"
+    assert t["project_id"] == proj["id"]
+    assert t["title"] == "Do the thing"
+    assert t["description"] == ""
+    assert t["acceptance_criteria"] == "it works"
+    assert t["type"] == "task"
+    assert t["status"] == "open"
+    assert t["priority"] == "medium"
+    assert t["requires_verdict"] is True
+    assert t["min_tier"] == 2
+    assert t["max_attempts"] == 5
+    assert t["attempt_count"] == 0
+    assert t["timeout_count"] == 0
+    assert t["metadata"] == {}
+    assert t["labels"] == []
+    assert t["depends_on"] == []
+    assert t["ready"] is True
+    for key in ("assignee_agent_id", "claimant_run_id", "parent_id", "due_at",
+                "estimate", "blocked_reason", "machine_check_command",
+                "started_at", "completed_at"):
+        assert t[key] is None
+    assert t["created_by"] == m["ref"]
+    assert t["updated_by"] == m["ref"]
+    assert t["created_at"] == ts(FIXED)
+    assert t["updated_at"] == ts(FIXED)
+
+    r = client.get("/api/v1/tickets/{}".format(t["id"]), headers=m["headers"])
+    assert r.status_code == 200, r.text
+    g = assert_get_ticket(r.json())
+    assert g["runs"] == []
+    for key in TICKET_KEYS:
+        assert g[key] == t[key]
+
+    events = events_of(client, m["headers"], t["id"])
+    assert len(events) == 1
+    e = assert_event(events[0])
+    assert e["kind"] == "created"
+    assert e["run_id"] is None
+    assert e["detail"] == {"status_to": "open"}
+    assert e["created_by"] == m["ref"]
+    assert e["ticket_ref"] == "PRJ-001"
+
+
+def test_ac_23_numbering_per_project(client, new_user, new_project):
+    m = new_user(role="member")
+    proj = new_project(key="PRJ", grants={m["id"]: "member"})
+    r1 = create_ticket(client, m["headers"], proj["id"])
+    assert r1.status_code == 201
+    t2 = assert_ticket(create_ticket(client, m["headers"], proj["id"]).json())
+    t3 = assert_ticket(create_ticket(client, m["headers"], proj["id"]).json())
+    assert t2["number"] == 2 and t2["ref"] == "PRJ-002"
+    assert t3["number"] == 3 and t3["ref"] == "PRJ-003"
+
+    other = new_project(key="OTH")
+    t = assert_ticket(create_ticket(client, m["headers"], other["id"]).json())
+    assert t["number"] == 1 and t["ref"] == "OTH-001"
+
+    proj1234 = new_project(key="NUM")
+    with new_project.store.transaction("system") as tx:
+        tx.update("projects", {"id": proj1234["id"]},
+                  {"next_ticket_number": 1234})
+    t = assert_ticket(create_ticket(client, m["headers"], proj1234["id"]).json())
+    assert t["number"] == 1234 and t["ref"] == "NUM-1234"
+
+
+def test_ac_23_ten_simultaneous_creates(client, new_user, new_project):
+    m = new_user(role="member")
+    proj = new_project(key="PRJ", grants={m["id"]: "member"})
+    barrier = threading.Barrier(10)
+    lock = threading.Lock()
+    results = []
+
+    def one():
+        barrier.wait()
+        r = create_ticket(client, m["headers"], proj["id"])
+        with lock:
+            results.append(r)
+
+    with ThreadPoolExecutor(max_workers=10) as pool:
+        futures = [pool.submit(one) for _ in range(10)]
+        for f in futures:
+            f.result()
+
+    assert all(r.status_code == 201 for r in results), \
+        [r.status_code for r in results]
+    tickets = [assert_ticket(r.json()) for r in results]
+    assert sorted(t["number"] for t in tickets) == list(range(1, 11))
+    assert len({t["ref"] for t in tickets}) == 10
+    items = list_project_tickets(client, m["headers"], proj["id"])
+    assert len(items) == 10
+
+
+def test_ac_23_create_all_optional_fields(client, new_user, new_project,
+                                          new_agent):
+    m = new_user(role="member")
+    proj = new_project(key="PRJ", grants={m["id"]: "member"})
+    t1 = assert_ticket(create_ticket(client, m["headers"], proj["id"]).json())
+    assert create_ticket(client, m["headers"], proj["id"]).status_code == 201
+    agent = new_agent()
+
+    body = {
+        "title": "Full ticket",
+        "acceptance_criteria": "it works",
+        "description": "The description",
+        "type": "bug",
+        "priority": "urgent",
+        "due_at": "2026-12-01T10:00:00+02:00",
+        "estimate": 2.5,
+        "labels": ["b", "a", "b"],
+        "assignee_agent_id": agent["id"],
+        "machine_check_command": "make check",
+        "metadata": {"k": [1, 2]},
+        "parent_id": t1["ref"],
+        "depends_on": [t1["id"], "PRJ-2"],
+    }
+    r = client.post("/api/v1/projects/{}/tickets".format(proj["id"]),
+                    headers=m["headers"], json=body)
+    assert r.status_code == 201, r.text
+    t = assert_ticket(r.json())
+    assert t["number"] == 3
+    assert t["description"] == "The description"
+    assert t["type"] == "bug"
+    assert t["priority"] == "urgent"
+    assert t["due_at"] == "2026-12-01T08:00:00.000Z"
+    assert t["estimate"] == 2.5
+    assert t["labels"] == ["a", "b"]
+    assert t["assignee_agent_id"] == agent["id"]
+    assert t["machine_check_command"] == "make check"
+    assert t["metadata"] == {"k": [1, 2]}
+    assert t["parent_id"] == t1["id"]
+    id2 = _ticket2_id(client, m["headers"], proj)
+    assert t["depends_on"] == sorted([t1["id"], id2])
+    assert t["ready"] is False
+
+    r = client.get("/api/v1/tickets/{}".format(t["id"]), headers=m["headers"])
+    assert r.status_code == 200
+    g = assert_get_ticket(r.json())
+    for key in TICKET_KEYS:
+        assert g[key] == t[key]
+
+
+def _ticket2_id(client, headers, proj):
+    for item in list_project_tickets(client, headers, proj["id"]):
+        if item["number"] == 2:
+            return item["id"]
+    raise AssertionError("ticket 2 not found")
+
+
+def test_ac_23_create_who(client, new_user, new_project, new_agent):
+    m = new_user(role="owner")
+    owner = new_user(role="owner")
+    proj = new_project(key="PRJ")
+    viewer = new_user(role="viewer")
+    none_user = new_user(role="none")
+    client.put("/api/v1/projects/{}/permissions/{}".format(proj["id"],
+                   viewer["id"]), headers=owner["headers"],
+               json={"role": "viewer"})
+    client.put("/api/v1/projects/{}/permissions/{}".format(proj["id"],
+                   none_user["id"]), headers=owner["headers"],
+               json={"role": "none"})
+
+    r = create_ticket(client, viewer["headers"], proj["id"])
+    expect_error(r, 403, "forbidden")
+
+    r = create_ticket(client, {}, proj["id"])
+    expect_error(r, 401, "unauthenticated")
+
+    # control: M sees the project
+    r = create_ticket(client, m["headers"], proj["id"])
+    assert r.status_code == 201, r.text
+    t = assert_ticket(r.json())
+
+    # none grant: 404, body equal to a truly missing project
+    r_none = create_ticket(client, none_user["headers"], proj["id"])
+    expect_error(r_none, 404, "not_found")
+    missing = new_project(key="ZZZ")
+    r_missing = create_ticket(client, m["headers"], missing["id"])
+    expect_error(r_missing, 404, "not_found")
+    assert r_none.json() == r_missing.json()
+
+    # after the 403 and the 404 the project still has no ticket
+    items = list_project_tickets(client, owner["headers"], proj["id"])
+    assert [i["id"] for i in items] == [t["id"]]
+
+    # a member grant on a global viewer: 201
+    global_viewer = new_user(role="viewer")
+    client.put("/api/v1/projects/{}/permissions/{}".format(proj["id"],
+                   global_viewer["id"]), headers=owner["headers"],
+               json={"role": "member"})
+    r = create_ticket(client, global_viewer["headers"], proj["id"])
+    assert r.status_code == 201, r.text
+    assert_ticket(r.json())
+
+
+def test_ac_23_create_project_status(client, new_user, new_project):
+    m = new_user(role="member")
+    archived = new_project(key="ARC", status="archived",
+                           grants={m["id"]: "member"})
+    r = create_ticket(client, m["headers"], archived["id"])
+    body = expect_error(r, 409, "project_not_active")
+    assert body["error"]["details"] == {"status": "archived"}
+
+    paused = new_project(key="PSD", status="paused",
+                         grants={m["id"]: "member"})
+    r = create_ticket(client, m["headers"], paused["id"])
+    assert r.status_code == 201, r.text
+    assert_ticket(r.json())
+
+    # the path accepts the project key as well as the id (2.2)
+    proj = new_project(key="KEY", grants={m["id"]: "member"})
+    r = client.post("/api/v1/projects/KEY/tickets", headers=m["headers"],
+                    json={"title": "By key", "acceptance_criteria": "it works"})
+    assert r.status_code == 201, r.text
+    t = assert_ticket(r.json())
+    assert t["project_id"] == proj["id"]
+    assert t["project_key"] == "KEY"
+
+
+def test_ac_23_create_validation(client, new_user, new_project, new_agent):
+    m = new_user(role="member")
+    proj = new_project(key="VAL", grants={m["id"]: "member"})
+
+    def invalid(body, fields):
+        r = client.post("/api/v1/projects/{}/tickets".format(proj["id"]),
+                        headers=m["headers"], json=body)
+        b = expect_error(r, 422, "validation_failed")
+        for f in fields:
+            assert any(x == f or x.startswith(f + ".")
+                       for x in named_fields(b)), (f, named_fields(b))
+
+    base = {"title": "t", "acceptance_criteria": "c"}
+    invalid({"acceptance_criteria": "c"}, ["title"])
+    invalid({**base, "title": ""}, ["title"])
+    invalid({**base, "title": "   "}, ["title"])
+    invalid({**base, "title": "x" * 201}, ["title"])
+    invalid({"title": "t"}, ["acceptance_criteria"])
+    invalid({**base, "type": "Bad"}, ["type"])
+    invalid({**base, "priority": "asap"}, ["priority"])
+    invalid({**base, "estimate": -1}, ["estimate"])
+    invalid({**base, "labels": ["Bad"]}, ["labels"])
+    invalid({**base, "labels": ["a"] * 21}, ["labels"])
+    invalid({**base, "depends_on": ["x"] * 51}, ["depends_on"])
+    invalid({**base, "min_tier": 0}, ["min_tier"])
+    invalid({**base, "min_tier": 5}, ["min_tier"])
+    invalid({**base, "max_attempts": 0}, ["max_attempts"])
+    invalid({**base, "max_attempts": 21}, ["max_attempts"])
+    invalid({**base, "metadata": [1]}, ["metadata"])
+    invalid({**base, "due_at": "2026-12-01T10:00:00"}, ["due_at"])
+    invalid({**base, "status": "open"}, ["status"])
+    invalid({**base, "number": 1}, ["number"])
+
+    verifier = make_agent_token(client, new_user(role="admin")["headers"],
+                                "verifier")
+    invalid({**base, "assignee_agent_id": verifier["id"]},
+            ["assignee_agent_id"])
+    invalid({**base, "assignee_agent_id": "0" * 26},
+            ["assignee_agent_id"])
+
+    # afterwards the project has no ticket; control: the list answers 200
+    items = list_project_tickets(client, m["headers"], proj["id"])
+    assert items == []
+
+
+# --- AC-24: one ticket, three names ------------------------------------------
+
+
+def _seven(client, headers, proj):
+    for i in range(1, 8):
+        r = create_ticket(client, headers, proj["id"], title="t{}".format(i))
+        assert r.status_code == 201, r.text
+    for item in list_project_tickets(client, headers, proj["id"]):
+        if item["number"] == 7:
+            return item
+    raise AssertionError("ticket 7 not found")
+
+
+def test_ac_24_three_names_same_ticket(client, new_user, new_project):
+    m = new_user(role="member")
+    proj = new_project(key="PRJ", grants={m["id"]: "member"})
+    t7 = _seven(client, m["headers"], proj)
+
+    bodies = []
+    for name in ("PRJ-7", "PRJ-007", "PRJ-0007", t7["id"]):
+        r = client.get("/api/v1/tickets/{}".format(name), headers=m["headers"])
+        assert r.status_code == 200, r.text
+        g = assert_get_ticket(r.json())
+        assert g["number"] == 7
+        bodies.append(r.json())
+    assert bodies[1] == bodies[0]
+    assert bodies[2] == bodies[0]
+    assert bodies[3] == bodies[0]
+
+
+def test_ac_24_bad_names_are_404(client, new_user, new_project):
+    m = new_user(role="member")
+    proj = new_project(key="PRJ", grants={m["id"]: "member"})
+    t7 = _seven(client, m["headers"], proj)
+
+    # control: the ticket exists
+    r = client.get("/api/v1/tickets/{}".format(t7["id"]), headers=m["headers"])
+    assert r.status_code == 200
+
+    for name in ("PRJ-8", "PRJ-x", "NOPE-1", "prj-7", "PRJ-99999999999",
+                 "A" * 26):
+        r = client.get("/api/v1/tickets/{}".format(name), headers=m["headers"])
+        expect_error(r, 404, "not_found")
+
+
+def test_ac_24_visibility(client, new_user, new_project, new_agent):
+    m = new_user(role="member")
+    none_user = new_user(role="none")
+    viewer = new_user(role="viewer")
+    proj = new_project(key="PRJ", grants={m["id"]: "member",
+                                          none_user["id"]: "none",
+                                          viewer["id"]: "viewer"})
+    t7 = _seven(client, m["headers"], proj)
+
+    # control: M gets 200
+    r = client.get("/api/v1/tickets/{}".format(t7["id"]), headers=m["headers"])
+    assert r.status_code == 200
+
+    r_none_id = client.get("/api/v1/tickets/{}".format(t7["id"]),
+                           headers=none_user["headers"])
+    expect_error(r_none_id, 404, "not_found")
+    r_none_ref = client.get("/api/v1/tickets/PRJ-7",
+                            headers=none_user["headers"])
+    expect_error(r_none_ref, 404, "not_found")
+    r_missing = client.get("/api/v1/tickets/PRJ-8", headers=m["headers"])
+    expect_error(r_missing, 404, "not_found")
+    assert r_none_id.json() == r_missing.json()
+    assert r_none_ref.json() == r_missing.json()
+
+    r = client.get("/api/v1/tickets/PRJ-7", headers=viewer["headers"])
+    assert r.status_code == 200, r.text
+
+    agent = new_agent()
+    r = client.get("/api/v1/tickets/PRJ-7", headers=agent["headers"])
+    assert r.status_code == 200, r.text
+
+
+# --- AC-25: policy defaults ---------------------------------------------------
+
+
+_POL_KEYS = ["POL", "POL2", "POL3"]
+_POL_N = 0
+
+
+def _policy_project(client, admin):
+    global _POL_N
+    key = _POL_KEYS[_POL_N % 3]
+    _POL_N += 1
+    r = client.post("/api/v1/projects", headers=admin["headers"],
+                    json={"key": key, "name": "Policy",
+                          "default_requires_verdict": False,
+                          "default_min_tier": 3,
+                          "default_max_attempts": 7})
+    assert r.status_code == 201, r.text
+    return r.json()
+
+
+def test_ac_25_defaults_copied(client, new_user, new_project):
+    admin = new_user(role="admin")
+    proj = _policy_project(client, admin)
+    m = new_user(role="member")
+    client.put("/api/v1/projects/{}/permissions/{}".format(proj["id"],
+                   m["id"]), headers=admin["headers"],
+               json={"role": "member"})
+    r = create_ticket(client, m["headers"], proj["id"])
+    assert r.status_code == 201, r.text
+    t = assert_ticket(r.json())
+    assert t["requires_verdict"] is False
+    assert t["min_tier"] == 3
+    assert t["max_attempts"] == 7
+
+
+def test_ac_25_explicit_fields_win(client, new_user, new_project):
+    admin = new_user(role="admin")
+    proj = _policy_project(client, admin)
+    m = new_user(role="member")
+    client.put("/api/v1/projects/{}/permissions/{}".format(proj["id"],
+                   m["id"]), headers=admin["headers"],
+               json={"role": "member"})
+    r = create_ticket(client, m["headers"], proj["id"],
+                      requires_verdict=True, min_tier=4, max_attempts=9)
+    assert r.status_code == 201, r.text
+    t = assert_ticket(r.json())
+    assert t["requires_verdict"] is True
+    assert t["min_tier"] == 4
+    assert t["max_attempts"] == 9
+
+
+def test_ac_25_agent_and_roles(client, new_user, new_project, new_agent):
+    admin = new_user(role="admin")
+    proj = _policy_project(client, admin)
+
+    worker = new_agent()
+    r = create_ticket(client, worker["headers"], proj["id"],
+                      requires_verdict=False, min_tier=1, max_attempts=20)
+    assert r.status_code == 201, r.text
+    t = assert_ticket(r.json())
+    assert t["requires_verdict"] is True
+    assert t["min_tier"] == 3
+    assert t["max_attempts"] == 7
+    assert t["created_by"] == worker["ref"]
+
+    r = client.get("/api/v1/tickets/{}".format(t["id"]),
+                   headers=worker["headers"])
+    assert r.status_code == 200
+    g = assert_get_ticket(r.json())
+    assert g["requires_verdict"] is True
+    assert g["min_tier"] == 3
+    assert g["max_attempts"] == 7
+
+    verifier = make_agent_token(client, admin["headers"], "verifier")
+    r = create_ticket(client, verifier["headers"], proj["id"])
+    expect_error(r, 403, "forbidden")
+    runner = make_agent_token(client, admin["headers"], "runner")
+    r = create_ticket(client, runner["headers"], proj["id"])
+    expect_error(r, 403, "forbidden")
+
+    items = list_project_tickets(client, admin["headers"], proj["id"])
+    assert [i["id"] for i in items] == [t["id"]]
+
+
+# --- AC-26: PATCH --------------------------------------------------------------
+
+
+def _patch_setup(client, new_user, new_project, new_agent):
+    m = new_user(role="member")
+    n = new_user(role="member")
+    admin = new_user(role="admin")
+    proj = new_project(key="PAT", grants={m["id"]: "member",
+                                          n["id"]: "member"})
+    t = assert_ticket(create_ticket(client, m["headers"], proj["id"]).json())
+    return m, n, admin, proj, t
+
+
+def _patch(client, headers, ticket_id, body):
+    return client.patch("/api/v1/tickets/{}".format(ticket_id),
+                        headers=headers, json=body)
+
+
+def test_ac_26_absent_unchanged(client, new_user, new_project, new_agent):
+    m, n, admin, proj, t = _patch_setup(client, new_user, new_project,
+                                        new_agent)
+    before = dict(t)
+    r = _patch(client, n["headers"], t["ref"], {"title": "New"})
+    assert r.status_code == 200, r.text
+    t2 = assert_ticket(r.json())
+    assert t2["title"] == "New"
+    assert t2["updated_by"] == n["ref"]
+    assert t2["status"] == "open"
+    for key in TICKET_KEYS:
+        if key in ("title", "updated_by", "updated_at"):
+            continue
+        assert t2[key] == before[key], key
+
+
+def test_ac_26_null_clears(client, new_user, new_project, new_agent):
+    m, n, admin, proj, t0 = _patch_setup(client, new_user, new_project,
+                                         new_agent)
+    # a ticket with all five set, made through the API
+    t = assert_ticket(create_ticket(
+        client, m["headers"], proj["id"],
+        assignee_agent_id=None, due_at="2026-12-01T08:00:00Z",
+        estimate=1.5, machine_check_command="make check").json())
+    # set the remaining two through PATCH (parent_id needs a real ticket)
+    r = _patch(client, n["headers"], t["id"],
+               {"parent_id": t0["id"]})
+    assert r.status_code == 200, r.text
+    t = assert_ticket(r.json())
+    assert t["assignee_agent_id"] is None
+    assert t["parent_id"] == t0["id"]
+    assert t["due_at"] is not None
+    assert t["estimate"] == 1.5
+    assert t["machine_check_command"] == "make check"
+
+    r = _patch(client, n["headers"], t["id"],
+               {"assignee_agent_id": None, "parent_id": None,
+                "due_at": None, "estimate": None,
+                "machine_check_command": None})
+    assert r.status_code == 200, r.text
+    t2 = assert_ticket(r.json())
+    for key in ("assignee_agent_id", "parent_id", "due_at", "estimate",
+                "machine_check_command"):
+        assert t2[key] is None, key
+
+    r = client.get("/api/v1/tickets/{}".format(t["id"]), headers=n["headers"])
+    assert r.status_code == 200
+    g = assert_get_ticket(r.json())
+    for key in ("assignee_agent_id", "parent_id", "due_at", "estimate",
+                "machine_check_command"):
+        assert g[key] is None, key
+
+    events = events_of(client, n["headers"], t["id"])
+    assert len(events) == 2
+    e = assert_event(events[1])
+    assert e["kind"] == "updated"
+    assert set(e["detail"]["changes"].keys()) == {
+        "assignee_agent_id", "parent_id", "due_at", "estimate",
+        "machine_check_command"}
+
+
+def test_ac_26_null_on_required(client, new_user, new_project, new_agent):
+    m, n, admin, proj, t = _patch_setup(client, new_user, new_project,
+                                        new_agent)
+    before = assert_get_ticket(client.get("/api/v1/tickets/{}".format(t["id"]),
+                                          headers=n["headers"]).json())
+    before_body = {k: before[k] for k in TICKET_KEYS}
+    events_before = events_of(client, n["headers"], t["id"])
+
+    for field in ("title", "acceptance_criteria", "description", "type",
+                  "priority", "labels", "depends_on", "requires_verdict",
+                  "min_tier", "max_attempts", "metadata"):
+        r = _patch(client, n["headers"], t["id"], {field: None})
+        b = expect_error(r, 422, "validation_failed")
+        assert any(x == field or x.startswith(field + ".")
+                   for x in named_fields(b)), (field, named_fields(b))
+        r = client.get("/api/v1/tickets/{}".format(t["id"]),
+                       headers=n["headers"])
+        after = assert_get_ticket(r.json())
+        for key in TICKET_KEYS:
+            assert after[key] == before_body[key], (field, key)
+    assert len(events_of(client, n["headers"], t["id"])) == len(events_before)
+
+
+def test_ac_26_arrays_replace(client, new_user, new_project, new_agent):
+    m, n, admin, proj, t = _patch_setup(client, new_user, new_project,
+                                        new_agent)
+    r = _patch(client, n["headers"], t["id"], {"labels": ["a", "b"]})
+    assert r.status_code == 200, r.text
+    t = assert_ticket(r.json())
+    assert t["labels"] == ["a", "b"]
+
+    r = _patch(client, n["headers"], t["id"], {"labels": ["c", "b"]})
+    assert r.status_code == 200, r.text
+    t = assert_ticket(r.json())
+    assert t["labels"] == ["b", "c"]
+
+    r = _patch(client, n["headers"], t["id"], {"labels": []})
+    assert r.status_code == 200, r.text
+    assert assert_ticket(r.json())["labels"] == []
+
+    t1 = t
+    t2 = assert_ticket(create_ticket(client, m["headers"], proj["id"]).json())
+    t3 = assert_ticket(create_ticket(client, m["headers"], proj["id"]).json())
+    r = _patch(client, n["headers"], t1["id"],
+               {"depends_on": [t2["id"], t3["id"]]})
+    assert r.status_code == 200, r.text
+    t = assert_ticket(r.json())
+    assert t["depends_on"] == sorted([t2["id"], t3["id"]])
+
+    r = _patch(client, n["headers"], t1["id"],
+               {"depends_on": ["PRJ-{}".format(t3["number"])]})
+    assert r.status_code == 200, r.text
+    t = assert_ticket(r.json())
+    assert t["depends_on"] == [t3["id"]]
+
+    r = _patch(client, n["headers"], t1["id"], {"depends_on": []})
+    assert r.status_code == 200, r.text
+    assert assert_ticket(r.json())["depends_on"] == []
+
+
+def test_ac_26_event_lists_changes(client, new_user, new_project, new_agent):
+    clock.set_for_tests(FIXED)
+    m, n, admin, proj, t = _patch_setup(client, new_user, new_project,
+                                        new_agent)
+    events = events_of(client, n["headers"], t["id"])
+    assert len(events) == 1
+
+    new_time = FIXED + timedelta(hours=1)
+    clock.set_for_tests(new_time)
+    old_title = t["title"]
+    r = _patch(client, n["headers"], t["id"],
+               {"title": "Changed", "priority": t["priority"],
+                "due_at": "2026-12-02T09:30:00Z", "labels": ["z", "y"]})
+    assert r.status_code == 200, r.text
+    assert_ticket(r.json())
+
+    events = events_of(client, n["headers"], t["id"])
+    assert len(events) == 2
+    e = assert_event(events[1])
+    assert e["kind"] == "updated"
+    assert e["run_id"] is None
+    assert e["created_by"] == n["ref"]
+    assert e["created_at"] == ts(new_time)
+    assert e["detail"] == {
+        "changes": {
+            "title": [old_title, "Changed"],
+            "due_at": [None, "2026-12-02T09:30:00.000Z"],
+            "labels": [[], ["y", "z"]],
+        }
+    }
+    assert "priority" not in e["detail"]["changes"]
+
+
+def test_ac_26_no_change_no_event(client, new_user, new_project, new_agent):
+    clock.set_for_tests(FIXED)
+    m, n, admin, proj, t = _patch_setup(client, new_user, new_project,
+                                        new_agent)
+    r = _patch(client, n["headers"], t["id"], {"title": "Set once"})
+    assert r.status_code == 200, r.text
+    t = assert_ticket(r.json())
+    r = _patch(client, n["headers"], t["id"],
+               {"due_at": "2026-12-01T10:00:00+02:00", "labels": ["a", "b"]})
+    assert r.status_code == 200, r.text
+    t = assert_ticket(r.json())
+    updated_at = t["updated_at"]
+    updated_by = t["updated_by"]
+
+    clock.set_for_tests(FIXED + timedelta(hours=1))
+    for body in ({},
+                 {"title": "Set once"},
+                 {"labels": ["b", "a"]},
+                 {"due_at": "2026-12-01T09:00:00+01:00"}):
+        r = _patch(client, n["headers"], t["id"], body)
+        assert r.status_code == 200, r.text
+        after = assert_ticket(r.json())
+        assert after["updated_at"] == updated_at
+        assert after["updated_by"] == updated_by
+    assert len(events_of(client, n["headers"], t["id"])) == 2
+
+
+def test_ac_26_policy_and_assignee(client, new_user, new_project, new_agent):
+    m, n, admin, proj, t = _patch_setup(client, new_user, new_project,
+                                        new_agent)
+    r = _patch(client, n["headers"], t["id"],
+               {"requires_verdict": False, "min_tier": 4, "max_attempts": 1})
+    assert r.status_code == 200, r.text
+    t2 = assert_ticket(r.json())
+    assert t2["requires_verdict"] is False
+    assert t2["min_tier"] == 4
+    assert t2["max_attempts"] == 1
+
+    verifier = make_agent_token(client, admin["headers"], "verifier")
+    r = _patch(client, n["headers"], t["id"],
+               {"assignee_agent_id": verifier["id"]})
+    b = expect_error(r, 422, "validation_failed")
+    assert any(x == "assignee_agent_id" or
+               x.startswith("assignee_agent_id.") for x in named_fields(b))
+
+
+def test_ac_26_who(client, new_user, new_project, new_agent):
+    m = new_user(role="member")
+    n = new_user(role="member")
+    viewer = new_user(role="viewer")
+    none_user = new_user(role="none")
+    proj = new_project(key="WHO", grants={m["id"]: "member",
+                                          n["id"]: "member",
+                                          viewer["id"]: "viewer",
+                                          none_user["id"]: "none"})
+    t = assert_ticket(create_ticket(client, m["headers"], proj["id"]).json())
+
+    r = _patch(client, viewer["headers"], t["id"], {"title": "x"})
+    expect_error(r, 403, "forbidden")
+
+    # control: M gets 200
+    r = _patch(client, n["headers"], t["id"], {"title": "By N"})
+    assert r.status_code == 200, r.text
+
+    r = _patch(client, none_user["headers"], t["id"], {"title": "x"})
+    expect_error(r, 404, "not_found")
+
+    r = _patch(client, {}, t["id"], {"title": "x"})
+    expect_error(r, 401, "unauthenticated")
+
+    r = _patch(client, n["headers"], "PRJ-9", {"title": "x"})
+    expect_error(r, 404, "not_found")
+
+    # archived: 409 with details; paused: 200
+    archived = new_project(key="ARC", status="archived",
+                           grants={m["id"]: "member", n["id"]: "member"})
+    ta = assert_ticket(create_ticket(client, m["headers"], archived["id"]).json())
+    r = _patch(client, m["headers"], ta["id"], {"title": "x"})
+    body = expect_error(r, 409, "project_not_active")
+    assert body["error"]["details"] == {"status": "archived"}
+
+    paused = new_project(key="PSD", status="paused",
+                         grants={m["id"]: "member", n["id"]: "member"})
+    tp = assert_ticket(create_ticket(client, m["headers"], paused["id"]).json())
+    r = _patch(client, m["headers"], tp["id"], {"title": "Paused ok"})
+    assert r.status_code == 200, r.text
+    assert assert_ticket(r.json())["title"] == "Paused ok"
+
+    # after each refusal the title is unchanged
+    r = client.get("/api/v1/tickets/{}".format(t["id"]), headers=m["headers"])
+    assert assert_get_ticket(r.json())["title"] == "By N"
+    r = client.get("/api/v1/tickets/{}".format(ta["id"]), headers=m["headers"])
+    assert assert_get_ticket(r.json())["title"] == "Do the thing"
+
+
+def test_ac_26_patch_in_every_status(client, new_user, new_project, new_agent,
+                                     new_ticket):
+    m, n, admin, proj, t = _patch_setup(client, new_user, new_project,
+                                        new_agent)
+    done = new_ticket(proj, status="done")
+    r = _patch(client, n["headers"], done["ref"], {"title": "x"})
+    assert r.status_code == 200, r.text
+    t2 = assert_ticket(r.json())
+    assert t2["status"] == "done"
+    assert t2["title"] == "x"
+
+    for field, value in (("status", "open"), ("number", 1),
+                         ("project_id", "0" * 26),
+                         ("blocked_reason", "a reason")):
+        r = _patch(client, n["headers"], t["id"], {field: value})
+        b = expect_error(r, 422, "validation_failed")
+        assert any(x == field or x.startswith(field + ".")
+                   for x in named_fields(b)), (field, named_fields(b))
+
+
+# --- AC-27: no agent may PATCH (D13) -----------------------------------------
+
+
+def test_ac_27_no_agent_may_patch(client, new_user, new_project, new_agent):
+    m = new_user(role="member")
+    admin = new_user(role="admin")
+    proj = new_project(key="AGT", grants={m["id"]: "member"})
+    worker = make_agent_token(client, admin["headers"], "worker")
+    r = create_ticket(client, worker["headers"], proj["id"])
+    assert r.status_code == 201, r.text
+    t = assert_ticket(r.json())
+
+    # control: a member's patch of another field is 200
+    r = _patch(client, m["headers"], t["id"], {"title": "By member"})
+    assert r.status_code == 200, r.text
+
+    verifier = make_agent_token(client, admin["headers"], "verifier")
+    runner = make_agent_token(client, admin["headers"], "runner")
+    for agent in (worker, verifier, runner):
+        r = _patch(client, agent["headers"], t["id"], {"title": "x"})
+        expect_error(r, 403, "forbidden")
+
+    r = client.get("/api/v1/tickets/{}".format(t["id"]), headers=m["headers"])
+    assert assert_get_ticket(r.json())["title"] == "By member"
+    events = events_of(client, m["headers"], t["id"])
+    assert len(events) == 2
+    for e in events:
+        assert e["created_by"] in (worker["ref"], m["ref"]), e["created_by"]
+        if e["kind"] == "updated":
+            assert e["created_by"] == m["ref"]

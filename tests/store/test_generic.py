@@ -26,7 +26,8 @@ def test_contract_01_audit_columns(store):
 
     # A second, committed transaction must see the row (10.5 contract 1:
     # audit columns come from the transaction's actor and clock).
-    later = clock.now().replace(microsecond=fixed.microsecond + 1)
+    from datetime import timedelta
+    later = fixed + timedelta(seconds=5)
     clock.set_for_tests(later)
     try:
         with store.transaction("user:bob") as tx2:

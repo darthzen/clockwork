@@ -6,7 +6,7 @@ from datetime import timedelta
 from clockwork import auth, ids
 from clockwork.config import ConfigError
 from clockwork.errors import ApiError
-from clockwork.present import page, token, user
+from clockwork.present import page, token, ts, user
 from clockwork.store import UniqueViolation
 
 ROLES = ("none", "viewer", "member", "admin", "owner")
@@ -14,7 +14,7 @@ ROLES = ("none", "viewer", "member", "admin", "owner")
 
 def login(store, email: str, password: str, ttl_hours: int) -> dict:
     with store.transaction("system") as tx:
-        row = tx.get("users", {"email": email.lower()})
+        row = tx.find_user_by_email(email)
         if row is None or not row["is_active"] or not auth.verify_password(row["password_hash"], password):
             raise ApiError("invalid_credentials", "Email or password is wrong.")
         tx.actor = "user:" + row["id"]
@@ -27,7 +27,7 @@ def login(store, email: str, password: str, ttl_hours: int) -> dict:
             "name": "",
             "expires_at": tx.now + timedelta(hours=ttl_hours),
         })
-        return {"token": tok, "expires_at": record["expires_at"], "user": user(row)}
+        return {"token": tok, "expires_at": ts(record["expires_at"]), "user": user(row)}
 
 
 def logout(store, principal) -> dict:
@@ -144,7 +144,7 @@ def create_user(store, principal, email: str, display_name: str, password: str, 
                 "is_active": True,
             })
         except UniqueViolation:
-            raise ApiError("email_taken", "A user with this email already exists.")
+            raise ApiError("email_taken", "A user with this email already exists.") from None
         return user(row)
 
 
@@ -159,7 +159,7 @@ def _may_change(tx, principal, target: dict, role: str | None, is_active: bool |
             raise ApiError("forbidden", "An admin cannot change an admin or owner.")
         if role is not None and role not in ROLES[:3]:
             raise ApiError("forbidden", "An admin can only set a role below admin.")
-    demotes = (role is not None and role != "owner") or (is_active is False)
+    demotes = (role is not None and role != target["role"]) or (is_active is False)
     if demotes and target["role"] == "owner" and target["is_active"] and tx.count_active_owners() == 1:
         raise ApiError("last_owner", "The last active owner cannot be demoted or deactivated.")
 
@@ -172,10 +172,8 @@ def patch_user(store, principal, user_id: str, changes: dict) -> dict:
         self = principal.kind == "user" and principal.id == user_id
         caller_rank = auth.RANK[principal.row["role"]] if principal.kind == "user" else auth.RANK["none"]
         admin_plus = caller_rank >= auth.RANK["admin"]
-        role = changes.get("role")
-        is_active = changes.get("is_active")
         if "role" in changes or "is_active" in changes:
-            _may_change(tx, principal, target, role, is_active)
+            _may_change(tx, principal, target, changes.get("role"), changes.get("is_active"))
         values = {}
         if "display_name" in changes:
             if not self and not admin_plus:
@@ -189,11 +187,13 @@ def patch_user(store, principal, user_id: str, changes: dict) -> dict:
                                    {"fields": [{"field": "current_password", "message": "required and correct"}]})
             elif not admin_plus:
                 raise ApiError("forbidden", "This needs the global role admin.")
+            elif auth.RANK[target["role"]] >= auth.RANK["admin"]:
+                raise ApiError("forbidden", "An admin cannot change an admin or owner.")
             values["password_hash"] = auth.hash_password(changes["password"])
-        if role is not None:
-            values["role"] = role
-        if is_active is not None:
-            values["is_active"] = is_active
+        if changes.get("role") is not None:
+            values["role"] = changes["role"]
+        if changes.get("is_active") is not None:
+            values["is_active"] = changes["is_active"]
         row = tx.update("users", {"id": user_id}, values)
         return user(row)
 

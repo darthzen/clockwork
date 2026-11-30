@@ -121,11 +121,11 @@ def list_users(store, principal, limit: int, cursor: str | None) -> dict:
 
 def get_user(store, principal, user_id: str) -> dict:
     with store.transaction(principal.ref) as tx:
-        if user_id != principal.id:
-            auth.require_global_role(principal, "admin")
         row = tx.get("users", {"id": user_id})
         if row is None:
             raise ApiError("not_found", "No such resource.")
+        if user_id != principal.id:
+            auth.require_global_role(principal, "admin")
         return user(row)
 
 

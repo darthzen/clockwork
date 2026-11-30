@@ -1,8 +1,9 @@
 """Request bodies of 5.10 (WP-03). Rules of 2.10 as Field constraints."""
 
 from datetime import datetime
+from typing import Annotated
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, field_validator
 
 
 class _Base(BaseModel):
@@ -46,9 +47,18 @@ class UserCreateBody(_Base):
         return v.lower()
 
 
+def _no_null(v):
+    if v is None:
+        raise ValueError("must not be null")
+    return v
+
+
 class UserPatchBody(_Base):
-    display_name: str | None = Field(default=None, min_length=1, max_length=100)
-    password: str | None = Field(default=None, min_length=12, max_length=200)
-    current_password: str | None = None
-    role: str | None = Field(default=None, pattern="^(none|viewer|member|admin|owner)$")
-    is_active: bool | None = None
+    display_name: Annotated[str | None, BeforeValidator(_no_null)] = Field(
+        default=None, min_length=1, max_length=100)
+    password: Annotated[str | None, BeforeValidator(_no_null)] = Field(
+        default=None, min_length=12, max_length=200)
+    current_password: Annotated[str | None, BeforeValidator(_no_null)] = None
+    role: Annotated[str | None, BeforeValidator(_no_null)] = Field(
+        default=None, pattern="^(none|viewer|member|admin|owner)$")
+    is_active: Annotated[bool | None, BeforeValidator(_no_null)] = None

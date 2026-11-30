@@ -731,3 +731,16 @@ def test_ac_12_only_admin_or_self_may_patch(client, new_user, new_agent):
     after = client.get("/api/v1/users/" + owner["id"], headers=owner["headers"]).json()
     assert after["display_name"] == before["display_name"]
     assert after["updated_by"] == before["updated_by"]
+
+
+def test_ac_12_patch_null_is_422(client, new_user):
+    owner = new_user(role="owner")
+    member = new_user(role="member")
+    clock.set_for_tests(FIXED)
+
+    for field in ("display_name", "password", "current_password", "role", "is_active"):
+        r = client.patch("/api/v1/users/" + member["id"], json={field: None},
+                         headers=owner["headers"])
+        expect_error(r, 422, "validation_failed")
+        body = r.json()
+        assert field in [f["field"] for f in body["error"]["details"]["fields"]]

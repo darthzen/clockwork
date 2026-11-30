@@ -184,9 +184,9 @@ def patch_user(store, principal, user_id: str, changes: dict) -> dict:
                     raise ApiError("validation_failed", "The current password is wrong.",
                                    {"fields": [{"field": "current_password", "message": "required and correct"}]})
             values["password_hash"] = auth.hash_password(changes["password"])
-        if changes.get("role") is not None:
+        if "role" in changes:
             values["role"] = changes["role"]
-        if changes.get("is_active") is not None:
+        if "is_active" in changes:
             values["is_active"] = changes["is_active"]
         row = tx.update("users", {"id": user_id}, values)
         return user(row)

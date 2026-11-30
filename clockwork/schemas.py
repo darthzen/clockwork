@@ -62,3 +62,29 @@ class UserPatchBody(_Base):
     role: Annotated[str | None, BeforeValidator(_no_null)] = Field(
         default=None, pattern="^(none|viewer|member|admin|owner)$")
     is_active: Annotated[bool | None, BeforeValidator(_no_null)] = None
+
+
+class ProjectCreateBody(_Base):
+    key: str = Field(pattern="^[A-Z][A-Z0-9]{1,9}$")
+    name: str = Field(min_length=1, max_length=100)
+    description: str = ""
+    default_requires_verdict: bool = True
+    default_min_tier: int = Field(default=2, ge=1, le=4)
+    default_max_attempts: int = Field(default=5, ge=1, le=20)
+
+
+class ProjectPatchBody(_Base):
+    name: Annotated[str | None, BeforeValidator(_no_null)] = Field(
+        default=None, min_length=1, max_length=100)
+    description: Annotated[str | None, BeforeValidator(_no_null)] = None
+    status: Annotated[str | None, BeforeValidator(_no_null)] = Field(
+        default=None, pattern="^(active|paused|archived)$")
+    default_requires_verdict: Annotated[bool | None, BeforeValidator(_no_null)] = None
+    default_min_tier: Annotated[int | None, BeforeValidator(_no_null)] = Field(
+        default=None, ge=1, le=4)
+    default_max_attempts: Annotated[int | None, BeforeValidator(_no_null)] = Field(
+        default=None, ge=1, le=20)
+
+
+class PermissionBody(_Base):
+    role: str = Field(pattern="^(none|viewer|member|admin|owner)$")

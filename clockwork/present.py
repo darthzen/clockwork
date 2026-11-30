@@ -25,3 +25,13 @@ def page(rows: list, limit: int, present) -> dict:
     else:
         items, next_cursor = rows, None
     return {"items": [present(row) for row in items], "next_cursor": next_cursor}
+
+
+def project(row: dict) -> dict:
+    """5.2: the projects row in column order, datetimes via ts."""
+    return {k: ts(v) if k.endswith("_at") else v for k, v in row.items()}
+
+
+def permission(row: dict) -> dict:
+    """5.2: the project_permissions row in column order, datetimes via ts."""
+    return {k: ts(v) if k.endswith("_at") else v for k, v in row.items()}

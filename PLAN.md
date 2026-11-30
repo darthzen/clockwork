@@ -1,8 +1,7 @@
-# Agentic Ticketing System — Spec
+# Clockwork
 
-Status: draft for sign-off, v1. It is locked once section 13 is answered. Supersedes notes/draft-v0.1.md where the two differ.
+A ticket store for work done by AI agents, with per-run cost and quality data.
 Decisions D1–D10 in DECISIONS.md are fixed; this spec implements them.
-
 ## 1. Purpose and Non-Goals
 ### 1.1 Purpose
 
@@ -71,7 +70,7 @@ in either direction.
 | column | type | notes |
 |---|---|---|
 | id | TEXT PK | ULID |
-| key | TEXT UNIQUE | short uppercase prefix, e.g. "GWN" |
+| key | TEXT UNIQUE | short uppercase prefix, e.g. "PRJ" |
 | name | TEXT | |
 | description | TEXT | optional |
 | status | TEXT | active / paused / archived |
@@ -96,7 +95,7 @@ One credential per principal; an agent is not a user.
 |---|---|---|
 | id | TEXT PK | ULID |
 | project_id | TEXT | FK projects |
-| number | INTEGER | unique within project, human id = key-number, e.g. GWN-001 |
+| number | INTEGER | unique within project, human id = key-number, e.g. PRJ-001 |
 | title | TEXT | |
 | description | TEXT | what to do |
 | acceptance_criteria | TEXT | how success is judged (D6) |
@@ -151,7 +150,7 @@ An agent is a named worker: a model endpoint plus parameters plus tools
 | column | type | notes |
 |---|---|---|
 | id | TEXT PK | ULID |
-| name | TEXT UNIQUE | e.g. "gwen-front" |
+| name | TEXT UNIQUE | e.g. "front-agent" |
 | endpoint_id | TEXT | FK model_endpoints |
 | parameters | TEXT | JSON: temperature, top_p, top_k, min_p, max_output_tokens, reasoning_effort, plus any extra keys |
 | parameters_hash | TEXT | canonical hash of parameters, see 2.15 |
@@ -168,7 +167,7 @@ Where a model is served and what it costs (D7, D8).
 | column | type | notes |
 |---|---|---|
 | id | TEXT PK | ULID |
-| name | TEXT UNIQUE | e.g. "openrouter", "lab-v100-a" |
+| name | TEXT UNIQUE | e.g. "openrouter", "local-gpu-a" |
 | kind | TEXT | cloud / local |
 | base_url | TEXT | for local servers |
 | provider_api | TEXT | for cloud: the API to fetch generation records from (7.5) |
@@ -565,7 +564,7 @@ the verified cost and count the run in its group's mismatch total.
 
 ### 7.4 Worked example — local run
 
-Endpoint "lab-v100-a": $0.35 per GPU-hour, 1 GPU. Run used 90 seconds of
+Endpoint "local-gpu-a": $0.35 per GPU-hour, 1 GPU. Run used 90 seconds of
 measured inference time and moved 15,700 tokens (12,500 input + 3,200
 output).
 
@@ -692,7 +691,7 @@ Each item is testable against a running v1.
 1. A user logs in with email and password and gets a session token.
 2. An owner creates a project and a second user with no grant sees it as
    viewer only; a member grant lets the second user create tickets.
-3. Creating tickets in a project numbers them GWN-001, GWN-002, ... within
+3. Creating tickets in a project numbers them PRJ-001, PRJ-002, ... within
    the project, and the number survives restart.
 4. An agent with its own token claims an open ticket; a second claim on the
    same ticket returns 409.
@@ -719,13 +718,13 @@ Each item is testable against a running v1.
     them on its detail view and in the event history.
 16. Every row returned by any endpoint carries created_by and updated_by
     matching the acting principal (D4).
-## 13. Needs Rick's Sign-Off
+## 13. Open Decisions
 
-The four items DECISIONS.md leaves undecided, plus my own doubts. Each has
-my proposed answer.
+The four items DECISIONS.md leaves undecided, plus two the spec raises. Each has
+its proposed answer.
 
 ### 13.1 Ticket numbering: per-project or global?
-Proposed: per-project sequential (GWN-001). It matches how tickets are read
+Proposed: per-project sequential (PRJ-001). It matches how tickets are read
 out loud and keeps each project's history independent. Cost: the same number
 can exist in two projects, so the human id is always key-number.
 
@@ -744,12 +743,12 @@ Proposed: a runner reports the result. The check command often needs the
 agent's working tree and secrets; the store should not hold those. The store
 stores the command, the exit code and the output tail (2.9).
 
-### 13.5 Mismatch threshold (my doubt)
+### 13.5 Mismatch threshold (Proposed)
 Proposed: flag when reported and verified cost differ by more than 5%, or
 when the model differs at all. One threshold keeps the flag meaningful
 without a per-endpoint config.
 
-### 13.6 Heartbeat timeout (my doubt)
+### 13.6 Heartbeat timeout (Proposed)
 Proposed: 2 minutes of silence marks a run abandoned, heartbeat cadence 30
 seconds. Long enough for a slow tool call, short enough that a dead process
 does not hold a ticket.

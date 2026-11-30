@@ -38,9 +38,8 @@ def login(client, email, password):
                        json={"email": email, "password": password})
 
 
-def _bootstrap_env(monkeypatch, email, password):
-    monkeypatch.setenv("CLOCKWORK_DATABASE_URL",
-                       os.environ["CLOCKWORK_TEST_DATABASE_URL"])
+def _bootstrap_env(monkeypatch, database_url, email, password):
+    monkeypatch.setenv("CLOCKWORK_DATABASE_URL", database_url)
     monkeypatch.setenv("CLOCKWORK_JOBS_ENABLED", "false")
     monkeypatch.setenv("CLOCKWORK_BOOTSTRAP_EMAIL", email)
     monkeypatch.setenv("CLOCKWORK_BOOTSTRAP_PASSWORD", password)
@@ -60,7 +59,7 @@ def test_ac_07_bootstrap_creates_one_owner(store, monkeypatch):
 
     email = "First.Owner@Example.com"
     password = "bootstrap-password-1"
-    _bootstrap_env(monkeypatch, email, password)
+    _bootstrap_env(monkeypatch, os.environ["CLOCKWORK_TEST_DATABASE_URL"], email, password)
     try:
         with TestClient(create_app()) as c:
             r = login(c, email, password)
@@ -83,13 +82,15 @@ def test_ac_07_second_startup_with_other_email_leaves_one_row(store, monkeypatch
     from clockwork import runtime
     from clockwork.main import create_app
 
-    _bootstrap_env(monkeypatch, "First.Owner@Example.com", "bootstrap-password-1")
+    _bootstrap_env(monkeypatch, os.environ["CLOCKWORK_TEST_DATABASE_URL"],
+                   "First.Owner@Example.com", "bootstrap-password-1")
     try:
         with TestClient(create_app()) as c:
             pass
         first = _count_users(store)
         assert len(first) == 1
-        _bootstrap_env(monkeypatch, "Second.Owner@Example.com", "bootstrap-password-2")
+        _bootstrap_env(monkeypatch, os.environ["CLOCKWORK_TEST_DATABASE_URL"],
+                       "Second.Owner@Example.com", "bootstrap-password-2")
         with TestClient(create_app()) as c:
             pass
         rows = _count_users(store)
@@ -103,8 +104,7 @@ def test_ac_07_only_one_bootstrap_variable_creates_nothing(store, monkeypatch):
     from clockwork import runtime
     from clockwork.main import create_app
 
-    monkeypatch.setenv("CLOCKWORK_DATABASE_URL",
-                       os.environ["CLOCKWORK_TEST_DATABASE_URL"])
+    monkeypatch.setenv("CLOCKWORK_DATABASE_URL", os.environ["CLOCKWORK_TEST_DATABASE_URL"])
     monkeypatch.setenv("CLOCKWORK_JOBS_ENABLED", "false")
     monkeypatch.setenv("CLOCKWORK_BOOTSTRAP_EMAIL", "Owner@Example.com")
     monkeypatch.delenv("CLOCKWORK_BOOTSTRAP_PASSWORD", raising=False)
@@ -120,7 +120,8 @@ def test_ac_07_short_password_exits_with_config_error(store, monkeypatch):
     from clockwork import runtime
     from clockwork.main import create_app
 
-    _bootstrap_env(monkeypatch, "Owner@Example.com", "short")
+    _bootstrap_env(monkeypatch, os.environ["CLOCKWORK_TEST_DATABASE_URL"],
+                   "Owner@Example.com", "short")
     try:
         with pytest.raises(Exception, match="ConfigError|CLOCKWORK_BOOTSTRAP_PASSWORD"):
             with TestClient(create_app()) as c:
@@ -435,3 +436,262 @@ def test_ac_10_users_list_and_get(client, new_user):
                  403, "forbidden")
     expect_error(client.get("/api/v1/users/does-not-exist", headers=owner["headers"]),
                  404, "not_found")
+
+
+# --- AC-11: tokens for others ----------------------------------------------
+
+
+def test_ac_11_noone_creates_a_token_for_another_user(client, new_user):
+    other = new_user(role="member")
+    owner = new_user(role="owner")
+    admin = new_user(role="admin")
+    member = new_user(role="member")
+    clock.set_for_tests(FIXED)
+
+    for headers in (owner["headers"], admin["headers"], member["headers"]):
+        r = client.post("/api/v1/auth/tokens",
+                        json={"name": "stolen", "principal": other["ref"]},
+                        headers=headers)
+        expect_error(r, 403, "forbidden")
+
+    r = client.get("/api/v1/auth/tokens?principal=" + other["ref"],
+                   headers=owner["headers"])
+    assert r.status_code == 200
+    no_secrets(r)
+    assert len(r.json()["items"]) == 1   # only the fixture token
+
+
+def test_ac_11_admin_creates_agent_token_member_cannot(client, new_user, new_agent):
+    admin = new_user(role="admin")
+    member = new_user(role="member")
+    agent = new_agent()
+    clock.set_for_tests(FIXED)
+
+    r = client.post("/api/v1/auth/tokens",
+                    json={"name": "agent-ci", "principal": agent["ref"]},
+                    headers=admin["headers"])
+    assert r.status_code == 201
+    no_secrets(r)
+    body = r.json()
+    assert body["record"]["principal"] == agent["ref"]
+    assert body["record"]["kind"] == "api"
+    r = client.get("/api/v1/auth/me",
+                   headers={"Authorization": "Bearer " + body["token"]})
+    assert r.status_code == 200
+    no_secrets(r)
+    assert r.json()["principal"] == agent["ref"]
+
+    expect_error(client.post("/api/v1/auth/tokens",
+                             json={"name": "agent-ci", "principal": agent["ref"]},
+                             headers=member["headers"]),
+                 403, "forbidden")
+
+
+def test_ac_11_agent_cannot_touch_tokens(client, new_user, new_agent):
+    user = new_user()
+    agent = new_agent()
+    clock.set_for_tests(FIXED)
+
+    expect_error(client.post("/api/v1/auth/tokens", json={"name": "x"},
+                             headers=agent["headers"]),
+                 403, "forbidden")
+    expect_error(client.get("/api/v1/auth/tokens", headers=agent["headers"]),
+                 403, "forbidden")
+    r = client.post("/api/v1/auth/tokens", json={"name": "mine"},
+                    headers=user["headers"])
+    record = r.json()["record"]
+    expect_error(client.delete("/api/v1/auth/tokens/" + record["id"],
+                               headers=agent["headers"]),
+                 403, "forbidden")
+
+
+# --- AC-12: user rules ------------------------------------------------------
+
+
+def test_ac_12_admin_creates_member_and_validation(client, new_user):
+    admin = new_user(role="admin")
+    clock.set_for_tests(FIXED)
+    email = "New.Member@Example.com"
+
+    r = client.post("/api/v1/users",
+                    json={"email": email, "display_name": "New Member",
+                          "password": "new-member-password", "role": "member"},
+                    headers=admin["headers"])
+    assert r.status_code == 201
+    no_secrets(r)
+    user = r.json()
+    assert list(user.keys()) == USER_KEYS
+    assert user["role"] == "member"
+    assert user["created_by"] == admin["ref"]
+    assert user["email"] == email.lower()
+    assert login(client, user["email"], "new-member-password").status_code == 200
+
+    r = client.post("/api/v1/users",
+                    json={"email": email.upper(), "display_name": "New Member",
+                          "password": "new-member-password", "role": "member"},
+                    headers=admin["headers"])
+    expect_error(r, 409, "email_taken")
+
+    base = {"display_name": "Bad", "password": "bad-password-12345", "role": "member"}
+    r = client.post("/api/v1/users",
+                    json={**base, "email": "x@y.com", "password": "a" * 11},
+                    headers=admin["headers"])
+    expect_error(r, 422, "validation_failed")
+    r = client.post("/api/v1/users",
+                    json={**base, "email": "no-at-sign"},
+                    headers=admin["headers"])
+    expect_error(r, 422, "validation_failed")
+    r = client.post("/api/v1/users",
+                    json={**base, "email": "x@y.com", "role": "boss"},
+                    headers=admin["headers"])
+    expect_error(r, 422, "validation_failed")
+
+
+def test_ac_12_admin_role_limits(client, new_user):
+    admin = new_user(role="admin")
+    owner = new_user(role="owner")
+    clock.set_for_tests(FIXED)
+
+    for role in ("admin", "owner"):
+        r = client.post("/api/v1/users",
+                        json={"email": "high-" + role + "@example.com",
+                              "display_name": "High", "password": "high-role-password",
+                              "role": role},
+                        headers=admin["headers"])
+        expect_error(r, 403, "forbidden")
+
+    r = client.post("/api/v1/users",
+                    json={"email": "made-admin@example.com", "display_name": "Made Admin",
+                          "password": "made-admin-password", "role": "admin"},
+                    headers=owner["headers"])
+    assert r.status_code == 201
+    no_secrets(r)
+    assert r.json()["role"] == "admin"
+
+
+def test_ac_12_admin_cannot_change_owner(client, new_user):
+    owner = new_user(role="owner")
+    admin = new_user(role="admin")
+    member = new_user(role="member")
+    clock.set_for_tests(FIXED)
+
+    for values in ({"role": "admin"}, {"is_active": False}, {"password": "owner-new-password"}):
+        r = client.patch("/api/v1/users/" + owner["id"], json=values,
+                         headers=admin["headers"])
+        expect_error(r, 403, "forbidden")
+    assert login(client, owner["email"], owner["password"]).status_code == 200
+
+    expect_error(client.patch("/api/v1/users/" + member["id"],
+                              json={"role": "admin"}, headers=admin["headers"]),
+                 403, "forbidden")
+    r = client.patch("/api/v1/users/" + member["id"],
+                     json={"role": "viewer"}, headers=admin["headers"])
+    assert r.status_code == 200
+    no_secrets(r)
+    assert r.json()["role"] == "viewer"
+
+
+def test_ac_12_last_active_owner(client, new_user):
+    owner = new_user(role="owner")
+    clock.set_for_tests(FIXED)
+
+    expect_error(client.patch("/api/v1/users/" + owner["id"],
+                              json={"role": "admin"}, headers=owner["headers"]),
+                 409, "last_owner")
+    expect_error(client.patch("/api/v1/users/" + owner["id"],
+                              json={"is_active": False}, headers=owner["headers"]),
+                 409, "last_owner")
+    r = client.get("/api/v1/users/" + owner["id"], headers=owner["headers"])
+    no_secrets(r)
+    assert r.json()["role"] == "owner"
+    assert r.json()["is_active"] is True
+
+    # A second, INACTIVE owner does not count.
+    r = client.post("/api/v1/users",
+                    json={"email": "second-owner@example.com",
+                          "display_name": "Second Owner",
+                          "password": "second-owner-passw", "role": "owner"},
+                    headers=owner["headers"])
+    assert r.status_code == 201
+    no_secrets(r)
+    second = r.json()
+    client.patch("/api/v1/users/" + second["id"], json={"is_active": False},
+                 headers=owner["headers"])
+    expect_error(client.patch("/api/v1/users/" + owner["id"],
+                              json={"role": "admin"}, headers=owner["headers"]),
+                 409, "last_owner")
+
+    # Two ACTIVE owners: demoting one is fine, the last one is not.
+    client.patch("/api/v1/users/" + second["id"], json={"is_active": True},
+                 headers=owner["headers"])
+    r = client.patch("/api/v1/users/" + second["id"],
+                     json={"role": "admin"}, headers=owner["headers"])
+    assert r.status_code == 200
+    no_secrets(r)
+    expect_error(client.patch("/api/v1/users/" + owner["id"],
+                              json={"role": "admin"}, headers=owner["headers"]),
+                 409, "last_owner")
+
+
+def test_ac_12_self_changes(client, new_user):
+    member = new_user(role="member")
+    clock.set_for_tests(FIXED)
+
+    r = client.patch("/api/v1/users/" + member["id"],
+                     json={"display_name": "Renamed"}, headers=member["headers"])
+    assert r.status_code == 200
+    no_secrets(r)
+    assert r.json()["display_name"] == "Renamed"
+
+    new_password = "member-new-password"
+    r = client.patch("/api/v1/users/" + member["id"],
+                     json={"password": new_password,
+                           "current_password": member["password"]},
+                     headers=member["headers"])
+    assert r.status_code == 200
+    no_secrets(r)
+    assert login(client, member["email"], new_password).status_code == 200
+    expect_error(login(client, member["email"], member["password"]),
+                 401, "invalid_credentials")
+
+    for values in ({"password": "another-new-password",
+                    "current_password": "wrong-current-pass"},
+                   {"password": "another-new-password"}):
+        r = client.patch("/api/v1/users/" + member["id"], json=values,
+                         headers=member["headers"])
+        body = expect_error(r, 422, "validation_failed")
+        assert any(f["field"] == "current_password" for f in body["error"]["details"]["fields"])
+
+    expect_error(client.patch("/api/v1/users/" + member["id"],
+                              json={"role": "admin"}, headers=member["headers"]),
+                 403, "forbidden")
+
+
+# --- AC-13: deactivation ----------------------------------------------------
+
+
+def test_ac_13_deactivation_invalidates_tokens_and_login(client, new_user):
+    owner = new_user(role="owner")
+    victim = new_user(role="member")
+    clock.set_for_tests(FIXED)
+    session_token = login(client, victim["email"], victim["password"]).json()["token"]
+
+    r = client.patch("/api/v1/users/" + victim["id"],
+                     json={"is_active": False}, headers=owner["headers"])
+    assert r.status_code == 200
+    no_secrets(r)
+    expect_error(client.get("/api/v1/auth/me", headers=victim["headers"]),
+                 401, "unauthenticated")
+    expect_error(client.get("/api/v1/auth/me",
+                            headers={"Authorization": "Bearer " + session_token}),
+                 401, "unauthenticated")
+    expect_error(login(client, victim["email"], victim["password"]),
+                 401, "invalid_credentials")
+
+    r = client.patch("/api/v1/users/" + victim["id"],
+                     json={"is_active": True}, headers=owner["headers"])
+    assert r.status_code == 200
+    no_secrets(r)
+    assert client.get("/api/v1/auth/me", headers=victim["headers"]).status_code == 200
+    assert client.get("/api/v1/auth/me",
+                      headers={"Authorization": "Bearer " + session_token}).status_code == 200

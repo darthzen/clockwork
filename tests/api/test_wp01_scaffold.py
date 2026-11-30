@@ -59,7 +59,8 @@ def test_ac_02_unknown_field_is_422(client):
     assert r.status_code == 422
     body = r.json()
     assert body["error"]["code"] == "validation_failed"
-    assert body["error"]["details"]["fields"] == [{"field": "probe", "message": "Field required"}]
+    assert body["error"]["details"]["fields"] == [{"field": "probe", "message": "Field required"},
+                                            {"field": "other", "message": "Extra inputs are not permitted"}]
 
 
 def test_ac_02_invalid_json_is_400(client):

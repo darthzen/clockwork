@@ -83,3 +83,46 @@ def test_ac_14_create_defaults_and_owner_grant(client, new_user, new_project):
     r = grant(client, admin["headers"], p["id"], other["id"], "owner")
     assert r.status_code == 200
     assert_permission(r.json())["role"] == "owner"
+
+
+def test_ac_14_create_optional_fields(client, new_user):
+    admin = new_user(role="admin")
+    body = {"key": "BRA", "name": "Bravo", "description": "Second project",
+            "default_requires_verdict": False, "default_min_tier": 3,
+            "default_max_attempts": 7}
+    r = client.post("/api/v1/projects", headers=admin["headers"], json=body)
+    assert r.status_code == 201
+    p = assert_project(r.json())
+    assert p["description"] == "Second project"
+    assert p["default_requires_verdict"] is False
+    assert p["default_min_tier"] == 3
+    assert p["default_max_attempts"] == 7
+    r = client.get("/api/v1/projects/{}".format(p["id"]), headers=admin["headers"])
+    assert r.status_code == 200
+    p = assert_project(r.json())
+    assert p["description"] == "Second project"
+    assert p["default_requires_verdict"] is False
+    assert p["default_min_tier"] == 3
+    assert p["default_max_attempts"] == 7
+
+
+def test_ac_14_create_key_taken(client, new_user):
+    first = new_user(role="admin")
+    r = client.post("/api/v1/projects", headers=first["headers"],
+                    json={"key": "CHI", "name": "Charlie"})
+    assert r.status_code == 201
+    p = assert_project(r.json())
+
+    second = new_user(role="admin")
+    body = expect_error(client.post("/api/v1/projects", headers=second["headers"],
+                                    json={"key": "CHI", "name": "Other"}),
+                        409, "key_taken")
+    assert body["error"]["details"] is None
+
+    owner = new_user(role="owner")
+    r = list_projects(client, owner["headers"])
+    assert r.status_code == 200
+    items = r.json()["items"]
+    assert len(items) == 1
+    assert items[0]["key"] == "CHI"
+    assert items[0]["name"] == "Charlie"

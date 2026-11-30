@@ -475,3 +475,37 @@ def test_ac_17_admin_cannot_touch_higher_grant(client, new_user, new_project):
     rows = [p for p in _perms(client, o["headers"], proj["id"]) if p["user_id"] == o["id"]]
     assert len(rows) == 1
     assert rows[0]["role"] == "owner"
+
+
+def test_ac_17_effective_role_bounded_by_grant(client, new_user, new_project):
+    proj = new_project(key="CHI", grants={})
+    o = new_user(role="member")
+    owner = new_user(role="owner")
+    grant(client, owner["headers"], proj["id"], o["id"], "owner")
+    gadmin = new_user(role="admin")
+
+    expect_error(grant(client, gadmin["headers"], proj["id"], o["id"], "owner"),
+                 403, "forbidden")
+    expect_error(grant(client, gadmin["headers"], proj["id"], o["id"], "member"),
+                 403, "forbidden")
+    t = new_user(role="member")
+    r = grant(client, o["headers"], proj["id"], t["id"], "owner")
+    assert r.status_code == 200
+    assert_permission(r.json())["role"] == "owner"
+
+
+def test_ac_17_unknown_user_and_bad_role(client, new_user, new_project):
+    proj = new_project(key="DEL", grants={})
+    o = new_user(role="member")
+    owner = new_user(role="owner")
+    grant(client, owner["headers"], proj["id"], o["id"], "owner")
+    t = new_user(role="member")
+
+    expect_error(grant(client, o["headers"], proj["id"], "01H00000000000000000000000", "member"),
+                 404, "not_found")
+    body = expect_error(grant(client, o["headers"], proj["id"], t["id"], "boss"),
+                        422, "validation_failed")
+    assert "role" in named_fields(body)
+    body = expect_error(client.put("/api/v1/projects/{}/permissions/{}".format(
+        proj["id"], t["id"]), headers=o["headers"], json={}), 422, "validation_failed")
+    assert "role" in named_fields(body)

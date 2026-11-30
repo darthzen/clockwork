@@ -1,10 +1,10 @@
 # Decisions — Clockwork
 
 The project owner's decisions. They are fixed. Where the spec disagrees, this file wins.
-Sources: owner interview 2026-11-24 (D1), owner interview 2026-11-30 (D2–D10), owner review of the first locked draft 2026-11-30 (D3 and D9 amended, D11–D18 added), owner decisions 2026-11-30 (D19–D23).
+Sources: owner interview 2026-11-24 (D1), owner interview 2026-11-30 (D2–D10), owner review of the first locked draft 2026-11-30 (D3 and D9 amended, D11–D18 added), owner decisions 2026-11-30 (D19–D23), owner decision 2026-11-30 to build (D2 amended).
 
 - **D1 Scope.** A standalone ticket store, a brand-new service. It does not dispatch work. Its API lets a separate dispatcher list, claim, complete, fail and block tickets.
-- **D2 Deliverable.** A locked spec only. No implementation now.
+- **D2 Deliverable (amended 2026-11-30).** A locked spec, then the implementation, built from the spec one work package at a time (section 14) in this repository beside the spec. *Before the amendment: "A locked spec only. No implementation now."*
 - **D3 Storage (amended 2026-11-30).** PostgreSQL only in v1. All access goes through a storage interface. v1 does not ship a second database driver; a contract-test suite written against the storage interface is the proof any later driver must pass. *Before the amendment: SQLite in v1 with portable SQL, Postgres later.*
 - **D4 Users.** Multi-user in v1: users, roles, per-project permissions. Each agent authenticates with its own credential. Every record carries who created it and who acted.
 - **D5 Runs.** A ticket has many runs; every attempt is kept. Each run records: agent, provider, model requested, model actually used, every sampling parameter (temperature, top_p, top_k, min_p, max output tokens, reasoning effort, and room for others), tokens (input, output, cache read), cost, latency, rounds, outcome, error.

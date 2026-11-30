@@ -6,9 +6,12 @@ from fastapi.exceptions import RequestValidationError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from clockwork import runtime
+from clockwork.api.auth import router as auth_router
 from clockwork.api.health import router as health_router
+from clockwork.api.users import router as users_router
 from clockwork.config import Settings
 from clockwork.errors import ApiError, error_response
+from clockwork.services import users as user_service
 from clockwork.store.postgres import PostgresStore
 
 
@@ -18,7 +21,12 @@ async def lifespan(app: FastAPI):
 
     store = PostgresStore(settings.database_url, settings.db_pool_min,
                           settings.db_pool_max)
-    store.migrate()
+    try:
+        store.migrate()
+        user_service.bootstrap(store, settings)
+    except BaseException:
+        store.close()
+        raise
     runtime.configure(store, None, settings)
     try:
         yield
@@ -53,6 +61,8 @@ def create_app() -> FastAPI:
         return error_response("internal", "Internal error.")
 
     app.include_router(health_router)
+    app.include_router(auth_router)
+    app.include_router(users_router)
     return app
 
 

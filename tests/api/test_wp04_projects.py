@@ -82,7 +82,7 @@ def test_ac_14_create_defaults_and_owner_grant(client, new_user, new_project):
     other = new_user(role="member")
     r = grant(client, admin["headers"], p["id"], other["id"], "owner")
     assert r.status_code == 200
-    assert_permission(r.json())["role"] == "owner"
+    assert assert_permission(r.json())["role"] == "owner"
 
 
 def test_ac_14_create_optional_fields(client, new_user):
@@ -204,7 +204,7 @@ def test_ac_15_grant_downwards_forbids(client, new_user, new_project):
                         ("DELETE", "/api/v1/projects/{}".format(proj["id"])),
                         ("GET", "/api/v1/projects/{}/permissions".format(proj["id"])),
                         ("PUT", "/api/v1/projects/{}/permissions/{}".format(proj["id"], admin["id"]))]:
-        json = {"role": "viewer"} if method == "PUT" else None
+        json = {"name": "X"} if method == "PATCH" else {"role": "viewer"} if method == "PUT" else None
         expect_error(client.request(method, url, headers=admin["headers"], json=json),
                      403, "forbidden")
     r = client.get("/api/v1/projects/{}".format(proj["id"]), headers=owner["headers"])
@@ -283,7 +283,7 @@ def test_ac_15_agents_read_everything_write_nothing(client, new_user, new_agent,
                         ("GET", "/api/v1/projects/{}/permissions".format(plain["id"])),
                         ("PUT", "/api/v1/projects/{}/permissions/{}".format(
                             plain["id"], owner["id"]))]:
-        json = {"role": "owner"} if method == "PUT" else None
+        json = {"name": "X"} if method == "PATCH" else {"role": "owner"} if method == "PUT" else None
         expect_error(client.request(method, url, headers=agent["headers"], json=json),
                      403, "forbidden")
 
@@ -312,7 +312,7 @@ def test_ac_16_none_grant_hides_project(client, new_user, new_project):
                         ("GET", "/api/v1/projects/{}/permissions".format(a["id"])),
                         ("PUT", "/api/v1/projects/{}/permissions/{}".format(
                             a["id"], member["id"]))]:
-        json = {"role": "none"} if method == "PUT" else None
+        json = {"name": "X"} if method == "PATCH" else {"role": "none"} if method == "PUT" else None
         expect_error(client.request(method, url, headers=member["headers"], json=json),
                      404, "not_found")
     r = list_projects(client, member["headers"])
@@ -495,7 +495,7 @@ def test_ac_17_effective_role_bounded_by_grant(client, new_user, new_project):
     t = new_user(role="member")
     r = grant(client, o["headers"], proj["id"], t["id"], "owner")
     assert r.status_code == 200
-    assert_permission(r.json())["role"] == "owner"
+    assert assert_permission(r.json())["role"] == "owner"
 
 
 def test_ac_17_unknown_user_and_bad_role(client, new_user, new_project):
@@ -618,3 +618,65 @@ def test_ac_18_patch_restores(client, new_user, new_project):
     assert p["status"] == "paused"
     assert p["key"] == key
     assert p["next_ticket_number"] == number
+
+
+# --- AC-15/16: the project path parameter accepts the project key --------------
+
+
+def test_ac_15_project_key_in_path(client, new_user, new_project):
+    proj = new_project(key="ALP", grants={})
+    owner = new_user(role="owner")
+    grant(client, owner["headers"], proj["id"], owner["id"], "member")
+    m = new_user(role="member")
+
+    r = client.get("/api/v1/projects/ALP", headers=owner["headers"])
+    assert r.status_code == 200
+    assert r.json()["id"] == proj["id"]
+    r = client.patch("/api/v1/projects/ALP", headers=owner["headers"],
+                     json={"name": "By key"})
+    assert r.status_code == 200
+    r = client.get("/api/v1/projects/{}".format(proj["id"]), headers=owner["headers"])
+    assert r.status_code == 200
+    assert r.json()["name"] == "By key"
+    r = client.put("/api/v1/projects/ALP/permissions/{}".format(m["id"]),
+                   headers=owner["headers"], json={"role": "member"})
+    assert r.status_code == 200
+    assert r.json()["project_id"] == proj["id"]
+    r = client.get("/api/v1/projects/ALP/permissions", headers=owner["headers"])
+    assert r.status_code == 200
+    rows = [p for p in r.json()["items"] if p["user_id"] == m["id"]]
+    assert len(rows) == 1
+    assert rows[0]["role"] == "member"
+    r = client.delete("/api/v1/projects/ALP/permissions/{}".format(m["id"]),
+                      headers=owner["headers"])
+    assert r.status_code == 200
+    assert r.json() == {"deleted": True}
+    r = client.delete("/api/v1/projects/ALP", headers=owner["headers"])
+    assert r.status_code == 200
+    assert r.json()["status"] == "archived"
+    r = client.get("/api/v1/projects/{}".format(proj["id"]), headers=owner["headers"])
+    assert r.status_code == 200
+    assert r.json()["status"] == "archived"
+
+
+def test_ac_16_project_key_hidden_equals_unknown(client, new_user, new_project):
+    a = new_project(key="ALP", grants={})
+    b = new_project(key="BRA")
+    owner = new_user(role="owner")
+    grant(client, owner["headers"], a["id"], owner["id"], "none")
+    m = new_user(role="member")
+    grant(client, owner["headers"], a["id"], m["id"], "none")
+
+    r = client.get("/api/v1/projects/ALP", headers=owner["headers"])
+    assert r.status_code == 200
+    body = expect_error(client.get("/api/v1/projects/ALP", headers=m["headers"]),
+                        404, "not_found")
+    assert body == client.get("/api/v1/projects/ZZZ", headers=m["headers"]).json()
+    assert body == client.get("/api/v1/projects/01H00000000000000000000000",
+                              headers=m["headers"]).json()
+    expect_error(client.patch("/api/v1/projects/ALP", headers=m["headers"],
+                              json={"name": "X"}), 404, "not_found")
+    r = client.get("/api/v1/projects/BRA", headers=m["headers"])
+    assert r.status_code == 200
+    expect_error(client.patch("/api/v1/projects/BRA", headers=m["headers"],
+                              json={"name": "X"}), 403, "forbidden")

@@ -154,9 +154,6 @@ def _may_change(tx, principal, target: dict, role: str | None, is_active: bool |
     if caller_rank < auth.RANK["admin"]:
         raise ApiError("forbidden", "This needs the global role admin.")
     if caller_rank < auth.RANK["owner"]:
-        # admin: only targets below admin, and only to a role below admin
-        if auth.RANK[target["role"]] >= auth.RANK["admin"]:
-            raise ApiError("forbidden", "An admin cannot change an admin or owner.")
         if role is not None and role not in ROLES[:3]:
             raise ApiError("forbidden", "An admin can only set a role below admin.")
     demotes = (role is not None and role != target["role"]) or (is_active is False)

@@ -848,3 +848,491 @@ def test_ac_27_no_agent_may_patch(client, new_user, new_project, new_agent):
         assert e["created_by"] in (worker["ref"], m["ref"]), e["created_by"]
         if e["kind"] == "updated":
             assert e["created_by"] == m["ref"]
+
+
+# --- AC-28: dependencies and parents -----------------------------------------
+
+
+def _dep_setup(client, new_user, new_project):
+    m = new_user(role="member")
+    proj = new_project(key="DEP", grants={m["id"]: "member"})
+    other = new_project(key="OTH", grants={m["id"]: "member"})
+    t1 = assert_ticket(create_ticket(client, m["headers"], proj["id"]).json())
+    t2 = assert_ticket(create_ticket(client, m["headers"], proj["id"]).json())
+    t3 = assert_ticket(create_ticket(client, m["headers"], proj["id"]).json())
+    t4 = assert_ticket(create_ticket(client, m["headers"], proj["id"]).json())
+    t5 = assert_ticket(create_ticket(client, m["headers"], other["id"]).json())
+    return m, proj, other, t1, t2, t3, t4, t5
+
+
+def test_ac_28_other_project_is_422(client, new_user, new_project):
+    m, proj, other, t1, t2, t3, t4, t5 = _dep_setup(client, new_user,
+                                                    new_project)
+    r = client.post("/api/v1/projects/{}/tickets".format(proj["id"]),
+                    headers=m["headers"],
+                    json={"title": "t", "acceptance_criteria": "c",
+                          "depends_on": [t5["id"]]})
+    b = expect_error(r, 422, "validation_failed")
+    assert any(x == "depends_on" or x.startswith("depends_on.")
+               for x in named_fields(b))
+
+    r = client.post("/api/v1/projects/{}/tickets".format(proj["id"]),
+                    headers=m["headers"],
+                    json={"title": "t", "acceptance_criteria": "c",
+                          "parent_id": t5["ref"]})
+    b = expect_error(r, 422, "validation_failed")
+    assert any(x == "parent_id" or x.startswith("parent_id.")
+               for x in named_fields(b))
+
+    # control: a dependency in the same project is accepted
+    r = client.post("/api/v1/projects/{}/tickets".format(proj["id"]),
+                    headers=m["headers"],
+                    json={"title": "ok", "acceptance_criteria": "c",
+                          "depends_on": [t1["id"]]})
+    assert r.status_code == 201, r.text
+
+
+def test_ac_28_cycle_depends_on(client, new_user, new_project):
+    m, proj, other, t1, t2, t3, t4, t5 = _dep_setup(client, new_user,
+                                                    new_project)
+    # t2 depends on t1; a PATCH that makes t1 depend on t2 closes the cycle
+    r = _patch(client, m["headers"], t2["id"], {"depends_on": [t1["id"]]})
+    assert r.status_code == 200, r.text
+
+    r = _patch(client, m["headers"], t1["id"], {"depends_on": [t2["id"]]})
+    expect_error(r, 409, "dependency_cycle")
+
+    # control: a dependency that does not close a cycle is accepted
+    r = _patch(client, m["headers"], t3["id"], {"depends_on": [t1["id"]]})
+    assert r.status_code == 200, r.text
+
+    # the 409 changed nothing
+    r = client.get("/api/v1/tickets/{}".format(t1["id"]), headers=m["headers"])
+    assert assert_get_ticket(r.json())["depends_on"] == []
+
+
+def test_ac_28_cycle_parent(client, new_user, new_project):
+    m, proj, other, t1, t2, t3, t4, t5 = _dep_setup(client, new_user,
+                                                    new_project)
+    # t2 is a child of t1; a PATCH that makes t1 a child of t2 closes the cycle
+    r = _patch(client, m["headers"], t2["id"], {"parent_id": t1["id"]})
+    assert r.status_code == 200, r.text
+
+    r = _patch(client, m["headers"], t1["id"], {"parent_id": t2["id"]})
+    expect_error(r, 409, "dependency_cycle")
+
+    # control: a parent that does not close a cycle is accepted
+    r = _patch(client, m["headers"], t4["id"], {"parent_id": t1["id"]})
+    assert r.status_code == 200, r.text
+
+    # the 409 changed nothing
+    r = client.get("/api/v1/tickets/{}".format(t1["id"]), headers=m["headers"])
+    assert assert_get_ticket(r.json())["parent_id"] is None
+
+
+def test_ac_28_cycle_at_create(client, new_user, new_project):
+    m, proj, other, t1, t2, t3, t4, t5 = _dep_setup(client, new_user,
+                                                    new_project)
+    # t3 depends on t2, which depends on t1: t1 depending on t3 would close it
+    r = _patch(client, m["headers"], t2["id"], {"depends_on": [t1["id"]]})
+    assert r.status_code == 200, r.text
+    r = _patch(client, m["headers"], t3["id"], {"depends_on": [t2["id"]]})
+    assert r.status_code == 200, r.text
+
+    r = client.post("/api/v1/projects/{}/tickets".format(proj["id"]),
+                    headers=m["headers"],
+                    json={"title": "t", "acceptance_criteria": "c",
+                          "depends_on": [t3["id"]]})
+    assert r.status_code == 201, r.text
+    t6 = assert_ticket(r.json())
+    r = _patch(client, m["headers"], t1["id"], {"depends_on": [t6["id"]]})
+    expect_error(r, 409, "dependency_cycle")
+
+
+def test_ac_28_cycle_with_ref_names(client, new_user, new_project):
+    m, proj, other, t1, t2, t3, t4, t5 = _dep_setup(client, new_user,
+                                                    new_project)
+    r = _patch(client, m["headers"], t2["id"],
+               {"depends_on": [t1["ref"]]})
+    assert r.status_code == 200, r.text
+    r = _patch(client, m["headers"], t1["id"],
+               {"depends_on": [t2["ref"]]})
+    expect_error(r, 409, "dependency_cycle")
+
+
+# --- AC-29: list filters and paging -------------------------------------------
+
+
+def _list_setup(client, new_user, new_project):
+    m = new_user(role="member")
+    proj = new_project(key="LST", grants={m["id"]: "member"})
+    t1 = assert_ticket(create_ticket(client, m["headers"], proj["id"],
+                                     title="a1", priority="urgent").json())
+    t2 = assert_ticket(create_ticket(client, m["headers"], proj["id"],
+                                     title="a2", priority="high",
+                                     labels=["x"]).json())
+    t3 = assert_ticket(create_ticket(client, m["headers"], proj["id"],
+                                     title="a3", type="bug",
+                                     labels=["y"]).json())
+    t4 = assert_ticket(create_ticket(client, m["headers"], proj["id"],
+                                     title="a4", priority="low").json())
+    t5 = assert_ticket(create_ticket(client, m["headers"], proj["id"],
+                                     title="a5").json())
+    return m, proj, t1, t2, t3, t4, t5
+
+
+def _list(client, headers, params):
+    r = client.get("/api/v1/tickets?{}".format(params), headers=headers)
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+def _ids(items):
+    return [i["id"] for i in items]
+
+
+def test_ac_29_no_filter_sees_both_projects(client, new_user, new_project):
+    m, proj, t1, t2, t3, t4, t5 = _list_setup(client, new_user, new_project)
+    other = new_project(key="OTH", grants={m["id"]: "member"})
+    t6 = assert_ticket(create_ticket(client, m["headers"], other["id"],
+                                     title="b1").json())
+
+    items = _list(client, m["headers"], "limit=200")["items"]
+    assert sorted(_ids(items)) == sorted([t1["id"], t2["id"], t3["id"],
+                                          t4["id"], t5["id"], t6["id"]])
+
+
+def test_ac_29_project_id(client, new_user, new_project):
+    m, proj, t1, t2, t3, t4, t5 = _list_setup(client, new_user, new_project)
+    other = new_project(key="OTH", grants={m["id"]: "member"})
+    t6 = assert_ticket(create_ticket(client, m["headers"], other["id"],
+                                     title="b1").json())
+
+    by_id = _list(client, m["headers"],
+                  "project_id={}&limit=200".format(proj["id"]))["items"]
+    assert sorted(_ids(by_id)) == sorted([t1["id"], t2["id"], t3["id"],
+                                          t4["id"], t5["id"]])
+
+    by_key = _list(client, m["headers"],
+                   "project_id=LST&limit=200")["items"]
+    assert sorted(_ids(by_key)) == sorted(_ids(by_id))
+
+    # an agent sees both projects
+    admin = new_user(role="admin")
+    worker = make_agent_token(client, admin["headers"], "worker")
+    items = _list(client, worker["headers"], "limit=200")["items"]
+    assert sorted(_ids(items)) == sorted([t1["id"], t2["id"], t3["id"],
+                                          t4["id"], t5["id"], t6["id"]])
+
+
+def test_ac_29_status_one_and_several(client, new_user, new_project,
+                                      new_ticket):
+    m, proj, t1, t2, t3, t4, t5 = _list_setup(client, new_user, new_project)
+    done = new_ticket(proj, status="done")
+
+    items = _list(client, m["headers"], "status=done&limit=200")["items"]
+    assert _ids(items) == [done["id"]]
+
+    items = _list(client, m["headers"],
+                  "status=open,done&limit=200")["items"]
+    assert sorted(_ids(items)) == sorted([t1["id"], t2["id"], t3["id"],
+                                          t4["id"], t5["id"], done["id"]])
+
+
+def test_ac_29_priority(client, new_user, new_project):
+    m, proj, t1, t2, t3, t4, t5 = _list_setup(client, new_user, new_project)
+    items = _list(client, m["headers"], "priority=urgent&limit=200")["items"]
+    assert _ids(items) == [t1["id"]]
+
+    items = _list(client, m["headers"], "priority=low&limit=200")["items"]
+    assert _ids(items) == [t4["id"]]
+
+
+def test_ac_29_type(client, new_user, new_project):
+    m, proj, t1, t2, t3, t4, t5 = _list_setup(client, new_user, new_project)
+    items = _list(client, m["headers"], "type=bug&limit=200")["items"]
+    assert _ids(items) == [t3["id"]]
+
+
+def test_ac_29_label(client, new_user, new_project):
+    m, proj, t1, t2, t3, t4, t5 = _list_setup(client, new_user, new_project)
+    items = _list(client, m["headers"], "label=x&limit=200")["items"]
+    assert _ids(items) == [t2["id"]]
+
+    items = _list(client, m["headers"], "label=y&limit=200")["items"]
+    assert _ids(items) == [t3["id"]]
+
+
+def test_ac_29_parent_id(client, new_user, new_project):
+    m, proj, t1, t2, t3, t4, t5 = _list_setup(client, new_user, new_project)
+    r = _patch(client, m["headers"], t2["id"], {"parent_id": t1["id"]})
+    assert r.status_code == 200, r.text
+    r = _patch(client, m["headers"], t3["id"], {"parent_id": t1["ref"]})
+    assert r.status_code == 200, r.text
+
+    by_id = _list(client, m["headers"],
+                  "parent_id={}&limit=200".format(t1["id"]))["items"]
+    assert sorted(_ids(by_id)) == sorted([t2["id"], t3["id"]])
+
+    by_ref = _list(client, m["headers"],
+                   "parent_id=LST-001&limit=200")["items"]
+    assert sorted(_ids(by_ref)) == sorted([t2["id"], t3["id"]])
+
+
+def test_ac_29_ready(client, new_user, new_project):
+    m, proj, t1, t2, t3, t4, t5 = _list_setup(client, new_user, new_project)
+    r = _patch(client, m["headers"], t2["id"], {"depends_on": [t1["id"]]})
+    assert r.status_code == 200, r.text
+
+    items = _list(client, m["headers"], "ready=true&limit=200")["items"]
+    assert sorted(_ids(items)) == sorted([t1["id"], t3["id"], t4["id"],
+                                          t5["id"]])
+
+    items = _list(client, m["headers"], "ready=false&limit=200")["items"]
+    assert _ids(items) == [t2["id"]]
+
+
+def test_ac_29_visibility(client, new_user, new_project):
+    m = new_user(role="member")
+    none_user = new_user(role="none")
+    proj = new_project(key="VIS", grants={m["id"]: "member",
+                                          none_user["id"]: "none"})
+    t1 = assert_ticket(create_ticket(client, m["headers"], proj["id"]).json())
+    other = new_project(key="OTH", grants={m["id"]: "member"})
+    t2 = assert_ticket(create_ticket(client, m["headers"], other["id"]).json())
+
+    items = _list(client, none_user["headers"], "limit=200")["items"]
+    assert items == []
+
+    items = _list(client, m["headers"], "limit=200")["items"]
+    assert sorted(_ids(items)) == sorted([t1["id"], t2["id"]])
+
+
+def test_ac_29_filters_combine(client, new_user, new_project):
+    m, proj, t1, t2, t3, t4, t5 = _list_setup(client, new_user, new_project)
+    r = _patch(client, m["headers"], t3["id"], {"parent_id": t1["id"]})
+    assert r.status_code == 200, r.text
+
+    items = _list(client, m["headers"],
+                  "project_id=LST&type=bug&parent_id=LST-001&limit=200"
+                  )["items"]
+    assert _ids(items) == [t3["id"]]
+
+    # AND: no ticket matches type=bug and priority=urgent
+    items = _list(client, m["headers"],
+                  "type=bug&priority=urgent&limit=200")["items"]
+    assert items == []
+
+
+def test_ac_29_paging_limit_2(client, new_user, new_project):
+    m, proj, t1, t2, t3, t4, t5 = _list_setup(client, new_user, new_project)
+    page = _list(client, m["headers"], "limit=2")
+    assert len(page["items"]) == 2
+    assert page["next_cursor"] is not None
+    seen = [i["id"] for i in page["items"]]
+
+    page = _list(client, m["headers"],
+                 "limit=2&cursor={}".format(page["next_cursor"]))
+    assert len(page["items"]) == 2
+    seen += [i["id"] for i in page["items"]]
+
+    page = _list(client, m["headers"],
+                 "limit=2&cursor={}".format(page["next_cursor"]))
+    assert len(page["items"]) == 1
+    seen += [i["id"] for i in page["items"]]
+    assert page["next_cursor"] is None
+
+    assert sorted(seen) == sorted([t1["id"], t2["id"], t3["id"], t4["id"],
+                                   t5["id"]])
+
+
+def test_ac_29_filter_and_who(client, new_user, new_project):
+    m, proj, t1, t2, t3, t4, t5 = _list_setup(client, new_user, new_project)
+
+    for params in ("status=open,bogus", "priority=asap", "ready=maybe",
+                   "limit=0", "limit=201"):
+        r = client.get("/api/v1/tickets?{}".format(params),
+                       headers=m["headers"])
+        expect_error(r, 422, "validation_failed")
+
+    r = client.get("/api/v1/tickets", headers={})
+    expect_error(r, 401, "unauthenticated")
+
+    # control: the unfiltered list is 200
+    r = client.get("/api/v1/tickets?limit=200", headers=m["headers"])
+    assert r.status_code == 200, r.text
+
+
+# --- AC-30: comments -----------------------------------------------------------
+
+COMMENT_KEYS = ["id", "ticket_id", "body", "created_by", "created_at",
+                "updated_by", "updated_at"]
+
+
+def _comment(client, headers, ticket, body):
+    return client.post("/api/v1/tickets/{}/comments".format(ticket["id"]),
+                       headers=headers, json={"body": body})
+
+
+def _comments_of(client, headers, ticket):
+    r = client.get("/api/v1/tickets/{}/comments".format(ticket["id"]),
+                   headers=headers)
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+def test_ac_30_member_comment(client, new_user, new_project):
+    clock.set_for_tests(FIXED)
+    m = new_user(role="member")
+    proj = new_project(key="PRJ", grants={m["id"]: "member"})
+    t = assert_ticket(create_ticket(client, m["headers"], proj["id"]).json())
+    updated_at = t["updated_at"]
+
+    clock.set_for_tests(FIXED + timedelta(hours=1))
+    r = _comment(client, m["headers"], t, "  hello  ")
+    assert r.status_code == 201, r.text
+    c = r.json()
+    assert list(c.keys()) == COMMENT_KEYS
+    assert c["body"] == "hello"
+    assert c["ticket_id"] == t["id"]
+    assert c["created_by"] == m["ref"]
+    assert c["created_at"] == ts(FIXED + timedelta(hours=1))
+
+    events = events_of(client, m["headers"], t["id"])
+    assert len(events) == 2
+    e = assert_event(events[1])
+    assert e["kind"] == "commented"
+    assert e["run_id"] is None
+    assert e["detail"] == {"comment_id": c["id"]}
+    assert e["created_by"] == m["ref"]
+
+    r = client.get("/api/v1/tickets/{}".format(t["id"]), headers=m["headers"])
+    assert assert_get_ticket(r.json())["updated_at"] == updated_at
+
+
+def test_ac_30_agents_comment(client, new_user, new_project, new_agent):
+    m = new_user(role="member")
+    admin = new_user(role="admin")
+    proj = new_project(key="PRJ", grants={m["id"]: "member"})
+    t = assert_ticket(create_ticket(client, m["headers"], proj["id"]).json())
+    worker = make_agent_token(client, admin["headers"], "worker")
+    verifier = make_agent_token(client, admin["headers"], "verifier")
+
+    for agent, text in ((worker, "w"), (verifier, "v")):
+        r = _comment(client, agent["headers"], t, text)
+        assert r.status_code == 201, r.text
+        assert r.json()["created_by"] == agent["ref"]
+
+
+def test_ac_30_viewer_and_none(client, new_user, new_project):
+    m = new_user(role="member")
+    viewer = new_user(role="viewer")
+    none_user = new_user(role="none")
+    proj = new_project(key="PRJ", grants={m["id"]: "member",
+                                          viewer["id"]: "viewer",
+                                          none_user["id"]: "none"})
+    t = assert_ticket(create_ticket(client, m["headers"], proj["id"]).json())
+    r = _comment(client, m["headers"], t, "first")
+    assert r.status_code == 201, r.text
+    before = _comments_of(client, viewer["headers"], t)["items"]
+
+    r = _comment(client, viewer["headers"], t, "second")
+    expect_error(r, 403, "forbidden")
+
+    after = _comments_of(client, viewer["headers"], t)
+    assert after["items"] == before
+
+    # a none grant: GET and POST are both 404, against a truly missing ticket
+    r = client.get("/api/v1/tickets/{}/comments".format(t["id"]),
+                   headers=none_user["headers"])
+    expect_error(r, 404, "not_found")
+    r = _comment(client, none_user["headers"], t, "x")
+    r404 = expect_error(r, 404, "not_found")
+    missing = new_project(key="ZZZ")
+    tm = assert_ticket(create_ticket(client, m["headers"], missing["id"]).json())
+    r_missing = _comment(client, m["headers"], tm, "x")
+    expect_error(r_missing, 404, "not_found")
+    assert r404.json() == r_missing.json()
+
+    r = _comment(client, {}, t, "x")
+    expect_error(r, 401, "unauthenticated")
+
+    # control: the member comment is 201
+    r = _comment(client, m["headers"], t, "third")
+    assert r.status_code == 201, r.text
+
+
+def test_ac_30_validation(client, new_user, new_project):
+    m = new_user(role="member")
+    proj = new_project(key="PRJ", grants={m["id"]: "member"})
+    t = assert_ticket(create_ticket(client, m["headers"], proj["id"]).json())
+
+    def invalid(body, fields):
+        r = _comment(client, m["headers"], t, body) if isinstance(body, str) \
+            else client.post("/api/v1/tickets/{}/comments".format(t["id"]),
+                             headers=m["headers"], json=body)
+        b = expect_error(r, 422, "validation_failed")
+        for f in fields:
+            assert any(x == f or x.startswith(f + ".")
+                       for x in named_fields(b)), (f, named_fields(b))
+
+    invalid("", ["body"])
+    invalid("   ", ["body"])
+    invalid("x" * 20001, ["body"])
+    invalid({}, ["body"])
+    invalid({"body": "ok", "author": "me"}, ["author"])
+
+    # afterwards the ticket has no comment; control: the list answers 200
+    assert _comments_of(client, m["headers"], t)["items"] == []
+
+
+def test_ac_30_listing(client, new_user, new_project):
+    m = new_user(role="member")
+    proj = new_project(key="PRJ", grants={m["id"]: "member"})
+    t = assert_ticket(create_ticket(client, m["headers"], proj["id"]).json())
+    t2 = assert_ticket(create_ticket(client, m["headers"], proj["id"]).json())
+
+    ids = []
+    for i in range(3):
+        r = _comment(client, m["headers"], t, "c{}".format(i))
+        assert r.status_code == 201, r.text
+        ids.append(r.json()["id"])
+    r = _comment(client, m["headers"], t2, "other")
+    assert r.status_code == 201, r.text
+
+    page = _comments_of(client, m["headers"], t)
+    got = [c["id"] for c in page["items"]]
+    assert got == sorted(ids, reverse=True)
+    assert len(page["items"]) == 3
+    assert page["next_cursor"] is None
+
+    page = client.get("/api/v1/tickets/{}/comments?limit=2".format(t["id"]),
+                      headers=m["headers"])
+    assert page.status_code == 200, page.text
+    p1 = page.json()
+    assert len(p1["items"]) == 2
+    assert p1["next_cursor"] == p1["items"][-1]["id"]
+    p2 = client.get("/api/v1/tickets/{}/comments?limit=2&cursor={}"
+                    .format(t["id"], p1["next_cursor"]),
+                    headers=m["headers"])
+    p2 = p2.json()
+    assert len(p2["items"]) == 1
+    assert p2["next_cursor"] is None
+    assert [c["id"] for c in p1["items"]] + [c["id"] for c in p2["items"]] \
+        == sorted(ids, reverse=True)
+
+
+def test_ac_30_project_status(client, new_user, new_project):
+    m = new_user(role="member")
+    archived = new_project(key="ARC", status="archived",
+                           grants={m["id"]: "member"})
+    ta = assert_ticket(create_ticket(client, m["headers"], archived["id"]).json())
+    r = _comment(client, m["headers"], ta, "x")
+    body = expect_error(r, 409, "project_not_active")
+    assert body["error"]["details"] == {"status": "archived"}
+
+    paused = new_project(key="PSD", status="paused",
+                         grants={m["id"]: "member"})
+    tp = assert_ticket(create_ticket(client, m["headers"], paused["id"]).json())
+    r = _comment(client, m["headers"], tp, "x")
+    assert r.status_code == 201, r.text

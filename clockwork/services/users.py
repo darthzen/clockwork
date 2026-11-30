@@ -198,14 +198,14 @@ def bootstrap(store, settings) -> None:
     """11.6: create the first owner when the users table is empty."""
     if not (settings.bootstrap_email and settings.bootstrap_password):
         return
-    password = settings.bootstrap_password
-    if not (12 <= len(password) <= 200):
-        logging.getLogger("clockwork").error(
-            "CLOCKWORK_BOOTSTRAP_PASSWORD must be 12 to 200 characters, got %d", len(password))
-        raise ConfigError("CLOCKWORK_BOOTSTRAP_PASSWORD must be 12 to 200 characters")
     with store.transaction("system") as tx:
         if tx.find("users", limit=1):
             return
+        password = settings.bootstrap_password
+        if not (12 <= len(password) <= 200):
+            logging.getLogger("clockwork").error(
+                "CLOCKWORK_BOOTSTRAP_PASSWORD must be 12 to 200 characters, got %d", len(password))
+            raise ConfigError("CLOCKWORK_BOOTSTRAP_PASSWORD must be 12 to 200 characters")
         tx.insert("users", {
             "id": ids.new_id(),
             "email": settings.bootstrap_email.lower(),

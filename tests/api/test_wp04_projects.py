@@ -210,3 +210,54 @@ def test_ac_15_grant_downwards_forbids(client, new_user, new_project):
     assert r.status_code == 200
     assert r.json()["name"] == "BRA"
     assert r.json()["status"] == "active"
+
+
+def test_ac_15_no_grant_global_role_applies(client, new_user, new_project):
+    proj = new_project(key="CHI")
+    member = new_user(role="member")
+    r = client.get("/api/v1/projects/{}".format(proj["id"]), headers=member["headers"])
+    assert r.status_code == 200
+    expect_error(client.patch("/api/v1/projects/{}".format(proj["id"]),
+                              headers=member["headers"], json={"name": "X"}),
+                 403, "forbidden")
+    admin = new_user(role="admin")
+    r = client.patch("/api/v1/projects/{}".format(proj["id"]), headers=admin["headers"],
+                     json={"name": "Changed"})
+    assert r.status_code == 200
+    assert r.json()["name"] == "Changed"
+
+
+def test_ac_15_patch_body_rules(client, new_user, new_project):
+    proj = new_project(key="DEL", grants={})
+    owner = new_user(role="owner")
+    body = {"name": "All six", "description": "d", "status": "paused",
+            "default_requires_verdict": False, "default_min_tier": 4,
+            "default_max_attempts": 3}
+    r = client.patch("/api/v1/projects/{}".format(proj["id"]), headers=owner["headers"],
+                     json=body)
+    assert r.status_code == 200
+    p = assert_project(r.json())
+    assert p["name"] == "All six"
+    assert p["description"] == "d"
+    assert p["status"] == "paused"
+    assert p["default_requires_verdict"] is False
+    assert p["default_min_tier"] == 4
+    assert p["default_max_attempts"] == 3
+
+    body = expect_error(client.patch("/api/v1/projects/{}".format(proj["id"]),
+                                     headers=owner["headers"], json={"key": "NEW"}),
+                        422, "validation_failed")
+    assert "key" in named_fields(body)
+    for field in ["name", "description", "status", "default_requires_verdict",
+                  "default_min_tier", "default_max_attempts"]:
+        body = expect_error(client.patch("/api/v1/projects/{}".format(proj["id"]),
+                                         headers=owner["headers"], json={field: None}),
+                            422, "validation_failed")
+        assert field in named_fields(body)
+    body = expect_error(client.patch("/api/v1/projects/{}".format(proj["id"]),
+                                     headers=owner["headers"], json={"status": "deleted"}),
+                        422, "validation_failed")
+    assert "status" in named_fields(body)
+    expect_error(client.patch("/api/v1/projects/01H00000000000000000000000",
+                              headers=owner["headers"], json={"name": "X"}),
+                 404, "not_found")

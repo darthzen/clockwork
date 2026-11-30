@@ -424,3 +424,54 @@ def test_ac_16_status_filter_and_bad_params(client, new_user, new_project):
         r = list_projects(client, owner["headers"], **params)
         assert r.status_code == 422, params
         assert r.json()["error"]["code"] == "validation_failed"
+
+
+# --- AC-17: grant limits ------------------------------------------------------
+
+
+def _perms(client, headers, project_id):
+    r = client.get("/api/v1/projects/{}/permissions".format(project_id), headers=headers)
+    assert r.status_code == 200
+    return r.json()["items"]
+
+
+def test_ac_17_admin_grant_limits(client, new_user, new_project):
+    proj = new_project(key="ALP", grants={})
+    o = new_user(role="member")
+    a = new_user(role="member")
+    t = new_user(role="member")
+    owner = new_user(role="owner")
+    for uid, role in [(o["id"], "owner"), (a["id"], "admin")]:
+        grant(client, owner["headers"], proj["id"], uid, role)
+
+    body = expect_error(grant(client, a["headers"], proj["id"], t["id"], "owner"),
+                        403, "forbidden")
+    assert [p["user_id"] for p in _perms(client, o["headers"], proj["id"])] == \
+        [o["id"], a["id"]]
+    r = grant(client, a["headers"], proj["id"], t["id"], "admin")
+    assert r.status_code == 200
+    perm = assert_permission(r.json())
+    assert perm["role"] == "admin"
+    assert perm["created_by"] == a["ref"]
+    r = grant(client, a["headers"], proj["id"], t["id"], "member")
+    assert r.status_code == 200
+    rows = [p for p in _perms(client, o["headers"], proj["id"]) if p["user_id"] == t["id"]]
+    assert len(rows) == 1
+    assert rows[0]["role"] == "member"
+
+
+def test_ac_17_admin_cannot_touch_higher_grant(client, new_user, new_project):
+    proj = new_project(key="BRA", grants={})
+    o = new_user(role="member")
+    a = new_user(role="member")
+    owner = new_user(role="owner")
+    for uid, role in [(o["id"], "owner"), (a["id"], "admin")]:
+        grant(client, owner["headers"], proj["id"], uid, role)
+
+    expect_error(grant(client, a["headers"], proj["id"], o["id"], "member"),
+                 403, "forbidden")
+    expect_error(client.delete("/api/v1/projects/{}/permissions/{}".format(
+        proj["id"], o["id"]), headers=a["headers"]), 403, "forbidden")
+    rows = [p for p in _perms(client, o["headers"], proj["id"]) if p["user_id"] == o["id"]]
+    assert len(rows) == 1
+    assert rows[0]["role"] == "owner"

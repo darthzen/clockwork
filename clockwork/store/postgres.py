@@ -80,11 +80,6 @@ class PostgresTx:
             self._table(table), where, sql.SQL(" FOR UPDATE" if for_update else ""))
         return self.conn.execute(query, params).fetchone()
 
-    def find_user_by_email(self, email: str) -> dict | None:
-        """11.1: login looks the user up by lowercased email, case-insensitively."""
-        return self.conn.execute(
-            "SELECT * FROM users WHERE lower(email) = lower(%s)", [email]).fetchone()
-
     def find(self, table: str, where: dict | None = None, *, order_by: str = "id",
              descending: bool = True, limit: int | None = None, before=None) -> list[dict]:
         clause, params = self._where(where)

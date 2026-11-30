@@ -58,7 +58,7 @@ def new_user(store):
     def _make(role="member", is_active=True):
         nonlocal counter
         counter += 1
-        email = "user{}-{}@example.com".format(counter, ids.new_id()[:8])
+        email = "user{}-{}@example.com".format(counter, ids.new_id()[:8].lower())
         password = "correct-horse-battery-{}".format(counter)
         token = auth.new_token()
         with store.transaction("system") as tx:

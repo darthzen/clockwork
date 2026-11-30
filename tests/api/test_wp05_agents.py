@@ -813,3 +813,107 @@ def test_ac_21_price_who_and_validation(client, new_user, new_agent):
     r = client.get("/api/v1/endpoints/{}/prices".format(endpoint["id"]),
                    headers=admin["headers"])
     assert [p["id"] for p in r.json()["items"]] == [price["id"]]
+
+
+# --- AC-22: agent credentials, and fields that never change -------------------
+
+
+def test_ac_22_worker_token(client, new_user):
+    clock.set_for_tests(FIXED)
+    admin = new_user(role="admin")
+    endpoint = make_endpoint(client, admin["headers"], "tok-ep", "local")
+    agent = make_agent(client, admin["headers"], "tok-a", role="worker",
+                       endpoint_id=endpoint["id"], model="m-1", tier=3)
+
+    r = client.post("/api/v1/auth/tokens",
+                    json={"name": "harness",
+                          "principal": "agent:{}".format(agent["id"])},
+                    headers=admin["headers"])
+    assert r.status_code == 201
+    no_secrets(r)
+    token = r.json()["token"]
+
+    r = client.get("/api/v1/auth/me",
+                   headers={"Authorization": "Bearer " + token})
+    assert r.status_code == 200
+    no_secrets(r)
+    body = r.json()
+    assert body["principal"] == "agent:{}".format(agent["id"])
+    assert body["user"] is None
+    me = assert_agent(body["agent"])
+    assert me["id"] == agent["id"]
+    assert me["role"] == "worker"
+    assert me["tier"] == 3
+    assert me["endpoint_name"] == endpoint["name"]
+
+
+def test_ac_22_verifier_token_and_inactivity(client, new_user):
+    clock.set_for_tests(FIXED)
+    admin = new_user(role="admin")
+    agent = make_agent(client, admin["headers"], "tok-v")
+
+    r = client.post("/api/v1/auth/tokens",
+                    json={"name": "harness",
+                          "principal": "agent:{}".format(agent["id"])},
+                    headers=admin["headers"])
+    assert r.status_code == 201
+    token = r.json()["token"]
+    r = client.get("/api/v1/auth/me",
+                   headers={"Authorization": "Bearer " + token})
+    assert r.status_code == 200
+    me = r.json()["agent"]
+    assert me["role"] == "verifier"
+    assert me["endpoint_name"] is None
+
+    r = client.patch("/api/v1/agents/{}".format(agent["id"]),
+                     headers=admin["headers"], json={"is_active": False})
+    assert r.status_code == 200
+    r = client.get("/api/v1/auth/me",
+                   headers={"Authorization": "Bearer " + token})
+    assert r.status_code == 200
+    assert r.json()["agent"]["is_active"] is False
+    expect_error(client.post("/api/v1/agents",
+                             headers={"Authorization": "Bearer " + token},
+                             json=admin_body()), 403, "forbidden")
+
+
+def test_ac_22_agent_fields_never_change(client, new_user):
+    clock.set_for_tests(FIXED)
+    admin = new_user(role="admin")
+    endpoint = make_endpoint(client, admin["headers"], "nf-ep", "local")
+    agent = make_agent(client, admin["headers"], "nf-a", role="worker",
+                       endpoint_id=endpoint["id"], model="m-1")
+
+    b = expect_error(client.patch(
+        "/api/v1/agents/{}".format(agent["id"]), headers=admin["headers"],
+        json={"name": "other"}), 422, "validation_failed")
+    assert "name" in named_fields(b)
+    b = expect_error(client.patch(
+        "/api/v1/agents/{}".format(agent["id"]), headers=admin["headers"],
+        json={"role": "runner"}), 422, "validation_failed")
+    assert "role" in named_fields(b)
+    r = client.get("/api/v1/agents/{}".format(agent["id"]),
+                   headers=admin["headers"])
+    assert r.status_code == 200
+    assert r.json()["name"] == "nf-a"
+    assert r.json()["role"] == "worker"
+
+
+def test_ac_22_endpoint_fields_never_change(client, new_user):
+    clock.set_for_tests(FIXED)
+    admin = new_user(role="admin")
+    endpoint = make_endpoint(client, admin["headers"], "nf-ep-2", "local")
+
+    b = expect_error(client.patch(
+        "/api/v1/endpoints/{}".format(endpoint["id"]), headers=admin["headers"],
+        json={"name": "other"}), 422, "validation_failed")
+    assert "name" in named_fields(b)
+    b = expect_error(client.patch(
+        "/api/v1/endpoints/{}".format(endpoint["id"]), headers=admin["headers"],
+        json={"kind": "cloud"}), 422, "validation_failed")
+    assert "kind" in named_fields(b)
+    r = client.get("/api/v1/endpoints/{}".format(endpoint["id"]),
+                   headers=admin["headers"])
+    assert r.status_code == 200
+    assert r.json()["name"] == "nf-ep-2"
+    assert r.json()["kind"] == "local"

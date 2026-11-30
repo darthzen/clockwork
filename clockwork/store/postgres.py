@@ -119,6 +119,11 @@ class PostgresTx:
             params.append(limit)
         return self.conn.execute(query, params).fetchall()
 
+    def count_active_owners(self) -> int:
+        row = self.conn.execute(
+            "SELECT count(*) FROM users WHERE role = 'owner' AND is_active").fetchone()
+        return int(row[0])
+
 
 class PostgresStore:
     def __init__(self, database_url: str, min_size: int = 2, max_size: int = 10):

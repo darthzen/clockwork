@@ -61,6 +61,19 @@ def test_contract_03_jsonb_roundtrip(store):
         read_back = tx2.get("agents", {"id": row["id"]})
         assert read_back["parameters"] == blob
 
+    # Contract 3: a top-level list too. agents.tools is a jsonb column whose
+    # natural value is a list (spec 3.1, line 131).
+    tool_list = ["read_file", "write_file", "shell"]
+    with store.transaction(ACTOR) as tx3:
+        row2 = tx3.insert("agents", {
+            "id": ids.new_id(), "name": "json-list",
+            "parameters": {}, "parameters_hash": "h",
+            "endpoint_id": None, "model": None, "role": "verifier",
+            "tools": tool_list})
+    with store.transaction(ACTOR) as tx4:
+        read_list = tx4.get("agents", {"id": row2["id"]})
+        assert read_list["tools"] == tool_list
+
 
 def test_contract_04_find_pagination(store):
     from clockwork import ids

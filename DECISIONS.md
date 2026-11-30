@@ -1,7 +1,7 @@
 # Decisions — Clockwork
 
 The project owner's decisions. They are fixed. Where the spec disagrees, this file wins.
-Sources: owner interview 2026-11-24 (D1), owner interview 2026-11-30 (D2–D10), owner review of the first locked draft 2026-11-30 (D3 and D9 amended, D11–D18 added).
+Sources: owner interview 2026-11-24 (D1), owner interview 2026-11-30 (D2–D10), owner review of the first locked draft 2026-11-30 (D3 and D9 amended, D11–D18 added), owner decisions 2026-11-30 (D19–D23).
 
 - **D1 Scope.** A standalone ticket store, a brand-new service. It does not dispatch work. Its API lets a separate dispatcher list, claim, complete, fail and block tickets.
 - **D2 Deliverable.** A locked spec only. No implementation now.
@@ -25,8 +25,8 @@ Sources: owner interview 2026-11-24 (D1), owner interview 2026-11-30 (D2–D10),
 - **D16 Project isolation.** A `none` role exists, so a project can be hidden from a user.
 - **D17 Stack.** Python: FastAPI, Pydantic, psycopg 3 with synchronous handlers, the official MCP Python SDK, server-rendered pages with htmx, pytest, on a SUSE BCI Python base image. The service must be ready for others to adopt at scale, which it meets by running as stateless replicas on PostgreSQL. Go was considered and declined: its speed advantage is not reached at this workload, and Python gives the D11 implementer better odds.
 - **D18 Communication.** No messaging service or broker. All communication is HTTP: polling, an atomic claim-next call, and an ordered event feed.
-
-## Not decided by the owner
-
-The spec implements a default for each and lists it under "Open Items":
-ticket numbering (per-project), whether the store enforces `depends_on` (at claim time only), the cost mismatch threshold (5%), the heartbeat cadence and timeout (30 seconds and 2 minutes), and the license.
+- **D19 Ticket numbering.** Tickets are numbered per project. A ticket is shown as a ref made of the project key and the number, such as `PRJ-007`.
+- **D20 Dependencies.** `depends_on` is recorded and is enforced at claim time only: a ticket cannot be claimed until everything it depends on is `done`. Completion is never blocked by a dependency.
+- **D21 Cost mismatch threshold.** A run is flagged when its reported cost and its verified cost differ by more than 5% of the verified cost.
+- **D22 Heartbeat and timeouts.** A running run sends a heartbeat at least every 30 seconds. A run is abandoned after 120 seconds of silence. 5 timeouts send a ticket to `needs_human`.
+- **D23 License.** GPL-3.0-only for now. The owner may later loosen it to Apache-2.0, and starts strict because a license can be loosened later more easily than tightened.

@@ -261,3 +261,26 @@ def test_ac_15_patch_body_rules(client, new_user, new_project):
     expect_error(client.patch("/api/v1/projects/01H00000000000000000000000",
                               headers=owner["headers"], json={"name": "X"}),
                  404, "not_found")
+
+
+def test_ac_15_agents_read_everything_write_nothing(client, new_user, new_agent, new_project):
+    plain = new_project(key="ALP")
+    with_grant = new_project(key="BRA", grants={})
+    owner = new_user(role="owner")
+    agent = new_agent()
+
+    for pid in [plain["id"], with_grant["id"]]:
+        r = client.get("/api/v1/projects/{}".format(pid), headers=agent["headers"])
+        assert r.status_code == 200
+        assert_project(r.json())
+    r = list_projects(client, agent["headers"])
+    assert r.status_code == 200
+    keys = [p["key"] for p in r.json()["items"]]
+    assert "ALP" in keys and "BRA" in keys
+    for method, url in [("PATCH", "/api/v1/projects/{}".format(plain["id"])),
+                        ("DELETE", "/api/v1/projects/{}".format(plain["id"])),
+                        ("GET", "/api/v1/projects/{}/permissions".format(plain["id"])),
+                        ("PUT", "/api/v1/projects/{}/permissions/{}".format(
+                            plain["id"], owner["id"]))]:
+        expect_error(client.request(method, url, headers=agent["headers"),
+                     403, "forbidden")

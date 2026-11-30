@@ -5,6 +5,8 @@ from typing import Annotated
 
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, field_validator
 
+import json
+
 from clockwork import canonical
 
 
@@ -158,3 +160,93 @@ class PriceBody(_Base):
     input_per_mtok: float = Field(ge=0)
     output_per_mtok: float = Field(ge=0)
     cache_read_per_mtok: float = Field(default=0, ge=0)
+
+
+TYPE_PATTERN = "^[a-z][a-z0-9_-]{0,31}$"
+LABEL_PATTERN = "^[a-z0-9][a-z0-9_-]{0,31}$"
+PRIORITY_PATTERN = "^(urgent|high|medium|low)$"
+
+
+def _metadata_ok(v: dict) -> dict:
+    if len(json.dumps(v, separators=(",", ":")).encode("utf-8")) > 16384:
+        raise ValueError("metadata is too large")
+    return v
+
+
+class TicketCreateBody(_Base):
+    title: str = Field(min_length=1, max_length=200)
+    acceptance_criteria: str = Field(min_length=1, max_length=20000)
+    description: str = Field(default="", max_length=20000)
+    type: str = Field(default="task", pattern=TYPE_PATTERN)
+    priority: str = Field(default="medium", pattern=PRIORITY_PATTERN)
+    parent_id: str | None = None
+    due_at: datetime | None = None
+    estimate: float | None = Field(default=None, ge=0)
+    labels: list[str] = Field(default_factory=list, max_length=20,
+                              pattern=LABEL_PATTERN)
+    depends_on: list[str] = Field(default_factory=list, max_length=50)
+    assignee_agent_id: str | None = None
+    machine_check_command: str | None = Field(default=None, min_length=1,
+                                              max_length=4000)
+    requires_verdict: bool | None = None
+    min_tier: int | None = Field(default=None, ge=1, le=4)
+    max_attempts: int | None = Field(default=None, ge=1, le=20)
+    metadata: dict = Field(default_factory=dict)
+
+    @field_validator("due_at")
+    @classmethod
+    def _tz_aware(cls, v: datetime | None) -> datetime | None:
+        if v is not None and v.tzinfo is None:
+            raise ValueError("due_at must be timezone-aware")
+        return v
+
+    @field_validator("metadata")
+    @classmethod
+    def _metadata(cls, v: dict) -> dict:
+        return _metadata_ok(v)
+
+
+class TicketPatchBody(_Base):
+    title: Annotated[str | None, BeforeValidator(_no_null)] = Field(
+        default=None, min_length=1, max_length=200)
+    acceptance_criteria: Annotated[str | None, BeforeValidator(_no_null)] = Field(
+        default=None, min_length=1, max_length=20000)
+    description: Annotated[str | None, BeforeValidator(_no_null)] = Field(
+        default=None, max_length=20000)
+    type: Annotated[str | None, BeforeValidator(_no_null)] = Field(
+        default=None, pattern=TYPE_PATTERN)
+    priority: Annotated[str | None, BeforeValidator(_no_null)] = Field(
+        default=None, pattern=PRIORITY_PATTERN)
+    parent_id: str | None = None
+    due_at: datetime | None = None
+    estimate: float | None = Field(default=None, ge=0)
+    labels: Annotated[list[str] | None, BeforeValidator(_no_null)] = Field(
+        default=None, max_length=20, pattern=LABEL_PATTERN)
+    depends_on: Annotated[list[str] | None, BeforeValidator(_no_null)] = Field(
+        default=None, max_length=50)
+    assignee_agent_id: str | None = None
+    machine_check_command: str | None = Field(default=None, min_length=1,
+                                              max_length=4000)
+    requires_verdict: Annotated[bool | None, BeforeValidator(_no_null)] = None
+    min_tier: Annotated[int | None, BeforeValidator(_no_null)] = Field(
+        default=None, ge=1, le=4)
+    max_attempts: Annotated[int | None, BeforeValidator(_no_null)] = Field(
+        default=None, ge=1, le=20)
+    metadata: Annotated[dict | None, BeforeValidator(_no_null)] = Field(
+        default=None)
+
+    @field_validator("due_at")
+    @classmethod
+    def _tz_aware(cls, v: datetime | None) -> datetime | None:
+        if v is not None and v.tzinfo is None:
+            raise ValueError("due_at must be timezone-aware")
+        return v
+
+    @field_validator("metadata")
+    @classmethod
+    def _metadata(cls, v: dict | None) -> dict | None:
+        return v if v is None else _metadata_ok(v)
+
+
+class CommentBody(_Base):
+    body: str = Field(min_length=1, max_length=20000)

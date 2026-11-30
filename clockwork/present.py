@@ -53,3 +53,33 @@ def agent(row: dict, endpoint_name: str | None) -> dict:
     out = {k: ts(v) if k.endswith("_at") else v for k, v in row.items()}
     out["endpoint_name"] = endpoint_name
     return out
+
+
+def ticket_ref(key: str, number: int) -> str:
+    """2.2: the project key, a hyphen, the number padded to at least 3 digits."""
+    return "{}-{:03d}".format(key, number)
+
+
+def ticket(row: dict, project_key: str, extras: dict) -> dict:
+    """5.2: the tickets row in column order, datetimes via ts, with ref,
+    project_key, labels, depends_on and ready as the last keys."""
+    out = {k: ts(v) if k.endswith("_at") else v for k, v in row.items()}
+    out["ref"] = ticket_ref(project_key, row["number"])
+    out["project_key"] = project_key
+    out["labels"] = extras["labels"]
+    out["depends_on"] = extras["depends_on"]
+    out["ready"] = extras["ready"]
+    return out
+
+
+def comment(row: dict) -> dict:
+    """5.2: the ticket_comments row in column order, datetimes via ts."""
+    return {k: ts(v) if k.endswith("_at") else v for k, v in row.items()}
+
+
+def event(row: dict, ticket_ref: str) -> dict:
+    """5.2: the ticket_events row in column order, datetimes via ts, with
+    ticket_ref as the last key."""
+    out = {k: ts(v) if k.endswith("_at") else v for k, v in row.items()}
+    out["ticket_ref"] = ticket_ref
+    return out

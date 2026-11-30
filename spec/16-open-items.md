@@ -3,19 +3,18 @@
 Nothing in this section blocks the build. Every item has a working default
 in the spec.
 
-### 16.1 Defaults the owner has not decided
+### 16.1 Defaults decided by the owner
 
-DECISIONS.md lists these as not decided. The spec implements the value
-shown; each is a change in one place.
+The owner decided these on 2026-11-30. They are fixed and are no longer open.
 
-| item | implemented default | where |
-|---|---|---|
-| ticket numbering | per project, shown as a ref such as `PRJ-007` | 2.2, 4.8 |
-| dependencies | recorded, and enforced at claim time only: a ticket cannot be claimed until everything it depends on is `done`. Completion is never blocked | 4.6 |
-| cost mismatch threshold | 5% of the verified cost | 8.6 |
-| heartbeat | every 30 seconds; a run is abandoned after 120 seconds of silence | 4.5, 13.4 |
-| repeated timeouts | 5 timeouts send a ticket to `needs_human` | 4.5 |
-| license | none chosen; the repository has no license file | README |
+| item | decision | value | where |
+|---|---|---|---|
+| ticket numbering | D19 | per project, shown as a ref such as `PRJ-007` | 2.2, 4.8 |
+| dependencies | D20 | recorded, and enforced at claim time only: a ticket cannot be claimed until everything it depends on is `done`. Completion is never blocked | 4.6 |
+| cost mismatch threshold | D21 | 5% of the verified cost | 8.6 |
+| heartbeat | D22 | every 30 seconds; a run is abandoned after 120 seconds of silence | 4.5, 13.4 |
+| repeated timeouts | D22 | 5 timeouts send a ticket to `needs_human` | 4.5 |
+| license | D23 | GPL-3.0-only; the text is in `LICENSE` at the repository root | README |
 
 ### 16.2 Facts to confirm on a live system
 

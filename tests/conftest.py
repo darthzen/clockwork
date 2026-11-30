@@ -42,3 +42,80 @@ def client(store, monkeypatch):
     c = TestClient(create_app())
     yield c
     clock.set_for_tests(None)
+
+
+@pytest.fixture
+def new_user(store):
+    """Factory: a user with one working api token, built through the store.
+
+    Returns a dict with id, email, password, ref, token and headers.
+    """
+    from clockwork import auth, ids
+    from tests.store.conftest import make_user
+
+    counter = 0
+
+    def _make(role="member", is_active=True):
+        nonlocal counter
+        counter += 1
+        email = "user{}-{}@example.com".format(counter, ids.new_id()[:8])
+        password = "correct-horse-battery-{}".format(counter)
+        token = auth.new_token()
+        with store.transaction("system") as tx:
+            user = make_user(tx, email=email, role=role)
+            tx.update("users", {"id": user["id"]},
+                      {"password_hash": auth.hash_password(password),
+                       "is_active": is_active})
+            tx.insert("api_tokens", {
+                "id": ids.new_id(),
+                "token_hash": auth.hash_token(token),
+                "kind": "api",
+                "principal": "user:{}".format(user["id"]),
+                "name": "fixture",
+            })
+        return {
+            "id": user["id"],
+            "email": email,
+            "password": password,
+            "ref": "user:{}".format(user["id"]),
+            "token": token,
+            "headers": {"Authorization": "Bearer {}".format(token)},
+        }
+
+    return _make
+
+
+@pytest.fixture
+def new_agent(store):
+    """Factory: an agent with one working api token, built through the store.
+
+    Returns a dict with id, ref, token and headers.
+    """
+    from clockwork import auth, ids
+    from tests.store.conftest import make_agent, make_endpoint
+
+    counter = 0
+
+    def _make():
+        nonlocal counter
+        counter += 1
+        name = "fixture-agent-{}".format(counter)
+        token = auth.new_token()
+        with store.transaction("system") as tx:
+            endpoint = make_endpoint(tx, name="fixture-endpoint-{}".format(counter))
+            agent = make_agent(tx, endpoint, name=name)
+            tx.insert("api_tokens", {
+                "id": ids.new_id(),
+                "token_hash": auth.hash_token(token),
+                "kind": "api",
+                "principal": "agent:{}".format(agent["id"]),
+                "name": "fixture",
+            })
+        return {
+            "id": agent["id"],
+            "ref": "agent:{}".format(agent["id"]),
+            "token": token,
+            "headers": {"Authorization": "Bearer {}".format(token)},
+        }
+
+    return _make

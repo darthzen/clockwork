@@ -5,6 +5,7 @@ import re
 from datetime import datetime, timezone
 
 import pytest
+from fastapi.testclient import TestClient
 from pydantic import BaseModel
 
 from clockwork import clock, ids
@@ -16,8 +17,37 @@ def test_ac_01_healthz(client):
     assert r.json() == {"status": "ok"}
 
 
-def test_ac_03_readyz_not_ready(client):
-    r = client.get("/readyz")
+def _readyz_client(store):
+    from clockwork import runtime
+    from clockwork.config import Settings
+    from clockwork.main import create_app
+
+    runtime.configure(store, None, Settings.from_env())
+    return TestClient(create_app())
+
+
+def test_ac_03_readyz_not_ready(client, monkeypatch):
+    # Both not-ready paths, each answering 503 within about two seconds:
+    # a store that cannot reach its database, and no store at all.
+    import time
+    from clockwork.store.postgres import PostgresStore
+
+    monkeypatch.setenv("CLOCKWORK_DATABASE_URL",
+                       "postgresql://postgres:test@127.0.0.1:59999/nope")
+    unreachable = PostgresStore(
+        "postgresql://postgres:test@127.0.0.1:59999/nope")
+    try:
+        start = time.monotonic()
+        r = _readyz_client(unreachable).get("/readyz")
+        assert time.monotonic() - start < 2
+        assert r.status_code == 503
+        assert r.json() == {"error": {"code": "not_ready", "message": "Not ready.", "details": None}}
+    finally:
+        unreachable.close()
+
+    start = time.monotonic()
+    r = _readyz_client(None).get("/readyz")
+    assert time.monotonic() - start < 2
     assert r.status_code == 503
     assert r.json() == {"error": {"code": "not_ready", "message": "Not ready.", "details": None}}
 

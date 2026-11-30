@@ -316,3 +316,43 @@ def test_ac_16_none_grant_hides_project(client, new_user, new_project):
     assert r.status_code == 200
     keys = [p["key"] for p in r.json()["items"]]
     assert "BRA" in keys and "ALP" not in keys
+
+
+def test_ac_16_global_owner_never_hidden(client, new_user, new_project):
+    a = new_project(key="ALP", grants={})
+    owner = new_user(role="owner")
+    grant(client, owner["headers"], a["id"], owner["id"], "none")
+
+    r = client.get("/api/v1/projects/{}".format(a["id"]), headers=owner["headers"])
+    assert r.status_code == 200
+    assert_project(r.json())
+    r = list_projects(client, owner["headers"])
+    assert r.status_code == 200
+    keys = [p["key"] for p in r.json()["items"]]
+    assert "ALP" in keys
+    r = client.patch("/api/v1/projects/{}".format(a["id"]), headers=owner["headers"],
+                     json={"name": "Still here"})
+    assert r.status_code == 200
+    assert r.json()["name"] == "Still here"
+
+
+def test_ac_16_global_none_role(client, new_user, new_project):
+    a = new_project(key="BRA", grants={})
+    owner = new_user(role="owner")
+    nobody = new_user(role="none")
+
+    r = client.get("/api/v1/projects/{}".format(a["id"]), headers=owner["headers"])
+    assert r.status_code == 200
+    expect_error(client.get("/api/v1/projects/{}".format(a["id"]),
+                            headers=nobody["headers"]), 404, "not_found")
+    r = list_projects(client, nobody["headers"])
+    assert r.status_code == 200
+    assert r.json() == {"items": [], "next_cursor": None}
+    r = list_projects(client, owner["headers"])
+    assert [p["key"] for p in r.json()["items"]] == ["BRA"]
+
+    grant(client, owner["headers"], a["id"], nobody["id"], "viewer")
+    r = client.get("/api/v1/projects/{}".format(a["id"]), headers=nobody["headers"])
+    assert r.status_code == 200
+    r = list_projects(client, nobody["headers"])
+    assert [p["key"] for p in r.json()["items"]] == ["BRA"]

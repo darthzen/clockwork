@@ -6,7 +6,7 @@ from datetime import timedelta
 from clockwork import auth, ids
 from clockwork.config import ConfigError
 from clockwork.errors import ApiError
-from clockwork.present import page, token, ts, user
+from clockwork.present import agent, page, token, ts, user
 from clockwork.store import UniqueViolation
 
 ROLES = ("none", "viewer", "member", "admin", "owner")
@@ -37,8 +37,14 @@ def logout(store, principal) -> dict:
 
 
 def me(store, principal) -> dict:
-    return {"principal": principal.ref, "user": user(principal.row) if principal.kind == "user" else None,
-            "agent": None}   # the agent object is WP-05
+    if principal.kind == "user":
+        return {"principal": principal.ref, "user": user(principal.row), "agent": None}
+    with store.transaction(principal.ref) as tx:
+        name = None
+        if principal.row["endpoint_id"] is not None:
+            ep = tx.get("model_endpoints", {"id": principal.row["endpoint_id"]})
+            name = ep["name"] if ep is not None else None
+        return {"principal": principal.ref, "user": None, "agent": agent(principal.row, name)}
 
 
 def _parse_principal(value: str) -> tuple[str, str]:

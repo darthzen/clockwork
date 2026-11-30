@@ -35,3 +35,21 @@ def project(row: dict) -> dict:
 def permission(row: dict) -> dict:
     """5.2: the project_permissions row in column order, datetimes via ts."""
     return {k: ts(v) if k.endswith("_at") else v for k, v in row.items()}
+
+
+def endpoint(row: dict) -> dict:
+    """5.2: the model_endpoints row in column order, datetimes via ts."""
+    return {k: ts(v) if k.endswith("_at") else v for k, v in row.items()}
+
+
+def price(row: dict) -> dict:
+    """5.2: the model_prices row in column order, datetimes via ts."""
+    return {k: ts(v) if k.endswith("_at") else v for k, v in row.items()}
+
+
+def agent(row: dict, endpoint_name: str | None) -> dict:
+    """5.2: the agents row in column order, datetimes via ts, with
+    endpoint_name as the last key."""
+    out = {k: ts(v) if k.endswith("_at") else v for k, v in row.items()}
+    out["endpoint_name"] = endpoint_name
+    return out

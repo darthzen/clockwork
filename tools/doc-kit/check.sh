@@ -45,7 +45,9 @@ seen=()
 check_headings() {
   local i no
   for i in "${!REQUIRED[@]}"; do
-    no=$(grep -nF "${REQUIRED[$i]}" "$DOC" | cut -d: -f1 | tr '\n' ' ')
+    # `|| true`: a heading that is absent must reach the message below, not
+    # end the script silently through pipefail.
+    no=$(grep -nF "${REQUIRED[$i]}" "$DOC" | cut -d: -f1 | tr '\n' ' ' || true)
     [ -n "$no" ] || fail "missing section heading: ${REQUIRED[$i]}"
     [ $(echo $no | wc -w) -eq 1 ] || fail "heading appears more than once: ${REQUIRED[$i]}"
     seen+=("$no")
@@ -67,7 +69,10 @@ check_bodies() {
     else
       next=$(( $(wc -l < "$DOC") + 1 ))
     fi
-    sed -n "$((no + 1)),$((next - 1))p" "$DOC" | grep -q . \
+    # One awk process, no pipe: under pipefail, `sed | grep -q` fails on a
+    # long section because grep exits early and sed dies of SIGPIPE.
+    awk -v first="$((no + 1))" -v last="$((next - 1))" \
+        'NR >= first && NR <= last && NF { found = 1 } END { exit !found }' "$DOC" \
       || fail "section has no body: ${REQUIRED[$i]}"
   done
 }

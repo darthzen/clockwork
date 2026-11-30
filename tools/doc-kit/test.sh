@@ -145,6 +145,19 @@ awk '/^sections=/{print; next} /^## /{next} {print}' "$TMP/doc-kit.config" > "$T
 mv "$TMP/doc-kit.config.new" "$TMP/doc-kit.config"
 expect_fail "config lists no headings"
 
+# A long section must still pass: the body check once failed on any section
+# larger than a pipe buffer.
+make_sample
+awk 'BEGIN { for (i = 0; i < 4000; i++) print "A long line of body text, number " i ", to exceed any pipe buffer size." }' >> "$TMP/spec/01-one.md"
+bash "$SCRIPT_DIR/build.sh" "$TMP" "$TMP/PLAN.md"
+if bash "$SCRIPT_DIR/check.sh" "$TMP" "$TMP/PLAN.md" >/dev/null 2>&1; then
+  echo "ok: case long section: check passes"
+  pass=$((pass + 1))
+else
+  echo "FAIL: case long section: check failed on a valid document" >&2
+  failn=$((failn + 1))
+fi
+
 # the sample passes (fresh, since the last case left it broken)
 make_sample
 if bash "$SCRIPT_DIR/check.sh" "$TMP" "$TMP/PLAN.md" >/dev/null 2>&1; then

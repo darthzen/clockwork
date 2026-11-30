@@ -110,7 +110,8 @@ def test_ac_07_only_one_bootstrap_variable_creates_nothing(store, monkeypatch):
     monkeypatch.delenv("CLOCKWORK_BOOTSTRAP_PASSWORD", raising=False)
     try:
         with TestClient(create_app()) as c:
-            pass
+            assert c.get("/healthz").status_code == 200
+            assert c.get("/readyz").status_code == 200
         assert _count_users(store) == []
     finally:
         runtime.configure(None, None, None)

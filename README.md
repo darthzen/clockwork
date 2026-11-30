@@ -17,7 +17,7 @@ claims tickets and runs agents over plain HTTP.
 
 ## Status
 
-Specification, no implementation yet. Decisions D1–D23 are fixed. The spec is
+Specification locked; implementation in progress, one work package per pull request (section 14). Decisions D1–D23 are fixed. The spec is
 written to be implemented one work package at a time by a mid-size local
 model, so it carries the schema, the state machines, reference code and test
 vectors rather than leaving them to the implementer.

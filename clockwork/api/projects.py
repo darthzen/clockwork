@@ -1,6 +1,6 @@
 """WP-04: the /projects endpoints of 5.3."""
 
-from fastapi import APIRouter, Body, Depends, Query
+from fastapi import APIRouter, Depends, Query
 
 from clockwork import runtime
 from clockwork.api.deps import get_principal
@@ -31,10 +31,10 @@ def get_project(project_id: str, principal: Principal = Depends(get_principal)) 
 
 
 @router.patch("/{project_id}")
-def patch_project(project_id: str, principal: Principal = Depends(get_principal),
-                  body: ProjectPatchBody = Body(default=None)) -> dict:
+def patch_project(project_id: str, body: ProjectPatchBody,
+                  principal: Principal = Depends(get_principal)) -> dict:
     return service.patch_project(runtime.get_store(), principal, project_id,
-                                 body.model_dump(exclude_unset=True) if body is not None else {})
+                                 body.model_dump(exclude_unset=True))
 
 
 @router.delete("/{project_id}")
@@ -48,10 +48,9 @@ def list_permissions(project_id: str, principal: Principal = Depends(get_princip
 
 
 @router.put("/{project_id}/permissions/{user_id}")
-def put_permission(project_id: str, user_id: str, principal: Principal = Depends(get_principal),
-                   body: PermissionBody = Body(default=None)) -> dict:
-    role = body.role if body is not None else None
-    return service.put_permission(runtime.get_store(), principal, project_id, user_id, role)
+def put_permission(project_id: str, user_id: str, body: PermissionBody,
+                   principal: Principal = Depends(get_principal)) -> dict:
+    return service.put_permission(runtime.get_store(), principal, project_id, user_id, body.role)
 
 
 @router.delete("/{project_id}/permissions/{user_id}")

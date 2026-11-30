@@ -128,7 +128,7 @@ def test_ac_14_create_key_taken(client, new_user):
     assert items[0]["name"] == "Charlie"
 
 
-def test_ac_14_create_who(client, new_user, new_agent):
+def test_ac_14_create_who(client, new_user, new_project, new_agent):
     proj = new_project(key="DEL")
     member = new_user(role="member")
     body = expect_error(client.post("/api/v1/projects", headers=member["headers"],

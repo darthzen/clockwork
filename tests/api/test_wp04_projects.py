@@ -389,3 +389,38 @@ def test_ac_16_paging_with_hidden_project(client, new_user, new_project):
     r = list_projects(client, owner["headers"])
     assert r.status_code == 200
     assert len(r.json()["items"]) == 4
+
+
+def test_ac_16_status_filter_and_bad_params(client, new_user, new_project):
+    archived = new_project(key="ALP", status="archived", grants={})
+    p1 = new_project(key="BRA")
+    p2 = new_project(key="CHI")
+    owner = new_user(role="owner")
+    grant(client, owner["headers"], archived["id"], owner["id"], "none")
+
+    r = list_projects(client, owner["headers"], status="archived")
+    assert r.status_code == 200
+    assert [p["key"] for p in r.json()["items"]] == []
+    r = list_projects(client, owner["headers"], status="active")
+    assert r.status_code == 200
+    assert {p["key"] for p in r.json()["items"]} == {"BRA", "CHI"}
+    r = list_projects(client, owner["headers"])
+    assert r.status_code == 200
+    assert {p["key"] for p in r.json()["items"]} == {"ALP", "BRA", "CHI"}
+
+    member = new_user(role="member")
+    grant(client, owner["headers"], archived["id"], member["id"], "none")
+    r = list_projects(client, member["headers"], status="archived")
+    assert r.status_code == 200
+    assert [p["key"] for p in r.json()["items"]] == []
+    r = list_projects(client, member["headers"], status="active")
+    assert r.status_code == 200
+    assert {p["key"] for p in r.json()["items"]} == {"BRA", "CHI"}
+    r = list_projects(client, member["headers"])
+    assert r.status_code == 200
+    assert {p["key"] for p in r.json()["items"]} == {"BRA", "CHI"}
+
+    for params in [{"status": "bogus"}, {"limit": 0}, {"limit": 201}]:
+        r = list_projects(client, owner["headers"], **params)
+        assert r.status_code == 422, params
+        assert r.json()["error"]["code"] == "validation_failed"

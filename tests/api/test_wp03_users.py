@@ -696,3 +696,20 @@ def test_ac_13_deactivation_invalidates_tokens_and_login(client, new_user):
     assert client.get("/api/v1/auth/me", headers=victim["headers"]).status_code == 200
     assert client.get("/api/v1/auth/me",
                       headers={"Authorization": "Bearer " + session_token}).status_code == 200
+
+
+def test_ac_12_only_admin_or_self_may_patch(client, new_user, new_agent):
+    owner = new_user(role="owner")
+    member = new_user(role="member")
+    agent = new_agent()
+    clock.set_for_tests(FIXED)
+
+    before = client.get("/api/v1/users/" + owner["id"], headers=owner["headers"]).json()
+    for values in ({}, {"current_password": "whatever-123"}, {"display_name": "Hacked"}):
+        expect_error(client.patch("/api/v1/users/" + owner["id"], json=values,
+                                  headers=member["headers"]), 403, "forbidden")
+    expect_error(client.patch("/api/v1/users/" + owner["id"], json={},
+                              headers=agent["headers"]), 403, "forbidden")
+    after = client.get("/api/v1/users/" + owner["id"], headers=owner["headers"]).json()
+    assert after["display_name"] == before["display_name"]
+    assert after["updated_by"] == before["updated_by"]

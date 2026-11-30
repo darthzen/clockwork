@@ -6,6 +6,7 @@ from fastapi.exceptions import RequestValidationError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from clockwork import runtime
+from clockwork.api.agents import router as agents_router
 from clockwork.api.auth import router as auth_router
 from clockwork.api.health import router as health_router
 from clockwork.api.projects import router as projects_router
@@ -65,6 +66,7 @@ def create_app() -> FastAPI:
     app.include_router(auth_router)
     app.include_router(users_router)
     app.include_router(projects_router)
+    app.include_router(agents_router)
     return app
 
 

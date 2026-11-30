@@ -342,3 +342,271 @@ def test_ac_19_filters_and_paging(client, new_user):
                      422, "validation_failed")
     expect_error(client.get("/api/v1/agents/" + "a" * 26,
                             headers=admin["headers"]), 404, "not_found")
+
+
+# --- AC-20: the worker rule and the local-endpoint rule ---------------------
+
+
+def test_ac_20_worker_requires_endpoint_and_model(client, new_user):
+    clock.set_for_tests(FIXED)
+    admin = new_user(role="admin")
+    endpoint = make_endpoint(client, admin["headers"], "gpu-h", "local")
+
+    def bad(extra):
+        body = {"name": "w-a", "role": "worker"}
+        body.update(extra)
+        b = expect_error(client.post("/api/v1/agents", headers=admin["headers"],
+                                     json=body), 422, "validation_failed")
+        return named_fields(b)
+
+    assert "endpoint_id" in bad({"model": "m-1"})
+    assert "model" in bad({"endpoint_id": endpoint["id"]})
+    assert len(bad({})) == 1
+    body = {"name": "w-b", "role": "worker", "endpoint_id": None, "model": None}
+    b = expect_error(client.post("/api/v1/agents", headers=admin["headers"],
+                                 json=body), 422, "validation_failed")
+    assert len(named_fields(b)) == 1
+    assert "endpoint_id" in bad({"endpoint_id": "a" * 26, "model": "m-1"})
+
+    r = list_agents(client, admin["headers"])
+    assert r.status_code == 200
+    assert not [a for a in r.json()["items"] if a["name"].startswith("w-")]
+    ok = make_agent(client, admin["headers"], "w-ok", role="worker",
+                    endpoint_id=endpoint["id"], model="m-1")
+    r = list_agents(client, admin["headers"])
+    assert [a["id"] for a in r.json()["items"]] == [ok["id"]]
+
+
+def test_ac_20_non_worker_without_endpoint(client, new_user):
+    clock.set_for_tests(FIXED)
+    admin = new_user(role="admin")
+    verifier = make_agent(client, admin["headers"], "nw-v")
+    assert verifier["endpoint_id"] is None
+    assert verifier["model"] is None
+    assert verifier["endpoint_name"] is None
+    runner = make_agent(client, admin["headers"], "nw-r", role="runner")
+    assert runner["endpoint_id"] is None
+    assert runner["model"] is None
+    assert runner["endpoint_name"] is None
+
+
+def test_ac_20_patch_null_rules(client, new_user):
+    clock.set_for_tests(FIXED)
+    admin = new_user(role="admin")
+    endpoint = make_endpoint(client, admin["headers"], "gpu-i", "local")
+    worker = make_agent(client, admin["headers"], "pn-w", role="worker",
+                        endpoint_id=endpoint["id"], model="m-1")
+
+    b = expect_error(client.patch(
+        "/api/v1/agents/{}".format(worker["id"]), headers=admin["headers"],
+        json={"endpoint_id": None}), 422, "validation_failed")
+    assert "endpoint_id" in named_fields(b)
+    b = expect_error(client.patch(
+        "/api/v1/agents/{}".format(worker["id"]), headers=admin["headers"],
+        json={"model": None}), 422, "validation_failed")
+    assert "model" in named_fields(b)
+    r = client.get("/api/v1/agents/{}".format(worker["id"]),
+                   headers=admin["headers"])
+    assert r.status_code == 200
+    assert r.json()["endpoint_id"] == endpoint["id"]
+    assert r.json()["model"] == "m-1"
+
+    verifier = make_agent(client, admin["headers"], "pn-v", role="verifier",
+                          endpoint_id=endpoint["id"], model="m-2")
+    r = client.patch("/api/v1/agents/{}".format(verifier["id"]),
+                     headers=admin["headers"],
+                     json={"endpoint_id": None, "model": None})
+    assert r.status_code == 200
+    patched = assert_agent(r.json())
+    assert patched["endpoint_id"] is None
+    assert patched["model"] is None
+
+
+def test_ac_20_endpoint_kind_rules(client, new_user):
+    clock.set_for_tests(FIXED)
+    admin = new_user(role="admin")
+
+    b = expect_error(client.post(
+        "/api/v1/endpoints", headers=admin["headers"],
+        json={"name": "ep-a", "kind": "local"}), 422, "validation_failed")
+    assert "per_gpu_hour_usd" in named_fields(b)
+    b = expect_error(client.post(
+        "/api/v1/endpoints", headers=admin["headers"],
+        json={"name": "ep-b", "kind": "local", "per_gpu_hour_usd": 0.5,
+              "provider_api": "openrouter"}), 422, "validation_failed")
+    assert "provider_api" in named_fields(b)
+    r = list_endpoints(client, admin["headers"])
+    assert r.status_code == 200
+    assert not [e for e in r.json()["items"] if e["name"].startswith("ep-")]
+
+    local = make_endpoint(client, admin["headers"], "ep-local", "local")
+    assert local["provider_api"] == "none"
+    assert local["gpu_count"] == 1
+    assert local["base_url"] is None
+    assert local["is_active"] is True
+    assert local["created_by"] == admin["ref"]
+    assert local["created_at"] == ts(FIXED)
+    r = list_endpoints(client, admin["headers"])
+    assert [e["id"] for e in r.json()["items"]] == [local["id"]]
+
+    cloud = make_endpoint(client, admin["headers"], "ep-cloud", "cloud")
+    assert cloud["per_gpu_hour_usd"] is None
+
+
+def test_ac_20_endpoint_patch_rules(client, new_user):
+    clock.set_for_tests(FIXED)
+    admin = new_user(role="admin")
+    local = make_endpoint(client, admin["headers"], "ep-p-local", "local")
+    cloud = make_endpoint(client, admin["headers"], "ep-p-cloud", "cloud")
+
+    b = expect_error(client.patch(
+        "/api/v1/endpoints/{}".format(local["id"]), headers=admin["headers"],
+        json={"per_gpu_hour_usd": None}), 422, "validation_failed")
+    assert "per_gpu_hour_usd" in named_fields(b)
+    b = expect_error(client.patch(
+        "/api/v1/endpoints/{}".format(local["id"]), headers=admin["headers"],
+        json={"provider_api": "openrouter"}), 422, "validation_failed")
+    assert "provider_api" in named_fields(b)
+
+    r = client.patch("/api/v1/endpoints/{}".format(cloud["id"]),
+                     headers=admin["headers"], json={"per_gpu_hour_usd": None})
+    assert r.status_code == 200
+    assert r.json()["per_gpu_hour_usd"] is None
+
+    r = client.patch("/api/v1/endpoints/{}".format(local["id"]),
+                     headers=admin["headers"],
+                     json={"base_url": "http://gpu:8000/v1", "gpu_count": 2,
+                           "is_active": False})
+    assert r.status_code == 200
+    patched = assert_endpoint(r.json())
+    assert patched["base_url"] == "http://gpu:8000/v1"
+    assert patched["gpu_count"] == 2
+    assert patched["is_active"] is False
+    assert patched["updated_by"] == admin["ref"]
+
+    for field in ("provider_api", "gpu_count", "is_active"):
+        b = expect_error(client.patch(
+            "/api/v1/endpoints/{}".format(local["id"]),
+            headers=admin["headers"], json={field: None}),
+            422, "validation_failed")
+        assert field in named_fields(b)
+
+
+def test_ac_20_endpoint_create_validation(client, new_user):
+    clock.set_for_tests(FIXED)
+    admin = new_user(role="admin")
+
+    def bad(body):
+        return named_fields(expect_error(
+            client.post("/api/v1/endpoints", headers=admin["headers"],
+                        json=body), 422, "validation_failed"))
+
+    assert "kind" in bad({"name": "ep-v", "kind": "edge"})
+    assert "kind" in bad({"name": "ep-v", "per_gpu_hour_usd": 0.5})
+    assert "per_gpu_hour_usd" in bad(
+        {"name": "ep-v", "kind": "local", "per_gpu_hour_usd": -1})
+    assert "gpu_count" in bad(
+        {"name": "ep-v", "kind": "local", "per_gpu_hour_usd": 0.5,
+         "gpu_count": 0})
+    assert "name" in bad({"name": "Bad", "kind": "local",
+                          "per_gpu_hour_usd": 0.5})
+
+    first = make_endpoint(client, admin["headers"], "ep-dup", "local")
+    b = expect_error(client.post(
+        "/api/v1/endpoints", headers=admin["headers"],
+        json={"name": "ep-dup", "kind": "local", "per_gpu_hour_usd": 0.5}),
+        409, "name_taken")
+    assert b["error"]["details"] is None
+    r = list_endpoints(client, admin["headers"])
+    assert [e["id"] for e in r.json()["items"]] == [first["id"]]
+
+
+def test_ac_20_endpoint_who_and_paging(client, new_user, new_agent):
+    clock.set_for_tests(FIXED)
+    admin = new_user(role="admin")
+    e1 = make_endpoint(client, admin["headers"], "who-1", "local")
+    e2 = make_endpoint(client, admin["headers"], "who-2", "local")
+    e3 = make_endpoint(client, admin["headers"], "who-3", "local")
+    member = new_user(role="member")
+    agent_caller = new_agent()
+
+    body = endpoint_body("who-x", "local")
+    expect_error(client.post("/api/v1/endpoints", headers=member["headers"],
+                             json=body), 403, "forbidden")
+    expect_error(client.post("/api/v1/endpoints", headers=agent_caller["headers"],
+                             json=body), 403, "forbidden")
+    expect_error(client.post("/api/v1/endpoints", json=body), 401,
+                 "unauthenticated")
+    expect_error(client.patch("/api/v1/endpoints/{}".format(e1["id"]),
+                              headers=member["headers"],
+                              json={"gpu_count": 2}), 403, "forbidden")
+    expect_error(client.patch("/api/v1/endpoints/{}".format(e1["id"]),
+                              headers=agent_caller["headers"],
+                              json={"gpu_count": 2}), 403, "forbidden")
+    expect_error(client.patch("/api/v1/endpoints/{}".format(e1["id"]),
+                              json={"gpu_count": 2}), 401, "unauthenticated")
+
+    for caller in (member, agent_caller):
+        r = list_endpoints(client, caller["headers"])
+        assert r.status_code == 200
+        assert len(r.json()["items"]) == 3
+        r = client.get("/api/v1/endpoints/{}".format(e1["id"]),
+                       headers=caller["headers"])
+        assert r.status_code == 200
+        assert r.json()["id"] == e1["id"]
+        r = client.get("/api/v1/endpoints/who-1", headers=caller["headers"])
+        assert r.status_code == 200
+        assert r.json()["id"] == e1["id"]
+
+    r = list_endpoints(client, admin["headers"], limit=2)
+    assert r.status_code == 200
+    page1 = r.json()
+    assert len(page1["items"]) == 2
+    ids1 = [e["id"] for e in page1["items"]]
+    assert ids1 == sorted(ids1, reverse=True)
+    assert page1["next_cursor"] == ids1[-1]
+    r = list_endpoints(client, admin["headers"], limit=2,
+                       cursor=page1["next_cursor"])
+    assert r.status_code == 200
+    page2 = r.json()
+    assert len(page2["items"]) == 1
+    assert page2["next_cursor"] is None
+    assert len(ids1 + [e["id"] for e in page2["items"]]) == 3
+
+    expect_error(client.get("/api/v1/endpoints/" + "a" * 26,
+                            headers=admin["headers"]), 404, "not_found")
+
+
+def test_ac_20_provider_keys_never_leak(client, new_user, monkeypatch):
+    clock.set_for_tests(FIXED)
+    monkeypatch.setenv("CLOCKWORK_PROVIDER_KEY_OPENROUTER_MAIN",
+                       "sk-sentinel-7f3a")
+    admin = new_user(role="admin")
+    endpoint = make_endpoint(client, admin["headers"], "openrouter-main",
+                             "cloud")
+    secret = "sk-sentinel-7f3a"
+    assert secret not in str(endpoint)
+
+    r = client.get("/api/v1/endpoints/{}".format(endpoint["id"]),
+                   headers=admin["headers"])
+    assert r.status_code == 200
+    assert secret not in r.text
+    r = list_endpoints(client, admin["headers"])
+    assert r.status_code == 200
+    assert secret not in r.text
+
+    r = client.patch("/api/v1/endpoints/{}".format(endpoint["id"]),
+                     headers=admin["headers"], json={"gpu_count": 2})
+    assert r.status_code == 200
+    assert secret not in r.text
+
+    r = client.get("/api/v1/endpoints/{}/prices".format(endpoint["id"]),
+                   headers=admin["headers"])
+    assert r.status_code == 200
+    assert secret not in r.text
+
+    body = endpoint_body("openrouter-main", "cloud")
+    body["api_key"] = "sk-x"
+    b = expect_error(client.post("/api/v1/endpoints", headers=admin["headers"],
+                                 json=body), 422, "validation_failed")
+    assert "api_key" in named_fields(b)

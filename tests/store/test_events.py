@@ -2,6 +2,8 @@
 
 from .conftest import make_project, make_ticket
 
+ACTOR = "user:alice"
+
 
 def test_contract_10_events_rising_seq_and_order(store):
     with store.transaction("user:alice") as tx:
@@ -17,13 +19,13 @@ def test_contract_10_events_rising_seq_and_order(store):
     assert second["detail"] == {"what": "title"}
     assert third["kind"] == "updated"
 
-    # 10.3 lists these under "Each is a method of Tx", but the contract scope
-    # put them on Store; calling them on the store (spec oddity, flagged).
-    assert store.max_event_seq() == third["seq"]
-    after = store.events_after(second["seq"])
-    # ticket_events has no id column; seq is the primary key.
-    assert [e["seq"] for e in after] == [third["seq"]]
-    before = store.events_after(0)
-    assert [e["seq"] for e in before] == [first["seq"], second["seq"], third["seq"]]
-    filtered = store.events_after(0, project_ids=[other := "no-such-project"])
-    assert filtered == []
+    # 10.3: each named query is a method of Tx.
+    with store.transaction(ACTOR) as tx:
+        assert tx.max_event_seq() == third["seq"]
+        after = tx.events_after(second["seq"])
+        # ticket_events has no id column; seq is the primary key.
+        assert [e["seq"] for e in after] == [third["seq"]]
+        before = tx.events_after(0)
+        assert [e["seq"] for e in before] == [first["seq"], second["seq"], third["seq"]]
+        filtered = tx.events_after(0, project_ids=[other := "no-such-project"])
+        assert filtered == []

@@ -102,6 +102,8 @@ def put_permission(store, principal, project_id: str, user_id: str, role: str) -
         target = tx.get("users", {"id": user_id})
         if target is None:
             raise ApiError("not_found", "No such resource.")
+        if role is None:
+            raise ApiError("validation_failed", "The request is not valid.")
         caller_role = auth.effective_role(tx, principal.row, project_id)
         if auth.RANK[role] > auth.RANK[caller_role]:
             raise ApiError("forbidden", "This needs a higher role in the project.")

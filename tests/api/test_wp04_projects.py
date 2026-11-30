@@ -160,7 +160,7 @@ def test_ac_14_create_validation(client, new_user):
     invalid({"key": "A", "name": "x"}, ["key"])
     invalid({"key": "1AB", "name": "x"}, ["key"])
     invalid({"key": "ABCDEFGHIJK", "name": "x"}, ["key"])
-    invalid({"key": "OK1"}, [])
+    invalid({"key": "OK1"}, ["name"])
     invalid({"key": "OK2", "name": ""}, ["name"])
     invalid({"key": "OK3", "name": "x", "status": "active"}, ["status"])
     invalid({"key": "OK4", "name": "x", "default_min_tier": 0}, ["default_min_tier"])
@@ -204,7 +204,8 @@ def test_ac_15_grant_downwards_forbids(client, new_user, new_project):
                         ("DELETE", "/api/v1/projects/{}".format(proj["id"])),
                         ("GET", "/api/v1/projects/{}/permissions".format(proj["id"])),
                         ("PUT", "/api/v1/projects/{}/permissions/{}".format(proj["id"], admin["id"]))]:
-        expect_error(client.request(method, url, headers=admin["headers"]),
+        json = {"role": "viewer"} if method == "PUT" else None
+        expect_error(client.request(method, url, headers=admin["headers"], json=json),
                      403, "forbidden")
     r = client.get("/api/v1/projects/{}".format(proj["id"]), headers=owner["headers"])
     assert r.status_code == 200
@@ -282,7 +283,8 @@ def test_ac_15_agents_read_everything_write_nothing(client, new_user, new_agent,
                         ("GET", "/api/v1/projects/{}/permissions".format(plain["id"])),
                         ("PUT", "/api/v1/projects/{}/permissions/{}".format(
                             plain["id"], owner["id"]))]:
-        expect_error(client.request(method, url, headers=agent["headers"]),
+        json = {"role": "owner"} if method == "PUT" else None
+        expect_error(client.request(method, url, headers=agent["headers"], json=json),
                      403, "forbidden")
 
 
@@ -310,7 +312,8 @@ def test_ac_16_none_grant_hides_project(client, new_user, new_project):
                         ("GET", "/api/v1/projects/{}/permissions".format(a["id"])),
                         ("PUT", "/api/v1/projects/{}/permissions/{}".format(
                             a["id"], member["id"]))]:
-        expect_error(client.request(method, url, headers=member["headers"]),
+        json = {"role": "none"} if method == "PUT" else None
+        expect_error(client.request(method, url, headers=member["headers"], json=json),
                      404, "not_found")
     r = list_projects(client, member["headers"])
     assert r.status_code == 200
@@ -396,11 +399,14 @@ def test_ac_16_status_filter_and_bad_params(client, new_user, new_project):
     p1 = new_project(key="BRA")
     p2 = new_project(key="CHI")
     owner = new_user(role="owner")
-    grant(client, owner["headers"], archived["id"], owner["id"], "none")
+    member = new_user(role="member")
+    grant(client, owner["headers"], archived["id"], member["id"], "none")
 
     r = list_projects(client, owner["headers"], status="archived")
     assert r.status_code == 200
-    assert [p["key"] for p in r.json()["items"]] == []
+    # A global owner sees every project, grants do not lower one (11.3):
+    # the owner's archived list contains ALP, unlike the member's below.
+    assert [p["key"] for p in r.json()["items"]] == ["ALP"]
     r = list_projects(client, owner["headers"], status="active")
     assert r.status_code == 200
     assert {p["key"] for p in r.json()["items"]} == {"BRA", "CHI"}
@@ -408,8 +414,6 @@ def test_ac_16_status_filter_and_bad_params(client, new_user, new_project):
     assert r.status_code == 200
     assert {p["key"] for p in r.json()["items"]} == {"ALP", "BRA", "CHI"}
 
-    member = new_user(role="member")
-    grant(client, owner["headers"], archived["id"], member["id"], "none")
     r = list_projects(client, member["headers"], status="archived")
     assert r.status_code == 200
     assert [p["key"] for p in r.json()["items"]] == []

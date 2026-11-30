@@ -31,13 +31,13 @@ def make_endpoint(tx, name=None):
     })
 
 
-def make_agent(tx, endpoint, name=None, tier=2):
+def make_agent(tx, endpoint, name=None, tier=2, role="worker", model="qwen3.8:27b"):
     return tx.insert("agents", {
         "id": ids.new_id(),
         "name": name or "worker-1",
-        "role": "worker",
-        "endpoint_id": endpoint["id"],
-        "model": "qwen3.8:27b",
+        "role": role,
+        "endpoint_id": endpoint["id"] if endpoint is not None else None,
+        "model": model if endpoint is not None else None,
         "parameters_hash": "abc123",
         "tier": tier,
     })

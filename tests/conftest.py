@@ -92,7 +92,7 @@ def new_agent(store):
     Returns a dict with id, ref, token and headers.
     """
     from clockwork import auth, ids
-    from tests.store.conftest import make_agent, make_endpoint
+    from tests.store.conftest import make_agent
 
     counter = 0
 
@@ -102,8 +102,7 @@ def new_agent(store):
         name = "fixture-agent-{}".format(counter)
         token = auth.new_token()
         with store.transaction("system") as tx:
-            endpoint = make_endpoint(tx, name="fixture-endpoint-{}".format(counter))
-            agent = make_agent(tx, endpoint, name=name)
+            agent = make_agent(tx, None, name=name, role="verifier")
             tx.insert("api_tokens", {
                 "id": ids.new_id(),
                 "token_hash": auth.hash_token(token),

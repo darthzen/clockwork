@@ -361,7 +361,7 @@ def test_ac_20_worker_requires_endpoint_and_model(client, new_user):
 
     assert "endpoint_id" in bad({"model": "m-1"})
     assert "model" in bad({"endpoint_id": endpoint["id"]})
-    assert len(bad({})) == 1
+    assert bad({})[0] == "endpoint_id"
     body = {"name": "w-b", "role": "worker", "endpoint_id": None, "model": None}
     b = expect_error(client.post("/api/v1/agents", headers=admin["headers"],
                                  json=body), 422, "validation_failed")

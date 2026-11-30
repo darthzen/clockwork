@@ -610,6 +610,30 @@ def test_ac_12_admin_cannot_change_owner(client, new_user):
     assert r.json()["role"] == "viewer"
 
 
+def test_ac_12_admin_cannot_change_own_role_or_is_active(client, new_user):
+    admin = new_user(role="admin")
+    owner = new_user(role="owner")
+    clock.set_for_tests(FIXED)
+
+    expect_error(client.patch("/api/v1/users/" + admin["id"],
+                              json={"role": "member"}, headers=admin["headers"]),
+                 403, "forbidden")
+    expect_error(client.patch("/api/v1/users/" + admin["id"],
+                              json={"is_active": False}, headers=admin["headers"]),
+                 403, "forbidden")
+    r = client.get("/api/v1/users/" + admin["id"], headers=admin["headers"])
+    assert r.status_code == 200
+    no_secrets(r)
+    assert r.json()["role"] == "admin"
+    assert r.json()["is_active"] is True
+
+    r = client.patch("/api/v1/users/" + admin["id"],
+                     json={"display_name": "Self Renamed"}, headers=admin["headers"])
+    assert r.status_code == 200
+    no_secrets(r)
+    assert r.json()["display_name"] == "Self Renamed"
+
+
 def test_ac_12_last_active_owner(client, new_user):
     owner = new_user(role="owner")
     clock.set_for_tests(FIXED)

@@ -120,6 +120,31 @@ sed_in 's/More body./More body, see 9.9/' "$TMP/spec/01-one.md"
 bash "$SCRIPT_DIR/build.sh" "$TMP" "$TMP/PLAN.md"
 expect_fail "dangling N.M reference"
 
+# The next three cases rebuild the document after breaking a section file, so
+# the build comparison cannot mask a dead heading or body check.
+make_sample
+sed_in 's/^## 2\. Two$/## 2. Renamed/' "$TMP/spec/02-two.md"
+bash "$SCRIPT_DIR/build.sh" "$TMP" "$TMP/PLAN.md"
+expect_fail "missing heading (rebuilt)"
+
+make_sample
+# keep D2 cited in section one, so only the empty body can fail the check
+sed_in 's/Body one, decided per D1./Body one, decided per D1 and D2./' "$TMP/spec/01-one.md"
+printf '## 2. Two\n' > "$TMP/spec/02-two.md"
+bash "$SCRIPT_DIR/build.sh" "$TMP" "$TMP/PLAN.md"
+expect_fail "empty section (rebuilt)"
+
+make_sample
+mv "$TMP/spec/01-one.md" "$TMP/spec/03-one.md"
+bash "$SCRIPT_DIR/build.sh" "$TMP" "$TMP/PLAN.md"
+expect_fail "headings out of order (rebuilt)"
+rm -f "$TMP/spec/03-one.md"
+
+make_sample
+awk '/^sections=/{print; next} /^## /{next} {print}' "$TMP/doc-kit.config" > "$TMP/doc-kit.config.new"
+mv "$TMP/doc-kit.config.new" "$TMP/doc-kit.config"
+expect_fail "config lists no headings"
+
 # the sample passes (fresh, since the last case left it broken)
 make_sample
 if bash "$SCRIPT_DIR/check.sh" "$TMP" "$TMP/PLAN.md" >/dev/null 2>&1; then

@@ -34,7 +34,9 @@ fail() { echo "FAIL: $1" >&2; exit 1; }
 REQUIRED=()
 while IFS= read -r line; do
   REQUIRED+=("$line")
-done < <(awk '/^sections=/{f=1; next} f && /^[a-z_]+=/{exit} f' "$CONFIG" | grep -v '^#' | grep -v '^$')
+# Comment lines start with one "#"; headings start with "##" and must be kept.
+done < <(awk '/^sections=/{f=1; next} f && /^[a-z_]+=/{exit} f' "$CONFIG" | grep -vE '^#([^#]|$)' | grep -v '^$')
+[ "${#REQUIRED[@]}" -gt 0 ] || fail "no section headings listed under sections= in $CONFIG"
 DECISIONS=$(get decisions)
 REVIEW_IDS=$(get review_ids)
 

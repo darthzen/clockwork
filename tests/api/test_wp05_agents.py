@@ -361,11 +361,11 @@ def test_ac_20_worker_requires_endpoint_and_model(client, new_user):
 
     assert "endpoint_id" in bad({"model": "m-1"})
     assert "model" in bad({"endpoint_id": endpoint["id"]})
-    assert bad({})[0] == "endpoint_id"
+    assert set(bad({})) == {"endpoint_id", "model"}
     body = {"name": "w-b", "role": "worker", "endpoint_id": None, "model": None}
     b = expect_error(client.post("/api/v1/agents", headers=admin["headers"],
                                  json=body), 422, "validation_failed")
-    assert len(named_fields(b)) == 1
+    assert set(named_fields(b)) == {"endpoint_id", "model"}
     assert "endpoint_id" in bad({"endpoint_id": "a" * 26, "model": "m-1"})
 
     r = list_agents(client, admin["headers"])

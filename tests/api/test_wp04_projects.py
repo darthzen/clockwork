@@ -356,3 +356,36 @@ def test_ac_16_global_none_role(client, new_user, new_project):
     assert r.status_code == 200
     r = list_projects(client, nobody["headers"])
     assert [p["key"] for p in r.json()["items"]] == ["BRA"]
+
+
+def test_ac_16_paging_with_hidden_project(client, new_user, new_project):
+    a = new_project(key="ALP", grants={})
+    b = new_project(key="BRA")
+    c = new_project(key="CHI")
+    d = new_project(key="DEL")
+    owner = new_user(role="owner")
+    grant(client, owner["headers"], a["id"], owner["id"], "none")
+    member = new_user(role="member")
+    grant(client, owner["headers"], a["id"], member["id"], "none")
+
+    r = list_projects(client, member["headers"], limit=2)
+    assert r.status_code == 200
+    page1 = r.json()
+    assert len(page1["items"]) == 2
+    ids1 = [p["id"] for p in page1["items"]]
+    assert ids1 == sorted(ids1, reverse=True)
+    assert page1["next_cursor"] == ids1[-1]
+
+    r = list_projects(client, member["headers"], limit=2, cursor=page1["next_cursor"])
+    assert r.status_code == 200
+    page2 = r.json()
+    assert len(page2["items"]) == 1
+    assert page2["next_cursor"] is None
+    all_ids = ids1 + [p["id"] for p in page2["items"]]
+    assert a["id"] not in all_ids
+    assert len(all_ids) == len(set(all_ids))
+    assert set(all_ids) == {b["id"], c["id"], d["id"]}
+
+    r = list_projects(client, owner["headers"])
+    assert r.status_code == 200
+    assert len(r.json()["items"]) == 4

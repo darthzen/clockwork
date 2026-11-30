@@ -610,3 +610,206 @@ def test_ac_20_provider_keys_never_leak(client, new_user, monkeypatch):
     b = expect_error(client.post("/api/v1/endpoints", headers=admin["headers"],
                                  json=body), 422, "validation_failed")
     assert "api_key" in named_fields(b)
+
+
+# --- AC-21: prices ------------------------------------------------------------
+
+
+def test_ac_21_put_inserts(client, new_user):
+    clock.set_for_tests(FIXED)
+    a1 = new_user(role="admin")
+    endpoint = make_endpoint(client, a1["headers"], "pr-e", "local")
+
+    r = client.put("/api/v1/endpoints/{}/prices".format(endpoint["id"]),
+                   headers=a1["headers"],
+                   json={"model": "vendor/model-x", "input_per_mtok": 1.5,
+                         "output_per_mtok": 6, "cache_read_per_mtok": 0.3})
+    assert r.status_code == 200
+    price = assert_price(r.json())
+    assert price["model"] == "vendor/model-x"
+    assert price["input_per_mtok"] == 1.5
+    assert price["output_per_mtok"] == 6
+    assert price["cache_read_per_mtok"] == 0.3
+    assert price["endpoint_id"] == endpoint["id"]
+    assert price["created_by"] == a1["ref"]
+    assert price["created_at"] == ts(FIXED)
+
+    r = client.get("/api/v1/endpoints/{}/prices".format(endpoint["id"]),
+                   headers=a1["headers"])
+    assert r.status_code == 200
+    body = r.json()
+    assert list(body.keys()) == ["items"]
+    assert len(body["items"]) == 1
+    assert body["items"][0] == price
+
+
+def test_ac_21_second_put_replaces(client, new_user):
+    clock.set_for_tests(FIXED)
+    a1 = new_user(role="admin")
+    a2 = new_user(role="admin")
+    endpoint = make_endpoint(client, a1["headers"], "pr-r", "local")
+    r = client.put("/api/v1/endpoints/{}/prices".format(endpoint["id"]),
+                   headers=a1["headers"],
+                   json={"model": "vendor/model-x", "input_per_mtok": 1.5,
+                         "output_per_mtok": 6, "cache_read_per_mtok": 0.3})
+    assert r.status_code == 200
+    price = r.json()
+
+    clock.set_for_tests(FIXED + timedelta(hours=1))
+    r = client.put("/api/v1/endpoints/{}/prices".format(endpoint["id"]),
+                   headers=a2["headers"],
+                   json={"model": "vendor/model-x", "input_per_mtok": 2,
+                         "output_per_mtok": 8})
+    assert r.status_code == 200
+    replaced = assert_price(r.json())
+    assert replaced["id"] == price["id"]
+    assert replaced["input_per_mtok"] == 2
+    assert replaced["output_per_mtok"] == 8
+    assert replaced["cache_read_per_mtok"] == 0
+    assert replaced["created_by"] == a1["ref"]
+    assert replaced["created_at"] == price["created_at"]
+    assert replaced["updated_by"] == a2["ref"]
+    assert replaced["updated_at"] == ts(FIXED + timedelta(hours=1))
+
+    r = client.get("/api/v1/endpoints/{}/prices".format(endpoint["id"]),
+                   headers=a1["headers"])
+    assert r.status_code == 200
+    assert len(r.json()["items"]) == 1
+
+
+def test_ac_21_ordering_and_name_path(client, new_user):
+    clock.set_for_tests(FIXED)
+    admin = new_user(role="admin")
+    e = make_endpoint(client, admin["headers"], "pr-o", "local")
+    f = make_endpoint(client, admin["headers"], "pr-o-2", "local")
+
+    r = client.put("/api/v1/endpoints/{}/prices".format(e["id"]),
+                   headers=admin["headers"],
+                   json={"model": "b-model", "input_per_mtok": 1,
+                         "output_per_mtok": 1})
+    assert r.status_code == 200
+    r = client.put("/api/v1/endpoints/{}/prices".format(e["id"]),
+                   headers=admin["headers"],
+                   json={"model": "a-model", "input_per_mtok": 1,
+                         "output_per_mtok": 1})
+    assert r.status_code == 200
+    r = client.put("/api/v1/endpoints/{}/prices".format(f["id"]),
+                   headers=admin["headers"],
+                   json={"model": "a-model", "input_per_mtok": 1,
+                         "output_per_mtok": 1})
+    assert r.status_code == 200
+
+    r = client.get("/api/v1/endpoints/{}/prices".format(e["id"]),
+                   headers=admin["headers"])
+    assert r.status_code == 200
+    items = r.json()["items"]
+    assert [p["model"] for p in items] == ["a-model", "b-model"]
+    r = client.get("/api/v1/endpoints/{}/prices".format(f["id"]),
+                   headers=admin["headers"])
+    assert [p["model"] for p in r.json()["items"]] == ["a-model"]
+
+    r = client.get("/api/v1/endpoints/pr-o/prices", headers=admin["headers"])
+    assert r.status_code == 200
+    assert [p["model"] for p in r.json()["items"]] == ["a-model", "b-model"]
+    r = client.put("/api/v1/endpoints/pr-o/prices", headers=admin["headers"],
+                   json={"model": "a-model", "input_per_mtok": 2,
+                         "output_per_mtok": 2})
+    assert r.status_code == 200
+    assert r.json()["input_per_mtok"] == 2
+
+
+def test_ac_21_delete(client, new_user):
+    clock.set_for_tests(FIXED)
+    admin = new_user(role="admin")
+    e = make_endpoint(client, admin["headers"], "pr-d", "local")
+    f = make_endpoint(client, admin["headers"], "pr-d-2", "local")
+    r = client.put("/api/v1/endpoints/{}/prices".format(e["id"]),
+                   headers=admin["headers"],
+                   json={"model": "m-a", "input_per_mtok": 1,
+                         "output_per_mtok": 1})
+    assert r.status_code == 200
+    price_a = r.json()
+    r = client.put("/api/v1/endpoints/{}/prices".format(e["id"]),
+                   headers=admin["headers"],
+                   json={"model": "m-b", "input_per_mtok": 1,
+                         "output_per_mtok": 1})
+    assert r.status_code == 200
+    price_b = r.json()
+
+    r = client.delete("/api/v1/endpoints/{}/prices/{}".format(e["id"],
+                                                              price_a["id"]),
+                      headers=admin["headers"])
+    assert r.status_code == 200
+    assert r.json() == {"deleted": True}
+    r = client.get("/api/v1/endpoints/{}/prices".format(e["id"]),
+                   headers=admin["headers"])
+    assert r.status_code == 200
+    items = r.json()["items"]
+    assert [p["id"] for p in items] == [price_b["id"]]
+
+    expect_error(client.delete(
+        "/api/v1/endpoints/{}/prices/{}".format(e["id"], price_a["id"]),
+        headers=admin["headers"]), 404, "not_found")
+    expect_error(client.delete(
+        "/api/v1/endpoints/{}/prices/{}".format(f["id"], price_a["id"]),
+        headers=admin["headers"]), 404, "not_found")
+    r = client.get("/api/v1/endpoints/{}/prices".format(e["id"]),
+                   headers=admin["headers"])
+    assert [p["id"] for p in r.json()["items"]] == [price_b["id"]]
+
+    expect_error(client.get(
+        "/api/v1/endpoints/{}/prices".format("a" * 26),
+        headers=admin["headers"]), 404, "not_found")
+    expect_error(client.put(
+        "/api/v1/endpoints/{}/prices".format("a" * 26),
+        headers=admin["headers"], json=price_body()), 404, "not_found")
+
+
+def test_ac_21_price_who_and_validation(client, new_user, new_agent):
+    clock.set_for_tests(FIXED)
+    admin = new_user(role="admin")
+    endpoint = make_endpoint(client, admin["headers"], "pr-w", "local")
+    r = client.put("/api/v1/endpoints/{}/prices".format(endpoint["id"]),
+                   headers=admin["headers"],
+                   json={"model": "m-1", "input_per_mtok": 1,
+                         "output_per_mtok": 1})
+    assert r.status_code == 200
+    price = r.json()
+    member = new_user(role="member")
+    agent_caller = new_agent()
+
+    expect_error(client.put(
+        "/api/v1/endpoints/{}/prices".format(endpoint["id"]),
+        headers=member["headers"], json=price_body()), 403, "forbidden")
+    expect_error(client.put(
+        "/api/v1/endpoints/{}/prices".format(endpoint["id"]),
+        headers=agent_caller["headers"], json=price_body()), 403,
+        "forbidden")
+    expect_error(client.delete(
+        "/api/v1/endpoints/{}/prices/{}".format(endpoint["id"], price["id"]),
+        headers=member["headers"]), 403, "forbidden")
+    expect_error(client.delete(
+        "/api/v1/endpoints/{}/prices/{}".format(endpoint["id"], price["id"]),
+        headers=agent_caller["headers"]), 403, "forbidden")
+
+    for caller in (member, agent_caller):
+        r = client.get("/api/v1/endpoints/{}/prices".format(endpoint["id"]),
+                       headers=caller["headers"])
+        assert r.status_code == 200
+        assert len(r.json()["items"]) == 1
+
+    def bad(extra):
+        body = dict(price_body())
+        body.update(extra)
+        b = expect_error(client.put(
+            "/api/v1/endpoints/{}/prices".format(endpoint["id"]),
+            headers=admin["headers"], json=body), 422,
+            "validation_failed")
+        return named_fields(b)
+
+    assert "input_per_mtok" in bad({"input_per_mtok": -1})
+    assert "model" in bad({"model": None})
+    assert "output_per_mtok" in bad({"output_per_mtok": None})
+    r = client.get("/api/v1/endpoints/{}/prices".format(endpoint["id"]),
+                   headers=admin["headers"])
+    assert [p["id"] for p in r.json()["items"]] == [price["id"]]

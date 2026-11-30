@@ -509,3 +509,50 @@ def test_ac_17_unknown_user_and_bad_role(client, new_user, new_project):
     body = expect_error(client.put("/api/v1/projects/{}/permissions/{}".format(
         proj["id"], t["id"]), headers=o["headers"], json={}), 422, "validation_failed")
     assert "role" in named_fields(body)
+
+
+def test_ac_17_delete_grant(client, new_user, new_project):
+    proj = new_project(key="ALP", grants={})
+    o = new_user(role="member")
+    owner = new_user(role="owner")
+    grant(client, owner["headers"], proj["id"], o["id"], "owner")
+    v = new_user(role="viewer")
+    grant(client, o["headers"], proj["id"], v["id"], "admin")
+
+    r = client.patch("/api/v1/projects/{}".format(proj["id"]), headers=v["headers"],
+                     json={"name": "By V"})
+    assert r.status_code == 200
+
+    r = client.delete("/api/v1/projects/{}/permissions/{}".format(proj["id"], v["id"]),
+                      headers=o["headers"])
+    assert r.status_code == 200
+    assert r.json() == {"deleted": True}
+    rows = [p for p in _perms(client, o["headers"], proj["id"]) if p["user_id"] == v["id"]]
+    assert rows == []
+    expect_error(client.patch("/api/v1/projects/{}".format(proj["id"]),
+                              headers=v["headers"], json={"name": "Nope"}),
+                 403, "forbidden")
+    r = client.get("/api/v1/projects/{}".format(proj["id"]), headers=v["headers"])
+    assert r.status_code == 200
+    expect_error(client.delete("/api/v1/projects/{}/permissions/{}".format(
+        proj["id"], v["id"]), headers=o["headers"]), 404, "not_found")
+
+
+def test_ac_17_list_order_and_none_takes_effect(client, new_user, new_project):
+    proj = new_project(key="BRA", grants={})
+    owner = new_user(role="owner")
+    users = [new_user(role="member") for _ in range(3)]
+    for u in users:
+        grant(client, owner["headers"], proj["id"], u["id"], "member")
+
+    rows = _perms(client, owner["headers"], proj["id"])
+    ids = [p["user_id"] for p in rows]
+    assert ids == sorted(ids)
+    assert len(rows) == 3
+
+    t = users[0]
+    r = client.get("/api/v1/projects/{}".format(proj["id"]), headers=t["headers"])
+    assert r.status_code == 200
+    grant(client, owner["headers"], proj["id"], t["id"], "none")
+    expect_error(client.get("/api/v1/projects/{}".format(proj["id"]),
+                            headers=t["headers"]), 404, "not_found")

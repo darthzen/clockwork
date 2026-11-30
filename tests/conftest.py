@@ -151,3 +151,33 @@ def new_project(store):
         return {"id": project["id"], "key": project["key"]}
 
     return _make
+
+
+@pytest.fixture
+def new_ticket(store):
+    """Factory: a ticket built through the store, for statuses no endpoint can make yet.
+
+    Call as new_ticket(project, status="open", **columns); project is the dict
+    new_project returns. Returns a dict with id, number, project_id and ref.
+    Appends no event.
+    """
+    from tests.store.conftest import make_ticket
+
+    def _make(project, status="open", **columns):
+        with store.transaction("system") as tx:
+            row = tx.get("projects", {"id": project["id"]}, for_update=True)
+            number = row["next_ticket_number"]
+            tx.update("projects", {"id": project["id"]},
+                      {"next_ticket_number": number + 1})
+            ticket = make_ticket(tx, row, number=number)
+            updates = {"status": status}
+            updates.update(columns)
+            ticket = tx.update("tickets", {"id": ticket["id"]}, updates)
+        return {
+            "id": ticket["id"],
+            "number": number,
+            "project_id": project["id"],
+            "ref": "{}-{:03d}".format(project["key"], number),
+        }
+
+    return _make

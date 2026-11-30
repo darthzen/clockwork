@@ -24,11 +24,11 @@ def assert_event(obj):
     return obj
 
 
-def create_ticket(client, headers, project_id):
+def create_ticket(client, headers, project_id, **fields):
+    body = {"title": "Do the thing", "acceptance_criteria": "it works"}
+    body.update(fields)
     return client.post("/api/v1/projects/{}/tickets".format(project_id),
-                       headers=headers,
-                       json={"title": "Do the thing",
-                             "acceptance_criteria": "it works"})
+                       headers=headers, json=body)
 
 
 def patch_ticket(client, headers, ticket_id, body):
@@ -183,3 +183,109 @@ def test_ac_31_hidden_project(client, new_user, new_project):
 
     page = feed(client, u["headers"], "project_id={}".format(hid["id"]))
     assert page["items"] == []
+
+
+def test_ac_31_feed_project_filter(client, new_user, new_project, new_agent):
+    o = new_user(role="owner")
+    p1 = new_project(key="F1")
+    p2 = new_project(key="F2")
+    for i in range(2):
+        r = create_ticket(client, o["headers"], p1["id"], title="t{}".format(i))
+        assert r.status_code == 201, r.text
+    r = create_ticket(client, o["headers"], p2["id"], title="other")
+    assert r.status_code == 201, r.text
+
+    by_id = feed(client, o["headers"], "project_id={}".format(p1["id"]))["items"]
+    assert len(by_id) == 2
+    assert all(e["project_id"] == p1["id"] for e in by_id)
+
+    by_key = feed(client, o["headers"], "project_id=F1")["items"]
+    assert [e["seq"] for e in by_key] == [e["seq"] for e in by_id]
+
+    # an agent sees both projects
+    worker = new_agent()
+    items = feed(client, worker["headers"])["items"]
+    assert {e["project_id"] for e in items} == {p1["id"], p2["id"]}
+    assert len(items) == 3
+
+    # control: O sees both projects
+    assert len(feed(client, o["headers"])["items"]) == 3
+
+
+def test_ac_31_global_none_sees_nothing(client, new_user, new_project):
+    o = new_user(role="owner")
+    none_user = new_user(role="none")
+    proj = new_project(key="G1")
+    r = create_ticket(client, o["headers"], proj["id"])
+    assert r.status_code == 201, r.text
+
+    # control: O sees the event
+    assert len(feed(client, o["headers"])["items"]) == 1
+
+    page = feed(client, none_user["headers"])
+    assert page["items"] == []
+
+
+def test_ac_31_feed_validation(client, new_user, new_project):
+    o = new_user(role="owner")
+    proj = new_project(key="V1")
+
+    for params in ("after=abc", "after=-1", "limit=0", "limit=201"):
+        r = client.get("/api/v1/events?{}".format(params), headers=o["headers"])
+        expect_error(r, 422, "validation_failed")
+
+    r = client.get("/api/v1/events", headers={})
+    expect_error(r, 401, "unauthenticated")
+
+
+def test_ac_31_ticket_events(client, new_user, new_project):
+    o = new_user(role="owner")
+    viewer = new_user(role="viewer")
+    none_user = new_user(role="none")
+    proj = new_project(key="T1", grants={viewer["id"]: "viewer",
+                                         none_user["id"]: "none"})
+    r = create_ticket(client, o["headers"], proj["id"])
+    assert r.status_code == 201, r.text
+    t = r.json()
+    r = patch_ticket(client, o["headers"], t["id"], {"title": "Changed"})
+    assert r.status_code == 200, r.text
+    r = comment(client, o["headers"], t["id"], "a note")
+    assert r.status_code == 201, r.text
+
+    other = create_ticket(client, o["headers"], proj["id"], title="other")
+    assert other.status_code == 201, other.text
+
+    page = ticket_events(client, o["headers"], t["id"], "limit=2")
+    assert len(page["items"]) == 2
+    seqs = [e["seq"] for e in page["items"]]
+    assert seqs == sorted(seqs, reverse=True)
+    assert page["next_cursor"] == str(seqs[-1])
+    assert all(e["ticket_id"] == t["id"] for e in page["items"])
+
+    page2 = ticket_events(client, o["headers"], t["id"],
+                          "limit=2&cursor={}".format(page["next_cursor"]))
+    assert len(page2["items"]) == 1
+    assert page2["items"][0]["seq"] < seqs[-1]
+    assert page2["next_cursor"] is None
+    all_seq = [e["seq"] for e in ticket_events(client, o["headers"], t["id"],
+                                               "limit=200")["items"]]
+    assert len(all_seq) == 3
+    assert [e["kind"] for e in ticket_events(client, o["headers"], t["id"],
+                                             "limit=200")["items"]] \
+        == ["commented", "updated", "created"]
+
+    # a project viewer may read
+    page = ticket_events(client, viewer["headers"], t["id"])
+    assert len(page["items"]) == 3
+
+    # a none grant: 404, compared with a truly missing ticket
+    other2 = new_project(key="T2")
+    to = create_ticket(client, o["headers"], other2["id"])
+    assert to.status_code == 201, to.text
+    r = client.get("/api/v1/tickets/{}/events".format(t["id"]),
+                   headers=none_user["headers"])
+    r404 = expect_error(r, 404, "not_found")
+    r_missing = client.get("/api/v1/tickets/{}/events".format(to["id"]),
+                           headers=none_user["headers"])
+    expect_error(r_missing, 404, "not_found")
+    assert r404.json() == r_missing.json()

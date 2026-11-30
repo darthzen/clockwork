@@ -124,6 +124,15 @@ class PostgresTx:
             "SELECT count(*) FROM users WHERE role = 'owner' AND is_active").fetchone()
         return int(row["count"])
 
+    def visible_project_ids(self, user: dict) -> list[str]:
+        rows = self.conn.execute(
+            """SELECT p.id
+FROM projects p
+LEFT JOIN project_permissions g ON g.project_id = p.id AND g.user_id = %(user_id)s
+WHERE %(global_role)s = 'owner' OR COALESCE(g.role, %(global_role)s) <> 'none'
+ORDER BY p.id;""",
+            {"user_id": user["id"], "global_role": user["role"]}).fetchall()
+        return [r["id"] for r in rows]
 
 class PostgresStore:
     def __init__(self, database_url: str, min_size: int = 2, max_size: int = 10):

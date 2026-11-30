@@ -556,3 +556,61 @@ def test_ac_17_list_order_and_none_takes_effect(client, new_user, new_project):
     grant(client, owner["headers"], proj["id"], t["id"], "none")
     expect_error(client.get("/api/v1/projects/{}".format(proj["id"]),
                             headers=t["headers"]), 404, "not_found")
+
+
+# --- AC-18: archive and restore -----------------------------------------------
+
+
+def test_ac_18_delete_archives_keeps_row(client, new_user, new_project):
+    proj = new_project(key="ALP", grants={})
+    owner = new_user(role="owner")
+    admin = new_user(role="member")
+    grant(client, owner["headers"], proj["id"], admin["id"], "admin")
+
+    r = client.delete("/api/v1/projects/{}".format(proj["id"]), headers=admin["headers"])
+    assert r.status_code == 200
+    p = assert_project(r.json())
+    assert p["status"] == "archived"
+    assert p["id"] == proj["id"]
+
+    r = client.get("/api/v1/projects/{}".format(proj["id"]), headers=owner["headers"])
+    assert r.status_code == 200
+    assert assert_project(r.json())["status"] == "archived"
+    r = list_projects(client, owner["headers"], status="archived")
+    assert [p["key"] for p in r.json()["items"]] == ["ALP"]
+    r = list_projects(client, owner["headers"], status="active")
+    assert [p["key"] for p in r.json()["items"]] == []
+    r = client.get("/api/v1/projects/{}/permissions".format(proj["id"]),
+                   headers=owner["headers"])
+    assert r.status_code == 200
+    assert len(r.json()["items"]) >= 1
+    r = client.delete("/api/v1/projects/{}".format(proj["id"]), headers=admin["headers"])
+    assert r.status_code == 200
+    assert assert_project(r.json())["status"] == "archived"
+
+
+def test_ac_18_patch_restores(client, new_user, new_project):
+    proj = new_project(key="BRA", grants={})
+    owner = new_user(role="owner")
+    r = client.delete("/api/v1/projects/{}".format(proj["id"]), headers=owner["headers"])
+    assert r.status_code == 200
+    p = assert_project(r.json())
+    key, number = p["key"], p["next_ticket_number"]
+
+    r = client.patch("/api/v1/projects/{}".format(proj["id"]), headers=owner["headers"],
+                     json={"status": "active"})
+    assert r.status_code == 200
+    p = assert_project(r.json())
+    assert p["status"] == "active"
+    assert p["key"] == key
+    assert p["next_ticket_number"] == number
+    r = list_projects(client, owner["headers"], status="active")
+    assert [p["key"] for p in r.json()["items"]] == ["BRA"]
+
+    r = client.patch("/api/v1/projects/{}".format(proj["id"]), headers=owner["headers"],
+                     json={"status": "paused"})
+    assert r.status_code == 200
+    p = assert_project(r.json())
+    assert p["status"] == "paused"
+    assert p["key"] == key
+    assert p["next_ticket_number"] == number

@@ -348,7 +348,7 @@ def mismatch_reasons(run: dict, verified_cost: float, models_verified: list[str]
 ```
 
 - Model: the reported model is flagged when it is not among the models the provider records name. The comparison is exact and case-sensitive.
-- Cost: flagged when reported and verified differ by more than 5% of the verified cost. When the verified cost is 0, any reported cost above one millionth of a dollar is flagged.
+- Cost: flagged when reported and verified differ by more than 5% of the verified cost (D21). When the verified cost is 0, any reported cost above one millionth of a dollar is flagged.
 - A run with no reported model or no reported cost cannot mismatch on that reason.
 - A mismatched run is still `verified`: reports use its verified cost and count it in `mismatch_count`.
 - Token counts are stored both ways and are not compared, because providers count tokens with their own tokenizers.

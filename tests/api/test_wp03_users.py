@@ -267,3 +267,171 @@ def test_ac_09_cookie_auth(client, new_user):
     no_secrets(r)
     assert r.json()["principal"] == user["ref"]
     client.cookies.clear()
+
+
+# --- AC-10: own API tokens and lists ---------------------------------------
+
+
+def test_ac_10_create_own_token(client, new_user):
+    user = new_user()
+    clock.set_for_tests(FIXED)
+    r = client.post("/api/v1/auth/tokens", json={"name": "ci"},
+                    headers=user["headers"])
+    assert r.status_code == 201
+    no_secrets(r)
+    body = r.json()
+    assert list(body.keys()) == ["token", "record"]
+    record = body["record"]
+    assert list(record.keys()) == TOKEN_KEYS
+    assert record["kind"] == "api"
+    assert record["principal"] == user["ref"]
+    assert record["name"] == "ci"
+    assert record["expires_at"] is None
+    assert record["revoked_at"] is None
+    r = client.get("/api/v1/auth/me",
+                   headers={"Authorization": "Bearer " + body["token"]})
+    assert r.status_code == 200
+    no_secrets(r)
+
+    r = client.get("/api/v1/auth/tokens", headers=user["headers"])
+    assert r.status_code == 200
+    no_secrets(r)
+    page = r.json()
+    assert any(item["id"] == record["id"] for item in page["items"])
+    for item in page["items"]:
+        assert "token" not in item
+    assert body["token"] not in r.text
+
+    r = client.post("/api/v1/auth/tokens", json={}, headers=user["headers"])
+    body = expect_error(r, 422, "validation_failed")
+    assert any(f["field"] == "name" for f in body["error"]["details"]["fields"])
+
+
+def test_ac_10_token_pagination(client, new_user):
+    user = new_user()
+    clock.set_for_tests(FIXED)
+    for name in ("second", "third"):
+        r = client.post("/api/v1/auth/tokens", json={"name": name},
+                        headers=user["headers"])
+        assert r.status_code == 201
+        no_secrets(r)
+
+    r = client.get("/api/v1/auth/tokens?limit=2", headers=user["headers"])
+    assert r.status_code == 200
+    no_secrets(r)
+    page = r.json()
+    assert len(page["items"]) == 2
+    ids_ = [item["id"] for item in page["items"]]
+    assert ids_ == sorted(ids_, reverse=True)
+    assert page["next_cursor"] == ids_[-1]
+
+    r = client.get("/api/v1/auth/tokens?limit=2&cursor=" + page["next_cursor"],
+                   headers=user["headers"])
+    assert r.status_code == 200
+    no_secrets(r)
+    page2 = r.json()
+    assert len(page2["items"]) == 1
+    assert page2["next_cursor"] is None
+    assert page2["items"][0]["id"] not in ids_
+
+    expect_error(client.get("/api/v1/auth/tokens?limit=0", headers=user["headers"]),
+                 422, "validation_failed")
+    expect_error(client.get("/api/v1/auth/tokens?limit=201", headers=user["headers"]),
+                 422, "validation_failed")
+
+
+def test_ac_10_revoke_own_token(client, new_user):
+    user = new_user()
+    clock.set_for_tests(FIXED)
+    r = client.post("/api/v1/auth/tokens", json={"name": "doomed"},
+                    headers=user["headers"])
+    record = r.json()["record"]
+    token = r.json()["token"]
+
+    r = client.delete("/api/v1/auth/tokens/" + record["id"], headers=user["headers"])
+    assert r.status_code == 200
+    no_secrets(r)
+    assert r.json() == {"revoked": True}
+    expect_error(client.get("/api/v1/auth/me",
+                            headers={"Authorization": "Bearer " + token}),
+                 401, "unauthenticated")
+    r = client.get("/api/v1/auth/tokens", headers=user["headers"])
+    no_secrets(r)
+    listed = [item for item in r.json()["items"] if item["id"] == record["id"]]
+    assert len(listed) == 1
+    assert listed[0]["revoked_at"] is not None
+
+    expect_error(client.delete("/api/v1/auth/tokens/does-not-exist",
+                               headers=user["headers"]),
+                 404, "not_found")
+
+
+def test_ac_10_who_may_list_and_revoke(client, new_user, new_agent):
+    other = new_user(role="member")
+    owner = new_user(role="owner")
+    admin = new_user(role="admin")
+    agent = new_agent()
+    clock.set_for_tests(FIXED)
+
+    # The other user's fixture token, for the owner to revoke.
+    r = client.post("/api/v1/auth/tokens", json={"name": "victim"},
+                    headers=other["headers"])
+    record = r.json()["record"]
+
+    member = new_user(role="member")
+    # member: 403 on listing another user and on revoking another user's token
+    expect_error(client.get("/api/v1/auth/tokens?principal=" + other["ref"],
+                            headers=member["headers"]),
+                 403, "forbidden")
+    expect_error(client.delete("/api/v1/auth/tokens/" + record["id"],
+                               headers=member["headers"]),
+                 403, "forbidden")
+    # admin: 403 on listing another user's tokens and revoking one
+    expect_error(client.get("/api/v1/auth/tokens?principal=" + other["ref"],
+                            headers=admin["headers"]),
+                 403, "forbidden")
+    expect_error(client.delete("/api/v1/auth/tokens/" + record["id"],
+                               headers=admin["headers"]),
+                 403, "forbidden")
+    # owner: 200 on listing another user and revoking
+    r = client.get("/api/v1/auth/tokens?principal=" + other["ref"],
+                   headers=owner["headers"])
+    assert r.status_code == 200
+    no_secrets(r)
+    r = client.delete("/api/v1/auth/tokens/" + record["id"], headers=owner["headers"])
+    assert r.status_code == 200
+    no_secrets(r)
+    assert r.json() == {"revoked": True}
+    # agent principal: member 403, admin 200
+    expect_error(client.get("/api/v1/auth/tokens?principal=" + agent["ref"],
+                            headers=member["headers"]),
+                 403, "forbidden")
+    r = client.get("/api/v1/auth/tokens?principal=" + agent["ref"],
+                   headers=admin["headers"])
+    assert r.status_code == 200
+    no_secrets(r)
+
+
+def test_ac_10_users_list_and_get(client, new_user):
+    owner = new_user(role="owner")
+    member = new_user(role="member")
+    clock.set_for_tests(FIXED)
+
+    r = client.get("/api/v1/users", headers=owner["headers"])
+    assert r.status_code == 200
+    no_secrets(r)
+    page = r.json()
+    assert set(page.keys()) == {"items", "next_cursor"}
+    assert all(list(item.keys()) == USER_KEYS for item in page["items"])
+
+    expect_error(client.get("/api/v1/users", headers=member["headers"]),
+                 403, "forbidden")
+
+    r = client.get("/api/v1/users/" + owner["id"], headers=owner["headers"])
+    assert r.status_code == 200
+    no_secrets(r)
+    assert r.json()["id"] == owner["id"]
+    expect_error(client.get("/api/v1/users/" + owner["id"], headers=member["headers"]),
+                 403, "forbidden")
+    expect_error(client.get("/api/v1/users/does-not-exist", headers=owner["headers"]),
+                 404, "not_found")

@@ -1,754 +1,3728 @@
 # Clockwork
 
 A ticket store for work done by AI agents, with per-run cost and quality data.
-Decisions D1–D10 in DECISIONS.md are fixed; this spec implements them.
+Decisions D1–D18 in DECISIONS.md are fixed; this spec implements them.
+
+How to read this spec:
+
+- Every list of values, fields, states, codes and endpoints is closed. If something is not listed, it does not exist in v1.
+- A code block introduced as "reference code" or "reference SQL" is normative. Copy it; do not rewrite it.
+- A reference written as two numbers joined by a dot, such as 4.2, points at the subsection with that number.
+- Section 14 splits the build into work packages. Each one names the subsections to read, so nobody has to hold the whole spec at once.
 ## 1. Purpose and Non-Goals
+
 ### 1.1 Purpose
 
-A standalone ticket store for work done by AI agents (D1, D2). It answers D10's
-three questions: what is being done, whether it is done right, and what it
-actually costs per task by model and parameters. Cost-performance reports are
-a first-class feature, not a by-product (D10).
+Clockwork is a standalone ticket store for work done by AI agents (D1). It
+answers three questions (D10): what is being done, whether it is done right,
+and what it actually costs per task by model and parameters. Cost-performance
+reports are a first-class feature.
 
-The store is a new service. It holds tickets, agents, model endpoints, runs,
-machine checks, verdicts, users and roles. It does not decide which agent
-works which ticket: a separate dispatcher service lists, claims, completes,
-fails and blocks tickets through the API (D1).
+The store holds projects, tickets, agents, model endpoints, prices, runs,
+machine-check results, verdicts, users and tokens. It does not decide which
+agent works which ticket and it never runs an agent or a command (D1, D15).
+A separate dispatcher claims tickets, runs agents and reports back over HTTP
+(D18).
+
+This document is the deliverable (D2). It is written so that a
+qwen3.8:27b-class model can implement it one work package at a time (D11).
 
 ### 1.2 Non-Goals
 
 - No dispatch or routing of work (D1).
+- No execution of machine checks or any other command by the store (D15).
 - No CLI in v1 (D9).
-- No implementation in this deliverable; this is the locked spec (D2).
+- No messaging service, broker, webhooks or server-push in v1 (D18).
+- No second database driver in v1 (D3).
+- No people working tickets through the web UI: no claim, complete or fail buttons (D9).
 - No CI/CD semantics: a ticket is a unit of agent work, not a build.
 - No billing to third parties; cost is measured and reported, not invoiced.
-- No full text search or audit-log browser in v1.
-- No mobile app; the web UI is responsive but desktop-first.
+- No full-text search.
+- No hard deletes of tickets, runs, agents, endpoints or users. Records are cancelled, archived or deactivated, so every attempt stays on record (D5).
+- No custom roles, no custom ticket statuses, no custom fields beyond `metadata`.
 
-## 2. Data Model
+### 1.3 Components
 
-All tables use TEXT for ids (ULIDs), ISO-8601 UTC TEXT for timestamps,
-INTEGER for booleans and counters, REAL for numbers, and TEXT for JSON blobs.
-Every table carries `created_by`, `created_at`, `updated_by`, `updated_at`
-(D4); they are omitted below for brevity but exist in the schema.
+One Python process (D17) serves everything:
 
-### 2.1 users
-
-| column | type | notes |
+| part | path prefix | section |
 |---|---|---|
-| id | TEXT PK | ULID |
-| email | TEXT UNIQUE | login identity |
-| display_name | TEXT | |
-| password_hash | TEXT | argon2id |
-| role | TEXT | global role: owner / admin / member / viewer (10.1) |
-| is_active | INTEGER | 1 = can log in |
+| REST API | `/api/v1` | 5 |
+| MCP endpoint | `/mcp` | 6 |
+| Web UI | `/ui` | 7 |
+| Health probes | `/healthz`, `/readyz` | 5 |
+| Background job: heartbeat sweeper | none | 4 |
+| Background job: cost verification | none | 8 |
 
-### 2.2 roles
+All state lives in PostgreSQL (D3). The process keeps nothing in memory
+between requests, so any number of replicas can run behind a load balancer
+(D17).
 
-| column | type | notes |
+### 1.4 Who talks to the store
+
+| actor | credential | what it does |
 |---|---|---|
-| name | TEXT PK | owner / admin / member / viewer |
-| description | TEXT | |
+| person | user session or user API token | creates and edits tickets, watches progress, records verdicts, manages agents, endpoints, users |
+| worker harness | token of an agent with role `worker` | claims tickets, sends heartbeats and usage, completes, fails or releases runs |
+| worker model | same agent token, through MCP | reads tickets, comments, creates follow-up tickets, reports its result |
+| verifier | token of an agent with role `verifier`, or a user | records the independent verdict on another agent's run |
+| check runner | token of an agent with role `runner`, or a user | executes the machine check outside the store and records the result |
 
-The role set is fixed in v1. users.role and project_permissions.role both
-reference this set. Custom roles are out of scope.
+The harness is the program that runs the model. The harness, never the model,
+owns heartbeats and usage numbers, because a model does not know its own token
+counts and cannot keep a timer (section 12).
+## 2. Conventions
 
-### 2.3 project_permissions
+These rules apply to every other section. Later sections do not repeat them.
 
-| column | type | notes |
-|---|---|---|
-| project_id | TEXT | FK projects, composite PK |
-| user_id | TEXT | FK users, composite PK |
-| role | TEXT | owner / admin / member / viewer |
+### 2.1 Vocabulary
 
-A grant references the same role set as the global role. The rule is
-stated once, in 10.3: a grant overrides the global role within that project,
-in either direction.
+One name per concept. Code, columns, JSON fields and UI labels use these words.
 
-### 2.4 projects
+| word | meaning |
+|---|---|
+| ticket | one unit of work an agent can claim |
+| run | one attempt at a ticket by one agent; a ticket has many runs (D5) |
+| claim | the act that creates a run and moves the ticket to `in_progress` |
+| claimant run | the run named by `tickets.claimant_run_id` |
+| signal | a machine-check result or a verdict on a run (D6) |
+| verdict | the independent pass/fail and score recorded by a verifier (D6) |
+| usage | what a run consumed: model, parameters, tokens, cost, latency |
+| principal | whoever makes a request: a user, an agent, or the system itself |
+| effective role | a user's role inside one project after grants are applied (11.3) |
+| tier | a model-strength level from 1 to 4 (D14) |
+| ref | the human id of a ticket, such as `PRJ-007` |
+| harness | the program that runs a model and talks to the store for it |
 
-| column | type | notes |
-|---|---|---|
-| id | TEXT PK | ULID |
-| key | TEXT UNIQUE | short uppercase prefix, e.g. "PRJ" |
-| name | TEXT | |
-| description | TEXT | optional |
-| status | TEXT | active / paused / archived |
-| next_ticket_number | INTEGER | starts at 1, see 13.1 |
+### 2.2 Identifiers
 
-### 2.5 api_tokens
+- Every primary key named `id` is a ULID: 26 characters, uppercase Crockford base32, generated by the service with `str(ULID())` from the `python-ulid` package. ULIDs sort by creation time.
+- `ticket_events.seq` is the one exception: a database-generated integer.
+- A ticket ref is the project key, a hyphen, and the ticket number left-padded with zeros to at least 3 digits: number 7 in project `PRJ` is `PRJ-007`, number 1234 is `PRJ-1234`.
+- Every path parameter that names a ticket accepts the ULID or the ref. A value containing a hyphen is a ref. Refs are matched after stripping leading zeros from the number, so `PRJ-7` and `PRJ-007` are the same ticket.
+- Every path parameter that names a project accepts the ULID or the project key. A value of 10 characters or fewer is a key.
 
-One credential per principal; an agent is not a user.
+### 2.3 Time
 
-| column | type | notes |
-|---|---|---|
-| id | TEXT PK | ULID |
-| hash | TEXT UNIQUE | sha256 of the token; the token itself is shown once at issue |
-| principal_kind | TEXT | user / agent |
-| principal_id | TEXT | FK users or agents, per principal_kind |
-| last_used_at | TEXT | |
-| revoked_at | TEXT | null while active |
+- Columns are `timestamptz`. The server clock is the only clock; a timestamp sent by a client is never stored as an audit value.
+- JSON carries timestamps as UTC strings with millisecond precision and a `Z` suffix:
 
-### 2.6 tickets
+```
+2026-11-30T17:04:05.123Z
+```
 
-| column | type | notes |
-|---|---|---|
-| id | TEXT PK | ULID |
-| project_id | TEXT | FK projects |
-| number | INTEGER | unique within project, human id = key-number, e.g. PRJ-001 |
-| title | TEXT | |
-| description | TEXT | what to do |
-| acceptance_criteria | TEXT | how success is judged (D6) |
-| status | TEXT | open / in_progress / in_review / blocked / done / failed, see 3.1 |
-| priority | TEXT | low / medium / high / urgent |
-| assignee_agent_id | TEXT | FK agents, nullable |
-| claimant_run_id | TEXT | FK runs, nullable; the run currently working it |
-| parent_id | TEXT | FK tickets, nullable; subtasks |
-| due_at | TEXT | nullable |
-| estimate | REAL | nullable; hours or points, as the project uses |
-| blocked_reason | TEXT | optional, set when blocked |
-| machine_check_command | TEXT | the check definition lives on the ticket |
-| machine_check_runner | TEXT | store / runner, see 13.4 |
-| started_at | TEXT | set on claim |
-| completed_at | TEXT | set on done or failed |
-| metadata | TEXT | JSON object, freeform |
+- Request fields that take a timestamp (`due_at`, `expires_at`, `from`, `to`) accept any RFC 3339 string with an offset and are converted to UTC.
+- All code obtains the current time from one function, `clockwork.clock.now()`, so tests can replace it (13.5).
 
-### 2.7 ticket_labels and ticket_dependencies
+### 2.4 JSON rules
 
-Join tables instead of JSON arrays, so reports and queries stay portable
-SQL.
+- Field names are snake_case and equal the column names in section 3.
+- Booleans are `true` and `false`. Integers are JSON integers. Money and rates are JSON numbers.
+- A nullable field with no value is present with the value `null`. Responses never omit a field.
+- Request bodies reject unknown fields with 422 `validation_failed`.
+- PATCH bodies: a field that is absent is unchanged; a field sent as `null` clears the value when the column is nullable and is a 422 otherwise.
+- Array fields in PATCH bodies (`labels`, `depends_on`) replace the whole set.
+- Strings are trimmed of leading and trailing whitespace before validation. An empty string after trimming fails a required field.
 
-| ticket_labels: ticket_id (FK, PK part), label (PK part) | | |
-| ticket_dependencies: ticket_id (FK, PK part), depends_on_ticket_id (FK, PK part) | | |
+### 2.5 Money and rounding
 
-### 2.8 ticket_comments
+- Money is US dollars in `double precision` columns and Python `float`.
+- A computed money value is rounded with `round(value, 8)` before it is stored.
+- Tests compare money with an absolute tolerance of 1e-8.
+- Rates per million tokens are written `per_mtok`. One million is `1e6`.
 
-| column | type | notes |
-|---|---|---|
-| id | TEXT PK | ULID |
-| ticket_id | TEXT | FK tickets |
-| body | TEXT | markdown |
+### 2.6 Principal references
 
-Comments are written by users and agents alike; created_by is the author.
+A principal is written as one string, the principal reference:
 
-### 2.9 ticket_events
+| principal | reference |
+|---|---|
+| user | `user:` followed by the user id |
+| agent | `agent:` followed by the agent id |
+| the service itself (bootstrap, sweeper, verification job) | `system` |
 
-The history the ticket detail view shows (section 6) is this table.
+Every table ends with the same four audit columns (D4):
 
-| column | type | notes |
-|---|---|---|
-| id | TEXT PK | ULID |
-| ticket_id | TEXT | FK tickets |
-| kind | TEXT | created / status / claim / assign / comment / check / verdict / ... |
-| detail | TEXT | JSON; the before/after values for a status change, the run id, ... |
+| column | meaning |
+|---|---|
+| `created_by` | principal reference of the creator |
+| `created_at` | server time of creation |
+| `updated_by` | principal reference of the last writer; equals `created_by` until the row changes |
+| `updated_at` | server time of the last write; equals `created_at` until the row changes |
 
-### 2.10 agents
+The storage layer fills these on every insert and update (10.2). No request
+body can set them.
 
-An agent is a named worker: a model endpoint plus parameters plus tools
-(D4, D5). It is not a process.
+### 2.7 Errors
 
-| column | type | notes |
-|---|---|---|
-| id | TEXT PK | ULID |
-| name | TEXT UNIQUE | e.g. "front-agent" |
-| endpoint_id | TEXT | FK model_endpoints |
-| parameters | TEXT | JSON: temperature, top_p, top_k, min_p, max_output_tokens, reasoning_effort, plus any extra keys |
-| parameters_hash | TEXT | canonical hash of parameters, see 2.15 |
-| tools | TEXT | JSON array of tool names |
-| is_active | INTEGER | inactive agents take no new claims |
+Every error response has this body and nothing else:
 
-The agent's credential is the api_tokens row with principal_kind = agent
-and principal_id = this id; there is no credential_ref here.
+```json
+{ "error": { "code": "ticket_not_open", "message": "Ticket PRJ-007 is in_review.", "details": null } }
+```
 
-### 2.11 model_endpoints
+`code` is one of the values below. `message` is one English sentence for a
+person. `details` is `null` or an object described in the table.
+
+| code | HTTP status | when | details |
+|---|---|---|---|
+| `invalid_json` | 400 | the body is not valid JSON | null |
+| `unauthenticated` | 401 | no token, unknown token, expired token, revoked token, or the principal is deactivated | null |
+| `invalid_credentials` | 401 | login with a wrong email or password, or an inactive user | null |
+| `forbidden` | 403 | the principal is authenticated but its role does not allow the action | null |
+| `self_verification` | 403 | a check result or verdict is posted with the credential of the run's own agent (D6, D13) | null |
+| `tier_too_low` | 403 | an agent claims a ticket whose `min_tier` is above the agent's tier | `{"min_tier": 3, "agent_tier": 2}` |
+| `not_assignee` | 403 | an agent claims a ticket assigned to another agent | null |
+| `not_found` | 404 | the resource does not exist, or it belongs to a project the caller cannot see | null |
+| `key_taken` | 409 | project key already exists | null |
+| `email_taken` | 409 | user email already exists | null |
+| `name_taken` | 409 | agent or endpoint name already exists | null |
+| `ticket_not_open` | 409 | claim on a ticket whose status is not `open` | `{"status": "in_progress"}` |
+| `project_not_active` | 409 | the project's status forbids the action (4.7) | `{"status": "paused"}` |
+| `agent_inactive` | 409 | an inactive agent tries to claim | null |
+| `dependencies_unmet` | 409 | claim on a ticket with a dependency that is not `done` | `{"unmet": ["PRJ-003"]}` |
+| `dependency_cycle` | 409 | a `depends_on` or `parent_id` write would create a cycle | null |
+| `run_not_running` | 409 | a run action that needs state `running` on a run in another state | `{"state": "completed"}` |
+| `not_in_review` | 409 | a signal for a run that is not the claimant run of an `in_review` ticket | `{"status": "done"}` |
+| `check_not_defined` | 409 | a check result for a run that has no machine check command | null |
+| `check_exists` | 409 | the run already has a check result | null |
+| `verdict_exists` | 409 | the run already has a verdict | null |
+| `invalid_transition` | 409 | a ticket action from a status that does not allow it (4.2) | `{"status": "done"}` |
+| `last_owner` | 409 | the change would leave no active user with the global role `owner` | null |
+| `validation_failed` | 422 | a field is missing, has the wrong type, or breaks a rule | `{"fields": [{"field": "title", "message": "required"}]}` |
+| `internal` | 500 | an unhandled exception | null |
+| `not_ready` | 503 | `/readyz` when the database is unreachable or migrations are missing | null |
+
+When several errors apply, the order of checks is: 400, 401, 404, 403, 422, 409.
+A resource the caller cannot see is always 404, never 403, so project names do
+not leak (D16).
+
+### 2.8 Pagination
+
+List endpoints that say "paginated" accept two query parameters and return one shape.
+
+| parameter | type | default | rule |
+|---|---|---|---|
+| `limit` | integer | 50 | 1 to 200; outside the range is 422 |
+| `cursor` | string | none | the `next_cursor` value of the previous page |
+
+```json
+{ "items": [], "next_cursor": null }
+```
+
+- Items are ordered by `id` descending, newest first. For events the sort key is `seq` descending.
+- `next_cursor` is the sort key of the last item on the page, as a string, when more items exist; otherwise `null`.
+- To build a page, select `limit + 1` rows with sort key less than the cursor, return the first `limit`, and set `next_cursor` only if the extra row exists.
+
+The event feed in 5.9 is the one list with a different rule.
+
+### 2.9 Enumerations
+
+These are all the enumerated values in v1. Columns enforce them with CHECK
+constraints (section 3).
+
+| name | values, in order |
+|---|---|
+| user role and grant role | `none`, `viewer`, `member`, `admin`, `owner` (lowest to highest) |
+| agent role | `worker`, `verifier`, `runner` |
+| project status | `active`, `paused`, `archived` |
+| ticket status | `open`, `in_progress`, `in_review`, `blocked`, `done`, `needs_human`, `cancelled` |
+| ticket priority | `urgent`, `high`, `medium`, `low` (most to least urgent) |
+| run state | `running`, `completed`, `failed`, `released`, `abandoned` |
+| run result | `passed`, `rejected` (null until the signals decide) |
+| verification state | `not_applicable`, `pending`, `verified`, `failed` |
+| generation state | `pending`, `verified`, `failed` |
+| endpoint kind | `cloud`, `local` |
+| provider api | `none`, `openrouter` |
+| token kind | `session`, `api` |
+| event kind | `created`, `updated`, `commented`, `claimed`, `released`, `blocked`, `unblocked`, `run_completed`, `run_failed`, `run_abandoned`, `check_recorded`, `verdict_recorded`, `escalated`, `reopened`, `cancelled`, `cost_verified` |
+| mismatch reason | `model`, `cost` |
+
+Ticket `type` is not an enumeration. It is a free label matching
+`^[a-z][a-z0-9_-]{0,31}$`, default `task`, so adopters name their own kinds of
+work and reports group on it (D10).
+
+### 2.10 Limits
+
+| field | rule |
+|---|---|
+| project `key` | matches `^[A-Z][A-Z0-9]{1,9}$` |
+| project `name`, agent `name`, endpoint `name`, user `display_name`, token `name` | 1 to 100 characters |
+| agent and endpoint `name` | also matches `^[a-z0-9][a-z0-9_-]*$` |
+| user `email` | lowercased; contains exactly one `@`; at most 254 characters |
+| user `password` | 12 to 200 characters |
+| ticket `title` | 1 to 200 characters |
+| ticket `description`, `acceptance_criteria`, comment `body`, run `result_summary` | at most 20000 characters; `acceptance_criteria`, `body` and `result_summary` at least 1 |
+| ticket `blocked_reason`, run `error`, run `release_reason`, verdict `notes`, `machine_check_command` | at most 4000 characters |
+| label | matches `^[a-z0-9][a-z0-9_-]{0,31}$`; at most 20 per ticket |
+| `depends_on` | at most 50 entries, all in the ticket's own project |
+| `metadata`, `parameters` | a JSON object whose serialized form is at most 16384 bytes |
+| `tools` | an array of at most 100 strings |
+| `artifacts` | an array of at most 20 objects, each `{"label": string, "url": string}`, both 1 to 2000 characters |
+| check `output_tail` | the server keeps the last 4096 characters and discards the rest |
+| verdict `score` | number from 0 to 100 inclusive |
+| `tier`, `min_tier` | integer from 1 to 4 |
+| `max_attempts` | integer from 1 to 20 |
+| token counts | integer, 0 or greater |
+## 3. Data Model
+
+PostgreSQL is the only database in v1 (D3). The CREATE and ALTER blocks in 3.2
+through 3.12, concatenated in order, are the file
+`clockwork/store/migrations/0001_init.sql`.
+
+### 3.1 Rules for all tables
+
+- Types: `text` for ids and strings, `timestamptz` for time, `boolean`, `integer` or `bigint` for counts, `double precision` for money and rates, `jsonb` for JSON.
+- Enumerations are `text` columns with CHECK constraints, never PostgreSQL enum types.
+- Every table ends with the four audit columns of 2.6 (D4).
+- Nothing is ever deleted except rows of `project_permissions`, `model_prices`, `ticket_labels` and `ticket_dependencies`.
+- Foreign keys have no ON DELETE action; the default (reject) is intended.
+
+### 3.2 users
+
+```sql
+CREATE TABLE users (
+    id            text PRIMARY KEY,
+    email         text NOT NULL UNIQUE,
+    display_name  text NOT NULL,
+    password_hash text NOT NULL,
+    role          text NOT NULL CHECK (role IN ('none','viewer','member','admin','owner')),
+    is_active     boolean NOT NULL DEFAULT true,
+    created_by    text NOT NULL,
+    created_at    timestamptz NOT NULL,
+    updated_by    text NOT NULL,
+    updated_at    timestamptz NOT NULL
+);
+```
+
+- `email` is stored lowercased and is the login identity.
+- `password_hash` is an argon2id hash (11.1). It never appears in any response.
+- `role` is the global role (11.3).
+- `is_active = false` blocks login and makes every token of the user invalid.
+
+### 3.3 projects and project_permissions
+
+```sql
+CREATE TABLE projects (
+    id                       text PRIMARY KEY,
+    key                      text NOT NULL UNIQUE CHECK (key ~ '^[A-Z][A-Z0-9]{1,9}$'),
+    name                     text NOT NULL,
+    description              text NOT NULL DEFAULT '',
+    status                   text NOT NULL DEFAULT 'active'
+                             CHECK (status IN ('active','paused','archived')),
+    next_ticket_number       integer NOT NULL DEFAULT 1,
+    default_requires_verdict boolean NOT NULL DEFAULT true,
+    default_min_tier         integer NOT NULL DEFAULT 2 CHECK (default_min_tier BETWEEN 1 AND 4),
+    default_max_attempts     integer NOT NULL DEFAULT 5 CHECK (default_max_attempts BETWEEN 1 AND 20),
+    created_by               text NOT NULL,
+    created_at               timestamptz NOT NULL,
+    updated_by               text NOT NULL,
+    updated_at               timestamptz NOT NULL
+);
+
+CREATE TABLE project_permissions (
+    project_id text NOT NULL REFERENCES projects(id),
+    user_id    text NOT NULL REFERENCES users(id),
+    role       text NOT NULL CHECK (role IN ('none','viewer','member','admin','owner')),
+    created_by text NOT NULL,
+    created_at timestamptz NOT NULL,
+    updated_by text NOT NULL,
+    updated_at timestamptz NOT NULL,
+    PRIMARY KEY (project_id, user_id)
+);
+CREATE INDEX project_permissions_user_idx ON project_permissions (user_id);
+```
+
+- `key` never changes after creation.
+- `next_ticket_number` is the number the next ticket receives (4.8).
+- The three `default_` columns are the project's verification and retry policy. New tickets copy them unless the creator overrides them (D12, D14).
+- A `project_permissions` row is a grant. It replaces the user's global role inside that project (11.3).
+
+### 3.4 model_endpoints and model_prices
 
 Where a model is served and what it costs (D7, D8).
 
-| column | type | notes |
-|---|---|---|
-| id | TEXT PK | ULID |
-| name | TEXT UNIQUE | e.g. "openrouter", "local-gpu-a" |
-| kind | TEXT | cloud / local |
-| base_url | TEXT | for local servers |
-| provider_api | TEXT | for cloud: the API to fetch generation records from (7.5) |
-| pricing | TEXT | JSON, see 7.1 |
-| is_active | INTEGER | |
+```sql
+CREATE TABLE model_endpoints (
+    id               text PRIMARY KEY,
+    name             text NOT NULL UNIQUE,
+    kind             text NOT NULL CHECK (kind IN ('cloud','local')),
+    base_url         text,
+    provider_api     text NOT NULL DEFAULT 'none' CHECK (provider_api IN ('none','openrouter')),
+    per_gpu_hour_usd double precision CHECK (per_gpu_hour_usd >= 0),
+    gpu_count        integer NOT NULL DEFAULT 1 CHECK (gpu_count >= 1),
+    is_active        boolean NOT NULL DEFAULT true,
+    created_by       text NOT NULL,
+    created_at       timestamptz NOT NULL,
+    updated_by       text NOT NULL,
+    updated_at       timestamptz NOT NULL,
+    CHECK (kind = 'cloud' OR provider_api = 'none'),
+    CHECK (kind = 'cloud' OR per_gpu_hour_usd IS NOT NULL)
+);
 
-The provider API key is not in this table: it is a service secret, see 7.5.
+CREATE TABLE model_prices (
+    id                  text PRIMARY KEY,
+    endpoint_id         text NOT NULL REFERENCES model_endpoints(id),
+    model               text NOT NULL,
+    input_per_mtok      double precision NOT NULL CHECK (input_per_mtok >= 0),
+    output_per_mtok     double precision NOT NULL CHECK (output_per_mtok >= 0),
+    cache_read_per_mtok double precision NOT NULL DEFAULT 0 CHECK (cache_read_per_mtok >= 0),
+    created_by          text NOT NULL,
+    created_at          timestamptz NOT NULL,
+    updated_by          text NOT NULL,
+    updated_at          timestamptz NOT NULL,
+    UNIQUE (endpoint_id, model)
+);
+```
 
-### 2.12 runs
+- `kind` never changes after creation.
+- `provider_api = 'openrouter'` turns on cost verification for the endpoint's runs (8.5). `none` means no provider record can be fetched.
+- `per_gpu_hour_usd` and `gpu_count` price a local endpoint (8.2). They are ignored for cloud endpoints.
+- Prices are per endpoint and model, because one cloud endpoint serves many models. `model` is the exact string the provider reports. A model with no price row has no computed cost (8.2).
+- Provider API keys are not stored in the database (13.4).
+
+### 3.5 agents
+
+An agent is a named identity with its own credential (D4). It is not a process.
+
+```sql
+CREATE TABLE agents (
+    id              text PRIMARY KEY,
+    name            text NOT NULL UNIQUE,
+    role            text NOT NULL DEFAULT 'worker' CHECK (role IN ('worker','verifier','runner')),
+    endpoint_id     text REFERENCES model_endpoints(id),
+    model           text,
+    parameters      jsonb NOT NULL DEFAULT '{}',
+    parameters_hash text NOT NULL,
+    tools           jsonb NOT NULL DEFAULT '[]',
+    tier            integer NOT NULL DEFAULT 2 CHECK (tier BETWEEN 1 AND 4),
+    is_active       boolean NOT NULL DEFAULT true,
+    created_by      text NOT NULL,
+    created_at      timestamptz NOT NULL,
+    updated_by      text NOT NULL,
+    updated_at      timestamptz NOT NULL,
+    CHECK (role <> 'worker' OR (endpoint_id IS NOT NULL AND model IS NOT NULL))
+);
+```
+
+- `role` decides what the agent may do (11.4). A `worker` claims tickets and operates runs. A `verifier` records verdicts. A `runner` records machine-check results. An agent has exactly one role; a deployment that needs two roles registers two agents.
+- `endpoint_id`, `model` and `parameters` are the agent's defaults. A new run starts with them and usage reports overwrite them (8.1).
+- `parameters_hash` follows 3.14 and is recomputed whenever `parameters` changes.
+- `tools` is a JSON array of tool names, for display only.
+- `tier` is the model-strength level (D14). The scale is: 1 Haiku-class, 2 Sonnet-class, 3 Opus-class, 4 Fable-class. qwen3.8:27b starts at tier 2. An administrator sets the tier; the store never changes it.
+- `is_active = false`: the agent can still finish runs it holds, and cannot claim.
+- Jev, or any other verifier model, is registered as an agent with role `verifier` (D6).
+
+### 3.6 api_tokens
+
+```sql
+CREATE TABLE api_tokens (
+    id           text PRIMARY KEY,
+    token_hash   text NOT NULL UNIQUE,
+    kind         text NOT NULL CHECK (kind IN ('session','api')),
+    principal    text NOT NULL,
+    name         text NOT NULL DEFAULT '',
+    expires_at   timestamptz,
+    last_used_at timestamptz,
+    revoked_at   timestamptz,
+    created_by   text NOT NULL,
+    created_at   timestamptz NOT NULL,
+    updated_by   text NOT NULL,
+    updated_at   timestamptz NOT NULL
+);
+CREATE INDEX api_tokens_principal_idx ON api_tokens (principal);
+```
+
+- `token_hash` is the lowercase hex sha256 of the token string. The token itself is returned once, at creation, and never stored (11.2).
+- `principal` is a principal reference (2.6) naming a user or an agent.
+- A principal may hold any number of tokens.
+- A token is valid when `revoked_at IS NULL` and (`expires_at IS NULL` or `expires_at` is in the future).
+
+### 3.7 tickets
+
+```sql
+CREATE TABLE tickets (
+    id                    text PRIMARY KEY,
+    project_id            text NOT NULL REFERENCES projects(id),
+    number                integer NOT NULL,
+    title                 text NOT NULL,
+    description           text NOT NULL DEFAULT '',
+    acceptance_criteria   text NOT NULL,
+    type                  text NOT NULL DEFAULT 'task' CHECK (type ~ '^[a-z][a-z0-9_-]{0,31}$'),
+    status                text NOT NULL DEFAULT 'open'
+                          CHECK (status IN ('open','in_progress','in_review','blocked',
+                                            'done','needs_human','cancelled')),
+    priority              text NOT NULL DEFAULT 'medium'
+                          CHECK (priority IN ('urgent','high','medium','low')),
+    assignee_agent_id     text REFERENCES agents(id),
+    claimant_run_id       text,
+    parent_id             text REFERENCES tickets(id),
+    due_at                timestamptz,
+    estimate              double precision CHECK (estimate >= 0),
+    blocked_reason        text,
+    machine_check_command text,
+    requires_verdict      boolean NOT NULL,
+    min_tier              integer NOT NULL CHECK (min_tier BETWEEN 1 AND 4),
+    max_attempts          integer NOT NULL CHECK (max_attempts BETWEEN 1 AND 20),
+    attempt_count         integer NOT NULL DEFAULT 0,
+    timeout_count         integer NOT NULL DEFAULT 0,
+    started_at            timestamptz,
+    completed_at          timestamptz,
+    metadata              jsonb NOT NULL DEFAULT '{}',
+    created_by            text NOT NULL,
+    created_at            timestamptz NOT NULL,
+    updated_by            text NOT NULL,
+    updated_at            timestamptz NOT NULL,
+    UNIQUE (project_id, number)
+);
+CREATE INDEX tickets_project_status_idx ON tickets (project_id, status);
+CREATE INDEX tickets_open_idx ON tickets (min_tier, id) WHERE status = 'open';
+CREATE INDEX tickets_parent_idx ON tickets (parent_id) WHERE parent_id IS NOT NULL;
+```
+
+| column | meaning |
+|---|---|
+| `number` | per-project sequence number; with the project key it forms the ref (2.2) |
+| `acceptance_criteria` | how success is judged; signal 1 of D6; required |
+| `type` | free label for the kind of work (2.9); a report dimension (D10) |
+| `assignee_agent_id` | when set, only this agent may claim the ticket |
+| `claimant_run_id` | the run that holds the ticket; rules in 4.1 |
+| `parent_id` | a ticket in the same project; informational, with no effect on status |
+| `estimate` | a number the store does not interpret; the project chooses the unit |
+| `blocked_reason` | set by `block`, cleared by `unblock` |
+| `machine_check_command` | the command a runner executes for signal 2 of D6; null means no machine check (D15) |
+| `requires_verdict` | whether signal 3 of D6 is required before the ticket can be `done` (D12) |
+| `min_tier` | lowest agent tier that may claim the ticket (D14) |
+| `max_attempts` | failed attempts allowed at one tier before escalation (D14) |
+| `attempt_count` | failed attempts counted at the current `min_tier` (4.4) |
+| `timeout_count` | heartbeat timeouts since the last reset (4.5) |
+| `started_at` | time of the first claim; never overwritten |
+| `completed_at` | time the ticket became `done`; cleared by `reopen` |
+| `metadata` | free JSON object the store does not interpret |
+
+### 3.8 ticket_labels, ticket_dependencies and ticket_comments
+
+```sql
+CREATE TABLE ticket_labels (
+    ticket_id  text NOT NULL REFERENCES tickets(id),
+    label      text NOT NULL CHECK (label ~ '^[a-z0-9][a-z0-9_-]{0,31}$'),
+    created_by text NOT NULL,
+    created_at timestamptz NOT NULL,
+    updated_by text NOT NULL,
+    updated_at timestamptz NOT NULL,
+    PRIMARY KEY (ticket_id, label)
+);
+CREATE INDEX ticket_labels_label_idx ON ticket_labels (label);
+
+CREATE TABLE ticket_dependencies (
+    ticket_id            text NOT NULL REFERENCES tickets(id),
+    depends_on_ticket_id text NOT NULL REFERENCES tickets(id),
+    created_by           text NOT NULL,
+    created_at           timestamptz NOT NULL,
+    updated_by           text NOT NULL,
+    updated_at           timestamptz NOT NULL,
+    PRIMARY KEY (ticket_id, depends_on_ticket_id),
+    CHECK (ticket_id <> depends_on_ticket_id)
+);
+CREATE INDEX ticket_dependencies_reverse_idx ON ticket_dependencies (depends_on_ticket_id);
+
+CREATE TABLE ticket_comments (
+    id         text PRIMARY KEY,
+    ticket_id  text NOT NULL REFERENCES tickets(id),
+    body       text NOT NULL,
+    created_by text NOT NULL,
+    created_at timestamptz NOT NULL,
+    updated_by text NOT NULL,
+    updated_at timestamptz NOT NULL
+);
+CREATE INDEX ticket_comments_ticket_idx ON ticket_comments (ticket_id, id);
+```
+
+- A dependency says `ticket_id` cannot be claimed until `depends_on_ticket_id` is `done` (4.6). Both tickets are in the same project.
+- Comments are markdown text written by users and agents. They are never edited or deleted. `created_by` is the author.
+
+### 3.9 runs
 
 One row per attempt at a ticket; every attempt is kept (D5).
 
-| column | type | notes |
+```sql
+CREATE TABLE runs (
+    id                         text PRIMARY KEY,
+    ticket_id                  text NOT NULL REFERENCES tickets(id),
+    agent_id                   text NOT NULL REFERENCES agents(id),
+    endpoint_id                text NOT NULL REFERENCES model_endpoints(id),
+    tier                       integer NOT NULL CHECK (tier BETWEEN 1 AND 4),
+    state                      text NOT NULL DEFAULT 'running'
+                               CHECK (state IN ('running','completed','failed','released','abandoned')),
+    result                     text CHECK (result IN ('passed','rejected')),
+    acceptance_criteria        text NOT NULL,
+    machine_check_command      text,
+    requires_verdict           boolean NOT NULL,
+    last_heartbeat_at          timestamptz NOT NULL,
+    model_requested            text,
+    model_used_reported        text,
+    model_used_verified        text,
+    model_used                 text,
+    models_verified            jsonb NOT NULL DEFAULT '[]',
+    parameters                 jsonb NOT NULL DEFAULT '{}',
+    parameters_hash            text NOT NULL,
+    tokens_input               bigint NOT NULL DEFAULT 0,
+    tokens_output              bigint NOT NULL DEFAULT 0,
+    tokens_cache_read          bigint NOT NULL DEFAULT 0,
+    tokens_input_verified      bigint,
+    tokens_output_verified     bigint,
+    tokens_cache_read_verified bigint,
+    cost_reported_usd          double precision,
+    cost_computed_usd          double precision,
+    cost_verified_usd          double precision,
+    cost_usd                   double precision NOT NULL DEFAULT 0,
+    verification_state         text NOT NULL DEFAULT 'not_applicable'
+                               CHECK (verification_state IN ('not_applicable','pending','verified','failed')),
+    verification_error         text,
+    verified_at                timestamptz,
+    mismatch                   boolean NOT NULL DEFAULT false,
+    mismatch_reasons           jsonb NOT NULL DEFAULT '[]',
+    latency_ms                 bigint,
+    inference_time_s           double precision,
+    throughput_tps             double precision,
+    shadow_cost_per_mtok       double precision,
+    rounds                     integer,
+    error                      text,
+    success_claimed            boolean,
+    result_summary             text,
+    artifacts                  jsonb NOT NULL DEFAULT '[]',
+    release_reason             text,
+    started_at                 timestamptz NOT NULL,
+    finished_at                timestamptz,
+    created_by                 text NOT NULL,
+    created_at                 timestamptz NOT NULL,
+    updated_by                 text NOT NULL,
+    updated_at                 timestamptz NOT NULL
+) WITH (fillfactor = 80);
+CREATE UNIQUE INDEX runs_one_running_per_ticket_idx ON runs (ticket_id) WHERE state = 'running';
+CREATE INDEX runs_running_idx ON runs (id) WHERE state = 'running';
+CREATE INDEX runs_ticket_idx ON runs (ticket_id, id);
+CREATE INDEX runs_agent_idx ON runs (agent_id, id);
+CREATE INDEX runs_finished_idx ON runs (finished_at) WHERE finished_at IS NOT NULL;
+
+ALTER TABLE tickets
+    ADD CONSTRAINT tickets_claimant_run_fk FOREIGN KEY (claimant_run_id) REFERENCES runs(id);
+```
+
+| column | meaning |
+|---|---|
+| `endpoint_id`, `tier` | copied from the agent when the run is created; later edits to the agent do not change them |
+| `state` | lifecycle of the attempt (4.3) |
+| `result` | `passed` or `rejected` once the signals decide; null otherwise (4.4) |
+| `acceptance_criteria`, `machine_check_command`, `requires_verdict` | copied from the ticket when the run is created, so each attempt records what it was judged against (D6). Later ticket edits affect later runs only |
+| `last_heartbeat_at` | set at creation and by every heartbeat (4.5). Not indexed, on purpose: heartbeats then update the row in place |
+| `model_requested` | what the harness asked for; starts as the agent's `model` |
+| `model_used_reported` | the model the harness says served the run (D7) |
+| `model_used_verified` | the model from the provider records (8.5) |
+| `model_used` | the effective model for reports: verified, else reported, else requested |
+| `models_verified` | sorted JSON array of every distinct model in the provider records |
+| `parameters`, `parameters_hash` | sampling parameters actually used (D5) and their hash (3.14) |
+| `tokens_input` | reported input tokens that were not read from cache |
+| `tokens_output` | reported output tokens |
+| `tokens_cache_read` | reported input tokens read from cache |
+| `tokens_*_verified` | the same three counts summed from the provider records; null until verified |
+| `cost_reported_usd` | the cost the harness reported; null when it reported none |
+| `cost_computed_usd` | the cost the store computed from prices or GPU time (8.2); null when it cannot |
+| `cost_verified_usd` | the cost from the provider records (8.5); null until verified |
+| `cost_usd` | the effective cost for reports: verified, else reported, else computed, else 0 |
+| `verification_state`, `verification_error`, `verified_at` | status of the provider check (8.5) |
+| `mismatch`, `mismatch_reasons` | whether reported and verified values disagree, and how (8.6) |
+| `latency_ms` | wall-clock time the harness spent on the run, as the harness reports it |
+| `inference_time_s` | summed model inference time; required for cost on local endpoints (D8) |
+| `throughput_tps`, `shadow_cost_per_mtok` | D8 figures computed by the store (8.2) |
+| `rounds` | number of model calls in the run |
+| `error` | the failure text from `fail` |
+| `success_claimed` | the worker's own claim: true after `complete`, false after `fail`, null otherwise (D6) |
+| `result_summary`, `artifacts` | the work product: what the worker did and where to find it. The verifier judges these against the acceptance criteria |
+| `release_reason` | why the run was released (4.3) |
+| `started_at`, `finished_at` | creation time, and the time the run left `running` |
+
+The partial unique index is the guarantee that a ticket never has two
+running runs.
+
+### 3.10 run_generations
+
+A run makes several model calls, and a provider gives each call its own
+generation id. Each id is verified separately (D7).
+
+```sql
+CREATE TABLE run_generations (
+    id                     text PRIMARY KEY,
+    run_id                 text NOT NULL REFERENCES runs(id),
+    provider_generation_id text NOT NULL,
+    state                  text NOT NULL DEFAULT 'pending'
+                           CHECK (state IN ('pending','verified','failed')),
+    attempts               integer NOT NULL DEFAULT 0,
+    next_attempt_at        timestamptz NOT NULL,
+    model                  text,
+    cost_usd               double precision,
+    tokens_input           bigint,
+    tokens_output          bigint,
+    tokens_cache_read      bigint,
+    error                  text,
+    verified_at            timestamptz,
+    created_by             text NOT NULL,
+    created_at             timestamptz NOT NULL,
+    updated_by             text NOT NULL,
+    updated_at             timestamptz NOT NULL,
+    UNIQUE (run_id, provider_generation_id)
+);
+CREATE INDEX run_generations_pending_idx ON run_generations (next_attempt_at) WHERE state = 'pending';
+```
+
+- `attempts` counts fetch attempts made; `next_attempt_at` is when the next one is due (8.5).
+- `model`, `cost_usd` and the three token columns hold what the provider record says; they are null until `state = 'verified'`.
+
+### 3.11 check_results and verdicts
+
+Signals 2 and 3 of D6. A run has at most one of each.
+
+```sql
+CREATE TABLE check_results (
+    id          text PRIMARY KEY,
+    run_id      text NOT NULL UNIQUE REFERENCES runs(id),
+    exit_code   integer NOT NULL,
+    passed      boolean NOT NULL,
+    output_tail text NOT NULL DEFAULT '',
+    created_by  text NOT NULL,
+    created_at  timestamptz NOT NULL,
+    updated_by  text NOT NULL,
+    updated_at  timestamptz NOT NULL
+);
+
+CREATE TABLE verdicts (
+    id         text PRIMARY KEY,
+    run_id     text NOT NULL UNIQUE REFERENCES runs(id),
+    passed     boolean NOT NULL,
+    score      double precision NOT NULL CHECK (score >= 0 AND score <= 100),
+    notes      text NOT NULL DEFAULT '',
+    created_by text NOT NULL,
+    created_at timestamptz NOT NULL,
+    updated_by text NOT NULL,
+    updated_at timestamptz NOT NULL
+);
+```
+
+- `check_results.passed` is computed by the store: true exactly when `exit_code = 0`.
+- `verdicts.passed` decides the signal. `score` is extra information for reports and never changes a status.
+- `created_by` is the runner or verifier. The request body cannot name a different one (D13).
+
+### 3.12 ticket_events
+
+The history of every ticket and the feed dispatchers, verifiers and the web
+UI poll (D18).
+
+```sql
+CREATE TABLE ticket_events (
+    seq        bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    project_id text NOT NULL REFERENCES projects(id),
+    ticket_id  text NOT NULL REFERENCES tickets(id),
+    run_id     text REFERENCES runs(id),
+    kind       text NOT NULL CHECK (kind IN (
+                   'created','updated','commented','claimed','released','blocked','unblocked',
+                   'run_completed','run_failed','run_abandoned','check_recorded','verdict_recorded',
+                   'escalated','reopened','cancelled','cost_verified')),
+    detail     jsonb NOT NULL DEFAULT '{}',
+    created_by text NOT NULL,
+    created_at timestamptz NOT NULL,
+    updated_by text NOT NULL,
+    updated_at timestamptz NOT NULL
+);
+CREATE INDEX ticket_events_ticket_idx ON ticket_events (ticket_id, seq);
+CREATE INDEX ticket_events_project_idx ON ticket_events (project_id, seq);
+```
+
+Every action that changes a ticket, a run's state, or a signal appends
+exactly one event in the same transaction; `escalated` is the one event that
+is appended in addition to another. `created_by` is the actor.
+
+| kind | `run_id` | keys of `detail` |
 |---|---|---|
-| id | TEXT PK | ULID |
-| ticket_id | TEXT | FK tickets |
-| agent_id | TEXT | FK agents |
-| endpoint_id | TEXT | FK model_endpoints |
-| state | TEXT | running / succeeded / failed / abandoned, see 3.2 |
-| last_heartbeat_at | TEXT | for the abandonment timeout, see section 11 |
-| model_requested | TEXT | what the agent asked for |
-| model_used_reported | TEXT | the worker's claim of what served the run (D7) |
-| model_used_verified | TEXT | from the provider record, when fetched (D7) |
-| parameters | TEXT | JSON: every sampling parameter actually used |
-| parameters_hash | TEXT | sha256 of the parameters JSON with keys sorted |
-| tokens_input | INTEGER | non-cached input tokens |
-| tokens_output | INTEGER | |
-| tokens_cache_read | INTEGER | 0 when unknown |
-| cost_reported_usd | REAL | the worker's figure, or the store's computation from it (D7) |
-| cost_verified_usd | REAL | from the provider record, when fetched (D7) |
-| provider_generation_id | TEXT | the record to fetch and re-fetch (D7) |
-| verification_state | TEXT | pending / verified / failed / not_applicable |
-| verified_at | TEXT | when the provider record was last fetched |
-| mismatch | INTEGER | 1 when reported and verified disagree, rule in 7.3 (D7) |
-| latency_ms | INTEGER | wall-clock duration of the run |
-| inference_time_s | REAL | measured GPU time for local runs (D8) |
-| throughput_tps | REAL | (tokens_input + tokens_output) / inference_time_s |
-| shadow_cost_per_mtok | REAL | D8 shadow price, formula in 7.1 |
-| rounds | INTEGER | agent SDK rounds |
-| error | TEXT | optional |
-| success_claimed | INTEGER | the worker's own claim (D6) |
-| started_at | TEXT | |
-| finished_at | TEXT | |
+| `created` | null | `status_to` |
+| `updated` | null | `changes`: object mapping each changed field to `[old, new]` |
+| `commented` | null | `comment_id` |
+| `claimed` | the new run | `agent_id`, `status_from`, `status_to` |
+| `released` | the run | `reason`, `status_from`, `status_to` |
+| `blocked` | the released run, or null | `reason`, `status_from`, `status_to` |
+| `unblocked` | null | `status_from`, `status_to` |
+| `run_completed` | the run | `status_from`, `status_to` |
+| `run_failed` | the run | `error`, `status_from`, `status_to`, `attempt_count` |
+| `run_abandoned` | the run | `status_from`, `status_to`, `timeout_count` |
+| `check_recorded` | the run | `check_result_id`, `passed`, `status_from`, `status_to`, `attempt_count` |
+| `verdict_recorded` | the run | `verdict_id`, `passed`, `score`, `status_from`, `status_to`, `attempt_count` |
+| `escalated` | the run that caused it | `min_tier_from`, `min_tier_to` |
+| `reopened` | null | `status_from`, `status_to` |
+| `cancelled` | the released run, or null | `status_from`, `status_to` |
+| `cost_verified` | the run | `verification_state`, `mismatch`, `mismatch_reasons` |
 
-### 2.13 check_results
+`status_from` and `status_to` are the ticket status before and after the
+action; they are equal when the action did not change it.
 
-The check definition lives on the ticket (2.6); each run's result is its own
-row, so all attempts stay on record (D6).
+The feed must never show event N+1 before event N. Reference SQL, run
+immediately before every insert into this table, inside the same
+transaction:
 
-| column | type | notes |
+```sql
+SELECT pg_advisory_xact_lock(7001);
+```
+
+The lock is released at commit. Because every writer takes it before drawing
+its `seq`, events become visible in `seq` order.
+
+### 3.13 schema_migrations
+
+The migration runner (13.6) creates and maintains this table itself; it is
+not part of `0001_init.sql`.
+
+```sql
+CREATE TABLE IF NOT EXISTS schema_migrations (
+    version    integer PRIMARY KEY,
+    applied_at timestamptz NOT NULL
+);
+```
+
+### 3.14 Parameter hash rule
+
+Reports group runs by parameter set (D10), so equal parameter sets must
+produce equal hashes. Reference code, file `clockwork/canonical.py`:
+
+```python
+import hashlib
+import json
+
+
+def normalize(value):
+    """Drop null members and turn whole-number floats into integers."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, float) and value.is_integer():
+        return int(value)
+    if isinstance(value, dict):
+        return {k: normalize(v) for k, v in value.items() if v is not None}
+    if isinstance(value, list):
+        return [normalize(v) for v in value]
+    return value
+
+
+def canonical_parameters(parameters: dict) -> str:
+    return json.dumps(normalize(parameters), sort_keys=True,
+                      separators=(",", ":"), ensure_ascii=True)
+
+
+def parameters_hash(parameters: dict) -> str:
+    return hashlib.sha256(canonical_parameters(parameters).encode("ascii")).hexdigest()
+```
+
+Test vectors. Each input must produce exactly this canonical string and hash.
+
+```
+input:     {"temperature": 0.8, "top_k": 40, "min_p": 0.05}
+canonical: {"min_p":0.05,"temperature":0.8,"top_k":40}
+hash:      82a5dce1fef60147f31a02b68cc41bafe325eb5d31cccbca4ccbcdf80bb16674
+
+input:     {"top_k": 40.0, "min_p": 0.05, "temperature": 0.8, "top_p": null}
+canonical: {"min_p":0.05,"temperature":0.8,"top_k":40}
+hash:      82a5dce1fef60147f31a02b68cc41bafe325eb5d31cccbca4ccbcdf80bb16674
+
+input:     {}
+canonical: {}
+hash:      44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a
+```
+
+The stored `parameters` column keeps the JSON exactly as normalized by
+`normalize`. A parameter that one run sends explicitly and another run leaves
+at the provider default produces two different hashes; the store cannot know
+provider defaults.
+## 4. State Machines
+
+The store enforces every rule in this section. No endpoint writes a ticket
+status or a run state directly; statuses change only through the actions in
+4.2.
+
+### 4.1 Ticket statuses
+
+| status | meaning | `claimant_run_id` |
 |---|---|---|
-| id | TEXT PK | ULID |
-| run_id | TEXT | FK runs, unique (one result per run) |
-| exit_code | INTEGER | |
-| output_tail | TEXT | last ~2 KB of stdout/stderr |
-| reported_by | TEXT | the store, or a runner id (13.4) |
+| `open` | waiting to be claimed | null |
+| `in_progress` | an agent is working; exactly one run is `running` | that run |
+| `in_review` | the worker reported completion; waiting for the required signals | the completed run |
+| `blocked` | paused for a stated reason until a person unblocks it | null |
+| `done` | every required signal passed; the store closed it (D12) | the run that passed |
+| `needs_human` | retries are exhausted and no stronger model is available, or timeouts repeated (D14) | null |
+| `cancelled` | a person withdrew the ticket | null |
 
-### 2.14 verdicts
+There is no `failed` status. A failed attempt returns the ticket to `open`
+for another attempt, until the rules in 4.4 send it to `needs_human`.
 
-An independent verdict from a verifier that is not the worker (D6).
+### 4.2 Ticket actions and transitions
 
-| column | type | notes |
+Each row is one action. An action from a status that is not listed for it is
+409 `invalid_transition`, except where the row names another code. "Who"
+uses the permissions of 11.4.
+
+| action | endpoint | from | who | to | effect on the run | other effects |
+|---|---|---|---|---|---|---|
+| create | `POST /projects/{id}/tickets` | none | member+, worker | `open` | none | 4.8 |
+| claim | `POST /tickets/{id}/claim`, `POST /claims/next` | `open` | worker | `in_progress` | new run, `running` | guards in 4.6; other status is 409 `ticket_not_open` |
+| complete | `POST /runs/{id}/complete` | `in_progress` | the run's agent | `in_review`, then 4.4 decides | `completed` | `success_claimed = true` |
+| fail | `POST /runs/{id}/fail` | `in_progress` | the run's agent | per 4.4 (counted failure) | `failed` | `success_claimed = false` |
+| release | `POST /runs/{id}/release` | `in_progress` | the run's agent, member+ | `open` | `released` | no counter changes |
+| block (holder) | `POST /tickets/{id}/block` | `in_progress` | the run's agent, member+ | `blocked` | `released` | `blocked_reason` set |
+| block (idle) | `POST /tickets/{id}/block` | `open` | member+ | `blocked` | none | `blocked_reason` set |
+| unblock | `POST /tickets/{id}/unblock` | `blocked` | member+ | `open` | none | `blocked_reason` cleared |
+| record check result | `POST /runs/{id}/check-result` | `in_review` | runner, member+ | per 4.4 | `result` may be set | other status is 409 `not_in_review` |
+| record verdict | `POST /runs/{id}/verdict` | `in_review` | verifier, member+ | per 4.4 | `result` may be set | other status is 409 `not_in_review` |
+| heartbeat timeout | sweeper (4.5) | `in_progress` | system | per 4.5 | `abandoned` | `timeout_count` plus 1 |
+| cancel | `POST /tickets/{id}/cancel` | `open`, `in_progress`, `in_review`, `blocked`, `needs_human` | member+ | `cancelled` | a `running` run becomes `released` | `claimant_run_id` cleared |
+| reopen | `POST /tickets/{id}/reopen` | `done`, `needs_human`, `cancelled` | member+ | `open` | none | `attempt_count = 0`, `timeout_count = 0`, `completed_at` and `claimant_run_id` cleared; `min_tier` kept |
+
+Every action appends its event (3.12) in the same transaction.
+
+Editing a ticket with `PATCH /tickets/{id}` never changes its status and is
+allowed in every status.
+
+### 4.3 Run states
+
+```
+create (claim) ──> running ──> completed   worker called complete
+                      ├──────> failed      worker called fail
+                      ├──────> released    release, block, or cancel while running
+                      └──────> abandoned   no heartbeat for the timeout period
+```
+
+- `running` is the only state with outgoing transitions. A run action on a run in any other state is 409 `run_not_running`, with the current state in `details`.
+- `completed` means the worker claims success. It does not mean the work is right; `result` records that (4.4).
+- `released` means the attempt ended without a judgment on the model: the harness gave the ticket back, the ticket was blocked, or a person cancelled it. Released runs are not counted as failed attempts. `release_reason` holds the reason text: the caller's `reason` for release, `blocked: ` plus the reason for block, and `cancelled` for cancel.
+- `abandoned` means the harness stopped sending heartbeats.
+- When a run leaves `running`, `finished_at` is set and the verification roll-up of 8.5 runs.
+- A harness that gets 409 `run_not_running` stops work on that run. It may still send its final usage with `POST /runs/{id}/usage`, which is accepted in every state (8.1).
+
+### 4.4 Signals, the done rule, retries and escalation
+
+A run carries its own copy of the judging rules, taken from the ticket at
+claim time (3.9):
+
+- the machine check is required when `runs.machine_check_command` is not null;
+- the verdict is required when `runs.requires_verdict` is true.
+
+A signal is accepted only when all of these hold. They are checked in this
+order and the first failure is returned:
+
+1. the caller is not the run's own agent; else 403 `self_verification` (D6, D13);
+2. the caller may record this kind of signal (11.4); else 403 `forbidden`;
+3. the run's state is `completed`, the ticket's status is `in_review`, and the ticket's `claimant_run_id` is this run; else 409 `not_in_review`;
+4. for a check result: the run has a machine check command, else 409 `check_not_defined`; and no check result exists yet, else 409 `check_exists`;
+5. for a verdict: no verdict exists yet, else 409 `verdict_exists`.
+
+A verdict may be recorded on a run that does not require one. It then counts
+exactly like a required verdict.
+
+The done rule (D12), evaluated after `complete` and after every accepted
+signal:
+
+- if any recorded signal failed, the run is rejected: a counted failure;
+- else if every required signal is recorded, the run passed and the ticket is `done`;
+- else the ticket stays `in_review`.
+
+A ticket whose run requires neither signal becomes `done` at `complete`. That
+only happens when a person set `requires_verdict` to false on a ticket with
+no machine check (5.4).
+
+A counted failure is one of: `fail` on a run, a failed check result, a failed
+verdict. After the fifth counted failure at one tier (`max_attempts`,
+default 5) the ticket needs a higher-level model (D14): `min_tier` rises to
+the next tier that has an active worker agent, and counting starts again.
+When no higher tier has an active worker agent, the ticket becomes
+`needs_human`.
+
+Reference code, file `clockwork/services/signals.py`. `tx` is the storage
+transaction of section 10.
+
+```python
+def count_failure(tx, ticket: dict) -> tuple[dict, int | None]:
+    """Apply one counted failure. Returns (updated ticket, new min_tier or None)."""
+    attempts = ticket["attempt_count"] + 1
+    changes = {"status": "open", "claimant_run_id": None, "attempt_count": attempts}
+    escalated_to = None
+    if attempts >= ticket["max_attempts"]:
+        higher = tx.next_higher_tier(ticket["min_tier"])
+        if higher is None:
+            changes["status"] = "needs_human"
+        else:
+            changes["min_tier"] = higher
+            changes["attempt_count"] = 0
+            escalated_to = higher
+    return tx.update("tickets", {"id": ticket["id"]}, changes), escalated_to
+
+
+def evaluate_signals(tx, ticket: dict, run: dict) -> tuple[str, dict, int | None]:
+    """Apply the done rule. Returns (outcome, updated ticket, new min_tier or None).
+
+    outcome is "waiting", "passed" or "rejected".
+    """
+    check = tx.get("check_results", {"run_id": run["id"]})
+    verdict = tx.get("verdicts", {"run_id": run["id"]})
+    check_required = run["machine_check_command"] is not None
+    verdict_required = run["requires_verdict"]
+
+    if (check and not check["passed"]) or (verdict and not verdict["passed"]):
+        tx.update("runs", {"id": run["id"]}, {"result": "rejected"})
+        ticket, escalated_to = count_failure(tx, ticket)
+        return "rejected", ticket, escalated_to
+
+    if (check or not check_required) and (verdict or not verdict_required):
+        tx.update("runs", {"id": run["id"]}, {"result": "passed"})
+        ticket = tx.update("tickets", {"id": ticket["id"]},
+                           {"status": "done", "completed_at": tx.now})
+        return "passed", ticket, None
+
+    return "waiting", ticket, None
+```
+
+`tx.next_higher_tier(min_tier)` returns the lowest `tier` above `min_tier`
+among agents with `role = 'worker'` and `is_active = true`, or `None`.
+
+The caller appends the action's event with the ticket status before and after,
+and with `attempt_count` equal to the ticket's value after the action. When
+`escalated_to` is not `None` the caller also appends an `escalated` event.
+
+`fail` calls `count_failure` directly after setting the run to `failed`.
+
+Worked example, default policy, agents at tiers 2 and 4 only:
+
+| step | event | `attempt_count` | `min_tier` | status |
+|---|---|---|---|---|
+| 1 | tier-2 run fails | 1 | 2 | `open` |
+| 2 to 4 | three more counted failures | 4 | 2 | `open` |
+| 5 | fifth counted failure | 0 | 4 | `open`, `escalated` event, tier 3 skipped because it has no worker |
+| 6 to 9 | four counted failures by the tier-4 agent | 4 | 4 | `open` |
+| 10 | fifth counted failure at tier 4 | 5 | 4 | `needs_human` |
+
+### 4.5 Heartbeats and timeouts
+
+- The harness sends `POST /runs/{id}/heartbeat` at least every 30 seconds while the run is `running`. Each heartbeat sets `last_heartbeat_at` to the server time.
+- A `running` run whose `last_heartbeat_at` is older than `CLOCKWORK_HEARTBEAT_TIMEOUT_SECONDS` (default 120) has timed out.
+- The sweeper job checks every `CLOCKWORK_SWEEP_INTERVAL_SECONDS` (default 15).
+- A timeout is not a counted failure, because it says nothing about the model: the harness or its host died. The run becomes `abandoned` and `timeout_count` rises by 1.
+- When `timeout_count` reaches 5 the ticket becomes `needs_human`; otherwise it returns to `open`. `min_tier` does not change.
+- A late `complete`, `fail`, `release` or `heartbeat` on the abandoned run is 409 `run_not_running`.
+
+Reference code, file `clockwork/jobs.py`:
+
+```python
+MAX_TIMEOUTS = 5
+
+
+def sweep_once(store, settings) -> int:
+    """Abandon every running run whose heartbeat is too old. Returns the count."""
+    with store.transaction("system") as tx:
+        cutoff = tx.now - timedelta(seconds=settings.heartbeat_timeout_seconds)
+        run_ids = tx.stale_running_run_ids(cutoff)
+    abandoned = 0
+    for run_id in run_ids:
+        with store.transaction("system") as tx:
+            run = tx.get("runs", {"id": run_id})
+            ticket = tx.get("tickets", {"id": run["ticket_id"]}, for_update=True)
+            run = tx.get("runs", {"id": run_id}, for_update=True)
+            cutoff = tx.now - timedelta(seconds=settings.heartbeat_timeout_seconds)
+            if run["state"] != "running" or run["last_heartbeat_at"] >= cutoff:
+                continue  # another replica handled it, or a heartbeat arrived
+            run = tx.update("runs", {"id": run_id},
+                            {"state": "abandoned", "finished_at": tx.now})
+            timeouts = ticket["timeout_count"] + 1
+            status = "needs_human" if timeouts >= MAX_TIMEOUTS else "open"
+            updated = tx.update("tickets", {"id": ticket["id"]},
+                                {"status": status, "claimant_run_id": None,
+                                 "timeout_count": timeouts})
+            rollup_verification(tx, updated, run)  # 8.5
+            tx.append_event(updated, "run_abandoned", run_id=run_id,
+                            detail={"status_from": ticket["status"], "status_to": status,
+                                    "timeout_count": timeouts})
+            abandoned += 1
+    return abandoned
+```
+
+The job needs no leader election. Two replicas that pick the same run
+serialize on the ticket row lock, and the second one sees a state that is no
+longer `running`.
+
+### 4.6 Claim guards, readiness and dependencies
+
+A ticket is ready when its status is `open` and every ticket it depends on
+has status `done`. A dependency on a `cancelled` ticket keeps the dependent
+ticket not ready until a person removes the dependency.
+
+`POST /tickets/{id}/claim` checks, in this order, and returns the first failure:
+
+| check | error |
+|---|---|
+| caller is an agent with role `worker` | 403 `forbidden` |
+| `assignee_agent_id` is null or the caller | 403 `not_assignee` |
+| agent `tier` is at least the ticket's `min_tier` | 403 `tier_too_low` |
+| agent `is_active` | 409 `agent_inactive` |
+| project status is `active` | 409 `project_not_active` |
+| ticket status is `open` | 409 `ticket_not_open` |
+| the ticket is ready | 409 `dependencies_unmet` |
+
+The three 403 checks come first, in line with the general order of 2.7.
+
+`POST /claims/next` applies the same guards as a filter and picks one ticket
+for the caller. Reference SQL, used inside `tx.select_next_ticket`:
+
+```sql
+SELECT t.*
+FROM tickets t
+JOIN projects p ON p.id = t.project_id
+WHERE t.status = 'open'
+  AND p.status = 'active'
+  AND t.min_tier <= %(agent_tier)s
+  AND (t.assignee_agent_id IS NULL OR t.assignee_agent_id = %(agent_id)s)
+  AND (%(project_id)s::text IS NULL OR t.project_id = %(project_id)s)
+  AND (%(ticket_type)s::text IS NULL OR t.type = %(ticket_type)s)
+  AND (%(min_tier_at_least)s::integer IS NULL OR t.min_tier >= %(min_tier_at_least)s)
+  AND NOT EXISTS (
+        SELECT 1
+        FROM ticket_dependencies d
+        JOIN tickets dt ON dt.id = d.depends_on_ticket_id
+        WHERE d.ticket_id = t.id AND dt.status <> 'done')
+ORDER BY CASE t.priority WHEN 'urgent' THEN 0 WHEN 'high' THEN 1
+                         WHEN 'medium' THEN 2 ELSE 3 END,
+         t.id
+LIMIT 1
+FOR UPDATE OF t SKIP LOCKED;
+```
+
+`SKIP LOCKED` means two dispatchers asking at the same moment receive two
+different tickets and neither waits (D17, D18). The order is priority first,
+then oldest ticket first.
+
+What a successful claim does, in one transaction:
+
+1. insert the run: `state = 'running'`, `agent_id`, `endpoint_id` and `tier` from the agent, `acceptance_criteria`, `machine_check_command` and `requires_verdict` from the ticket, `model_requested` from the agent's `model`, `parameters` and `parameters_hash` from the agent, `last_heartbeat_at` and `started_at` equal to now, `verification_state` equal to `pending` when the endpoint's `provider_api` is `openrouter` and `not_applicable` otherwise;
+2. update the ticket: `status = 'in_progress'`, `claimant_run_id` set, `started_at` set if it is null;
+3. append the `claimed` event.
+
+Dependency writes (ticket create and PATCH) reject, with 422, an entry that
+is not a ticket of the same project, and reject, with 409
+`dependency_cycle`, a set that would make the ticket depend on itself through
+any chain. Reference code:
+
+```python
+def creates_cycle(edges: list[tuple[str, str]], ticket_id: str, depends_on: list[str]) -> bool:
+    """edges: every (ticket_id, depends_on_ticket_id) pair of the project, without this ticket's own."""
+    graph: dict[str, list[str]] = {}
+    for src, dst in edges:
+        graph.setdefault(src, []).append(dst)
+    stack, seen = list(depends_on), set()
+    while stack:
+        node = stack.pop()
+        if node == ticket_id:
+            return True
+        if node in seen:
+            continue
+        seen.add(node)
+        stack.extend(graph.get(node, []))
+    return False
+```
+
+`parent_id` must name a ticket of the same project. Following `parent_id`
+upward from the new parent must not reach the ticket itself; if it does, the
+write is 409 `dependency_cycle`.
+
+### 4.7 Project status effects
+
+| project status | ticket create | ticket edit and ticket actions by people | claim | actions on existing runs |
+|---|---|---|---|---|
+| `active` | allowed | allowed | allowed | allowed |
+| `paused` | allowed | allowed | 409 `project_not_active`; skipped by `POST /claims/next` | allowed |
+| `archived` | 409 `project_not_active` | 409 `project_not_active` | 409 `project_not_active`; skipped by `POST /claims/next` | allowed |
+
+Runs that exist when a project is paused or archived can still send
+heartbeats and usage, complete, fail and release, and can still receive
+signals, so no work or cost data is lost.
+
+### 4.8 Ticket creation and numbering
+
+In one transaction:
+
+1. allocate the number. Reference SQL, used inside `tx.next_ticket_number`:
+
+```sql
+UPDATE projects
+SET next_ticket_number = next_ticket_number + 1
+WHERE id = %(project_id)s
+RETURNING next_ticket_number - 1 AS number;
+```
+
+2. insert the ticket with that number and `status = 'open'`. Fields the caller did not send take these values: `requires_verdict`, `min_tier` and `max_attempts` from the project's three `default_` columns; `type` is `task`; `priority` is `medium`;
+3. insert the labels and dependencies;
+4. append the `created` event.
+
+The row lock taken by the UPDATE makes numbers unique and gap-free per
+project, with no retry loop.
+
+A ticket created by an agent always gets `requires_verdict = true` and the
+project's `default_min_tier` and `default_max_attempts`, whatever the request
+says (5.4). An agent can therefore never create work that closes on its own
+word (D6, D13).
+
+### 4.9 Locking order
+
+Every transaction that reads a ticket in order to change it, or to change one
+of its runs, signals or events, takes locks in this order and no other:
+
+1. the ticket row, with `tx.get("tickets", ..., for_update=True)`;
+2. the run row, with `tx.get("runs", ..., for_update=True)`;
+3. the event lock of 3.12, taken inside `tx.append_event`.
+
+An endpoint addressed by run id first reads the run without a lock to learn
+its `ticket_id`, then locks the ticket, then reads the run again with a lock,
+and uses only the second read. One order everywhere means no deadlocks.
+## 5. REST API
+
+### 5.1 General rules
+
+- Base path: `/api/v1`. Health probes are at the root (5.11).
+- Requests and responses are JSON, `Content-Type: application/json`, UTF-8.
+- A request authenticates with `Authorization: Bearer <token>` (11.2). The web UI's session cookie is accepted as well.
+- Errors use the body and codes of 2.7. Lists marked "paginated" follow 2.8.
+- The tables below list only the errors specific to an endpoint. Every endpoint can also return 400 `invalid_json`, 401 `unauthenticated`, 403 `forbidden`, 404 `not_found` and 422 `validation_failed`.
+- FastAPI serves the generated OpenAPI document at `/api/v1/openapi.json` and the interactive docs at `/api/v1/docs`. Both are public.
+
+The "who" column uses these words. The full rules are in 11.4.
+
+| word | meaning |
+|---|---|
+| `public` | no token needed |
+| `any` | any authenticated user or agent |
+| `viewer+`, `member+`, `admin+` | a user whose effective role in the resource's project is at least that role. Every agent also passes `viewer+` (D13) |
+| `global admin+`, `global owner` | a user whose global role is at least that role |
+| `worker`, `verifier`, `runner` | an agent with that role |
+| `run agent` | the agent named by the run's `agent_id` |
+| `self` | the user the resource belongs to |
+
+A resource in a project the caller cannot see is 404 (D16).
+
+### 5.2 Resource representations
+
+The JSON object for a resource has exactly the columns of its table in
+section 3, with the same names and in the same order, with these changes:
+
+| object | table | removed | added |
+|---|---|---|---|
+| user | `users` | `password_hash` | none |
+| project | `projects` | none | none |
+| permission | `project_permissions` | none | none |
+| endpoint | `model_endpoints` | none | none |
+| price | `model_prices` | none | none |
+| agent | `agents` | none | `endpoint_name` (string or null) |
+| token | `api_tokens` | `token_hash` | none |
+| ticket | `tickets` | none | `ref`, `project_key`, `labels` (array of strings, sorted), `depends_on` (array of ticket ids, sorted), `ready` (boolean, 4.6) |
+| comment | `ticket_comments` | none | none |
+| run | `runs` | none | `ticket_ref`, `agent_name`, `check_result` (check result object or null), `verdict` (verdict object or null) |
+| generation | `run_generations` | none | none |
+| check result | `check_results` | none | none |
+| verdict | `verdicts` | none | none |
+| event | `ticket_events` | none | `ticket_ref` |
+
+Two endpoints return a larger object:
+
+- `GET /tickets/{id}` returns the ticket object plus `runs`: every run of the ticket as run objects, oldest first.
+- `GET /runs/{id}` returns the run object plus `generations`: every generation of the run, oldest first.
+
+To fill the added fields for a page of tickets or runs, fetch them for all
+ids on the page with one query per added field (`WHERE ticket_id = ANY(...)`),
+never one query per row.
+
+### 5.3 Projects and permissions
+
+| endpoint | who | request | success | specific errors |
+|---|---|---|---|---|
+| `GET /projects` | any | `?status=`; paginated | 200 page of projects the caller can see | |
+| `POST /projects` | global admin+ | body below | 201 project | 409 `key_taken` |
+| `GET /projects/{id}` | viewer+ | | 200 project | |
+| `PATCH /projects/{id}` | admin+ | any of the optional fields below except `key` | 200 project | |
+| `DELETE /projects/{id}` | admin+ | | 200 project with `status` `archived` | |
+| `GET /projects/{id}/permissions` | admin+ | | 200 `{"items": [permission]}`, all rows, ordered by `user_id` | |
+| `PUT /projects/{id}/permissions/{user_id}` | admin+ | `{"role": string}` | 200 permission | |
+| `DELETE /projects/{id}/permissions/{user_id}` | admin+ | | 200 `{"deleted": true}` | |
+
+Project body:
+
+| field | type | create | rule |
+|---|---|---|---|
+| `key` | string | required | 2.10; cannot be changed later |
+| `name` | string | required | 2.10 |
+| `description` | string | optional, default empty | |
+| `status` | string | not accepted on create | PATCH only; one of the project statuses |
+| `default_requires_verdict` | boolean | optional, default true | D12 |
+| `default_min_tier` | integer | optional, default 2 | D14 |
+| `default_max_attempts` | integer | optional, default 5 | D14 |
+
+- Creating a project also inserts a permission row giving its creator the role `owner` in it.
+- `DELETE` archives; it never removes the row. `PATCH` with `status` set to `active` restores an archived project.
+- A caller can grant or change only roles at or below their own effective role in the project, and cannot change the row of a user whose current grant is above their own. Otherwise 403 `forbidden`.
+- `PUT` on an existing row replaces its role. `PUT` for an unknown user is 404.
+
+### 5.4 Tickets
+
+| endpoint | who | request | success | specific errors |
+|---|---|---|---|---|
+| `GET /tickets` | any | filters below; paginated | 200 page of tickets from projects the caller can see | |
+| `GET /projects/{id}/tickets` | viewer+ | filters below except `project_id`; paginated | 200 page of tickets | |
+| `POST /projects/{id}/tickets` | member+, worker | body below | 201 ticket | 409 `project_not_active`, `dependency_cycle` |
+| `GET /tickets/{id}` | viewer+ | | 200 ticket with `runs` | |
+| `PATCH /tickets/{id}` | member+ | any body field below | 200 ticket | 409 `project_not_active`, `dependency_cycle` |
+| `GET /tickets/{id}/comments` | viewer+ | paginated | 200 page of comments | |
+| `POST /tickets/{id}/comments` | member+, any agent | `{"body": string}` | 201 comment | 409 `project_not_active` |
+| `GET /tickets/{id}/events` | viewer+ | paginated | 200 page of events | |
+| `POST /tickets/{id}/block` | member+, run agent | `{"reason": string, "usage": usage or absent}` | 200 ticket | 409 `invalid_transition` |
+| `POST /tickets/{id}/unblock` | member+ | `{}` | 200 ticket | 409 `invalid_transition` |
+| `POST /tickets/{id}/cancel` | member+ | `{}` | 200 ticket | 409 `invalid_transition` |
+| `POST /tickets/{id}/reopen` | member+ | `{}` | 200 ticket | 409 `invalid_transition` |
+
+There is no endpoint that deletes a ticket (D5).
+
+List filters. All are optional and combine with AND.
+
+| parameter | value | matches |
 |---|---|---|
-| id | TEXT PK | ULID |
-| run_id | TEXT | FK runs |
-| verifier_kind | TEXT | agent / jev / user |
-| verifier_id | TEXT | agent id, "jev", or user id, per verifier_kind |
-| pass | INTEGER | 1 / 0 |
-| score | REAL | 0–100 against the ticket's acceptance criteria |
-| notes | TEXT | optional |
+| `project_id` | project id or key | tickets of that project |
+| `status` | one status, or several separated by commas | any of the listed statuses |
+| `type` | string | equal `type` |
+| `priority` | one priority | equal `priority` |
+| `label` | string | tickets carrying that label |
+| `assignee_agent_id` | agent id | equal `assignee_agent_id` |
+| `parent_id` | ticket id or ref | children of that ticket |
+| `ready` | `true` or `false` | tickets that are, or are not, ready (4.6) |
 
-created_at (carried by every table) is the ordering field: verdicts are
-shown in created_at order. The worker's own claim
-(runs.success_claimed) is stored but never sufficient by itself (D6).
+Ticket body:
 
-### 2.15 Parameter hash rule
+| field | type | create | rule |
+|---|---|---|---|
+| `title` | string | required | 2.10 |
+| `acceptance_criteria` | string | required | 2.10; signal 1 of D6 |
+| `description` | string | optional, default empty | 2.10 |
+| `type` | string | optional, default `task` | 2.9 |
+| `priority` | string | optional, default `medium` | 2.9 |
+| `parent_id` | string or null | optional | ticket id or ref in the same project (4.6) |
+| `due_at` | timestamp or null | optional | |
+| `estimate` | number or null | optional | 0 or greater |
+| `labels` | array of strings | optional, default empty | 2.10 |
+| `depends_on` | array of strings | optional, default empty | ticket ids or refs in the same project (4.6) |
+| `assignee_agent_id` | string or null | optional | an agent with role `worker` |
+| `machine_check_command` | string or null | optional | 2.10 (D15) |
+| `requires_verdict` | boolean | optional, default from project | D12 |
+| `min_tier` | integer | optional, default from project | D14 |
+| `max_attempts` | integer | optional, default from project | D14 |
+| `metadata` | object | optional, default `{}` | 2.10 |
 
-`parameters_hash` is sha256 of the parameters JSON serialized with keys
-sorted and whitespace removed. Reports group on the hash (8.1); the
-human-readable parameters stay in the JSON column for display. Agents carry
-the same hash for their default parameter set.
-## 3. State Machines
+- When an agent creates a ticket, the store sets `requires_verdict` to true and takes `min_tier` and `max_attempts` from the project, ignoring those three request fields (4.8).
+- Agents cannot call `PATCH /tickets/{id}`; it is 403 `forbidden` for every agent (D13).
+- `PATCH` appends one `updated` event listing every field whose value changed. A PATCH that changes nothing appends no event.
+- `PATCH` of `acceptance_criteria`, `machine_check_command` or `requires_verdict` does not touch existing runs; the next run copies the new values (3.9).
+- `block` by the run's agent, or by a person on an `in_progress` ticket, releases the run first; a `usage` object in the body is merged into that run (8.1). `block` on an `open` ticket ignores `usage`.
+- The status actions follow 4.2 exactly.
 
-### 3.1 Ticket states
+### 5.5 Claims and runs
 
-```
-  (none) ──create──> open
-  open ──claim──> in_progress
-  in_progress ──block──> blocked
-  in_progress ──run succeeds──> in_review
-  in_progress ──run fails──> failed
-  blocked ──unblock (claim released)──> open
-  in_review ──check + verdict pass──> done
-  in_review ──check or verdict fail──> failed
-  done ──reopen (claim released)──> open
-  failed ──reopen (claim released)──> open
-```
-
-- `open` — created, not claimed.
-- `in_progress` — claimed; exactly one run is the claimant
-  (tickets.claimant_run_id).
-- `in_review` — the claimed run finished successfully and the ticket is
-  waiting on its machine check and/or verdict. The claim is kept; the
-  ticket is visible as waiting work on the board.
-- `blocked` — work paused for a stated reason. The claim is kept; the
-  ticket stays assigned to the same run.
-- `done` — the acceptance path passed: see the done rule below.
-- `failed` — the run failed, a check or verdict failed, or the dispatcher
-  marked it failed.
-
-Done rule: a ticket with no machine check and no verifier moves to
-done on a successful run. With a machine check, the check must pass. With a
-verdict (human or Jev), the verdict must pass. When both exist, both must
-pass.
-
-Blocked rule: `block` pauses the ticket and keeps the claim;
-`unblock` returns it to `open` and releases the claim (the run is marked
-abandoned). `reopen` applies to done and failed only, and releases the
-claim.
-
-Transitions are enforced by the API; a direct status write is only allowed
-from a human with the project's admin role or above, and the API records the
-actor (D4). Every transition appends a ticket_events row (2.9).
-
-### 3.2 Run states
-
-```
-  create ──> running ──> succeeded
-                │
-                ├──> failed
-                └──> abandoned
-```
-
-- `running` — claimed, work in flight; last_heartbeat_at is refreshed by
-  heartbeats, see section 11.
-- `succeeded` — the worker reports completion; its claim is recorded, not
-  trusted (D6).
-- `failed` — the worker reports an error.
-- `abandoned` — the run was interrupted without a report: a heartbeat
-  timeout, an unblock, or a reopen.
-
-A run is linked to a ticket for its whole life: every attempt at a ticket is
-a separate run row (D5).
-## 4. REST API
-
-Base path `/api/v1`. JSON bodies. Auth per section 10. Errors are
-`{ "error": { "code": string, "message": string } }` with the right HTTP
-status. List endpoints accept `?cursor=` and `?limit=` (default 50) and
-return `{ "items": [...], "next_cursor": string|null }`.
-
-Roles below are the effective role on the project (10.3); `—` means any
-authenticated principal.
-
-### 4.1 Projects
-
-| endpoint | request | response | status | role |
+| endpoint | who | request | success | specific errors |
 |---|---|---|---|---|
-| GET /projects | `?status=` | project list | 200 | — |
-| POST /projects | `{key, name, description?}` | project | 201; 409 key taken | admin+ |
-| GET /projects/{id} | — | project | 200; 404 | — |
-| PATCH /projects/{id} | `{status?, description?}` | project | 200; 404 | admin+ |
-| DELETE /projects/{id} | — | `{status: "archived"}` | 200; 404 | admin+ |
-| GET /projects/{id}/permissions | — | grant list | 200 | admin+ |
-| PUT /projects/{id}/permissions/{userId} | `{role}` | grant | 200; 404 | admin+ |
+| `POST /claims/next` | worker | body below | 200 `{"ticket": ticket, "run": run}`, or 204 with no body when nothing is eligible | 409 `agent_inactive` |
+| `POST /tickets/{id}/claim` | worker | `{}` | 201 `{"ticket": ticket, "run": run}` | the guard errors of 4.6 |
+| `GET /runs` | any | filters below; paginated | 200 page of runs from projects the caller can see | |
+| `GET /runs/{id}` | viewer+ | | 200 run with `generations` | |
+| `POST /runs/{id}/heartbeat` | run agent | `{"usage": usage or absent}` | 200 `{"ok": true}` | 409 `run_not_running` |
+| `POST /runs/{id}/usage` | run agent | `{"usage": usage}` | 200 run | |
+| `POST /runs/{id}/complete` | run agent | `{"result_summary": string, "artifacts": array or absent, "usage": usage or absent}` | 200 `{"ticket": ticket, "run": run}` | 409 `run_not_running` |
+| `POST /runs/{id}/fail` | run agent | `{"error": string, "result_summary": string or absent, "usage": usage or absent}` | 200 `{"ticket": ticket, "run": run}` | 409 `run_not_running` |
+| `POST /runs/{id}/release` | run agent, member+ | `{"reason": string or absent, "usage": usage or absent}` | 200 `{"ticket": ticket, "run": run}` | 409 `run_not_running` |
+| `POST /runs/{id}/verify` | admin+ | `{}` | 200 run | |
 
-### 4.2 Tickets
+`POST /claims/next` body. All fields are optional; `{}` is valid.
 
-| endpoint | request | response | status | role |
-|---|---|---|---|---|
-| GET /projects/{id}/tickets | `?status=&assignee=&label=&priority=&type=` | ticket list (number, title, status, priority, assignee, labels) | 200 | — |
-| POST /projects/{id}/tickets | `{title, description, acceptance_criteria?, priority?, type?, parent_id?, due_at?, estimate?, labels?, depends_on?, metadata?}` | ticket with number | 201; 404 | member+ |
-| GET /tickets/{id} | — | ticket + runs + check_results + verdicts + comments + events | 200; 404 | — |
-| PATCH /tickets/{id} | any of: title, description, acceptance_criteria, priority, labels, type, parent_id, due_at, estimate, depends_on, metadata, assignee_agent_id | ticket | 200; 404 | member+ |
-| DELETE /tickets/{id} | — | `{deleted: true}` | 200; 404 | admin+ |
-| POST /tickets/{id}/comments | `{body}` | comment | 201; 404 | — |
-| GET /tickets/{id}/events | — | event list, created_at order | 200 | — |
-
-### 4.3 Dispatch endpoints (D1)
-
-| endpoint | request | response | status | role |
-|---|---|---|---|---|
-| POST /tickets/{id}/claim | `{agent_id}` | `{ticket, run}` | 201; 404; 409 already claimed; 422 ticket not open | agent token of that agent |
-| POST /runs/{id}/heartbeat | `{}` | `{ok: true}` | 200; 404; 409 run not running | agent token of the run's agent |
-| POST /runs/{id}/complete | run payload, 7.2 | `{run, ticket}` | 200; 404; 409 run not running | agent token of the run's agent |
-| POST /runs/{id}/fail | `{error}` | `{run, ticket}` | 200; 404; 409 | agent token of the run's agent |
-| POST /tickets/{id}/block | `{reason}` | ticket | 200; 404; 409 not in_progress | agent token or member+ |
-| POST /tickets/{id}/unblock | `{}` | ticket | 200; 404; 409 not blocked | agent token or member+ |
-| POST /tickets/{id}/reopen | `{}` | ticket | 200; 404; 409 not done/failed | member+ |
-
-`complete` stores the payload, computes cost (7.1), marks the run
-succeeded, then applies the done rule (3.1): done when satisfied, otherwise
-the ticket moves to `in_review`.
-
-### 4.4 Agents and endpoints
-
-| endpoint | request | response | status | role |
-|---|---|---|---|---|
-| GET /agents | — | agent list | 200 | — |
-| POST /agents | `{name, endpoint_id, parameters, tools?}` | agent with parameters_hash | 201; 409 name taken | admin+ |
-| GET /agents/{id} | — | agent | 200; 404 | — |
-| PATCH /agents/{id} | any of: endpoint_id, parameters, tools, is_active | agent | 200; 404 | admin+ |
-| DELETE /agents/{id} | — | `{deleted: true}` | 200; 404; 409 has open claims | admin+ |
-| GET /endpoints | — | endpoint list | 200 | — |
-| POST /endpoints | `{name, kind, base_url?, provider_api?, pricing}` | endpoint | 201; 409 | admin+ |
-| GET /endpoints/{id} | — | endpoint | 200; 404 | — |
-| PATCH /endpoints/{id} | any field | endpoint | 200; 404 | admin+ |
-| DELETE /endpoints/{id} | — | `{deleted: true}` | 200; 404; 409 in use | admin+ |
-
-### 4.5 Checks and verdicts
-
-| endpoint | request | response | status | role |
-|---|---|---|---|---|
-| PUT /tickets/{id}/machine-check | `{command, runner}` | ticket | 200; 404 | member+ |
-| POST /check-results | `{run_id, exit_code, output_tail, reported_by}` | check_result | 201; 404; 409 run already has a result | agent token (runner) or member+ (store) |
-| POST /runs/{id}/verdicts | `{verifier_kind, verifier_id, pass, score, notes?}` | verdict | 201; 404; 409 verifier is the run's agent (D6) | verifier's token or member+ |
-
-### 4.6 Reports
-
-| endpoint | request | response | status | role |
-|---|---|---|---|---|
-| GET /reports/cost | `?group_by=&from=&to=&project=&agent=` | report rows, 8.1 | 200 | — |
-| GET /projects/{id}/costs | `?from=&to=` | project totals | 200; 404 | — |
-| GET /agents/{id}/costs | `?from=&to=` | agent totals | 200; 404 | — |
-
-### 4.7 Users and auth
-
-| endpoint | request | response | status | role |
-|---|---|---|---|---|
-| GET /users | — | user list (no hashes) | 200 | admin+ |
-| POST /users | `{email, display_name, password, role}` | user (no hash) | 201; 409 email taken | admin+ |
-| PATCH /users/{id} | any of: display_name, role, is_active, password | user | 200; 404 | admin+ or self (role/is_active: admin+ only) |
-| POST /auth/login | `{email, password}` | `{token, user}` | 200; 401 | — |
-| POST /auth/logout | — | `{ok: true}` | 200 | — |
-| POST /auth/token | `{principal_kind, principal_id}` | `{token}` shown once | 201; 404 | admin+ |
-## 5. MCP Tools
-
-The MCP server exposes the same operations as tools so agents can work
-tickets without REST boilerplate. Each tool's arguments are the REST
-request fields of the endpoint it maps to, plus the path parameters.
-Responses are the REST response bodies.
-
-| tool | arguments | maps to |
+| field | type | effect |
 |---|---|---|
-| list_projects | status? | GET /projects |
-| create_project | key, name, description? | POST /projects |
-| list_tickets | project_id, status?, assignee?, label?, priority?, type? | GET /projects/{id}/tickets |
-| get_ticket | ticket_id | GET /tickets/{id} |
-| create_ticket | project_id, title, description, acceptance_criteria?, priority?, type?, parent_id?, due_at?, estimate?, labels?, depends_on?, metadata? | POST /projects/{id}/tickets |
-| update_ticket | ticket_id, (any of the PATCH fields) | PATCH /tickets/{id} |
-| add_comment | ticket_id, body | POST /tickets/{id}/comments |
-| claim_ticket | ticket_id, agent_id | POST /tickets/{id}/claim |
-| run_heartbeat | run_id | POST /runs/{id}/heartbeat |
-| complete_run | run_id, (the 7.2 payload) | POST /runs/{id}/complete |
-| fail_run | run_id, error | POST /runs/{id}/fail |
-| block_ticket | ticket_id, reason | POST /tickets/{id}/block |
-| unblock_ticket | ticket_id | POST /tickets/{id}/unblock |
-| reopen_ticket | ticket_id | POST /tickets/{id}/reopen |
-| set_machine_check | ticket_id, command, runner | PUT /tickets/{id}/machine-check |
-| record_check_result | run_id, exit_code, output_tail, reported_by | POST /check-results |
-| record_verdict | run_id, verifier_kind, verifier_id, pass, score, notes? | POST /runs/{id}/verdicts |
-| get_cost_report | group_by, from?, to?, project?, agent? | GET /reports/cost |
+| `project_id` | project id or key | only tickets of that project |
+| `type` | string | only tickets of that type |
+| `min_tier_at_least` | integer 1 to 4 | only tickets whose `min_tier` is at least this; lets a high-tier agent take only escalated work |
 
-The MCP server authenticates each session with the calling agent's own
-credential (D4), so every record carries the acting agent. A tool call
-made with a user session acts as that user.
-## 6. Web UI Views
+Run list filters. All are optional and combine with AND.
 
-D9's web UI: a ticket board plus cost-performance dashboards. Each view
-states what it loads and what it offers.
+| parameter | value | matches |
+|---|---|---|
+| `ticket_id` | ticket id or ref | runs of that ticket |
+| `project_id` | project id or key | runs of tickets in that project |
+| `agent_id` | agent id, or the word `me` for the calling agent | runs of that agent |
+| `state` | one run state | equal `state` |
+| `verification_state` | one verification state | equal `verification_state` |
+| `mismatch` | `true` or `false` | equal `mismatch` |
+| `awaiting` | `check` or `verdict` | runs waiting for that signal, defined below |
 
-- **Board** — loads `GET /projects/{id}/tickets` (all statuses). Tickets
-  render as columns by status, including the `in_review` column. Cards
-  show number, title, priority, assignee, labels. Filters: assignee, label,
-  priority, type. Actions: open a ticket, create a ticket, drag between
-  open/in_progress/blocked (the drag calls the matching 4.3 endpoint).
-- **Ticket detail** — loads `GET /tickets/{id}`: description, acceptance
-  criteria, runs in order (model used, parameters, tokens, cost, latency,
-  rounds, state, mismatch flag), check results, verdicts, comments, and the
-  event history (2.9). Actions: edit fields, claim/complete/fail/block/
-  unblock/reopen, add a comment, record a verdict, set or run the machine
-  check.
-- **Agents** — loads `GET /agents` plus `GET /agents/{id}/costs` (30-day
-  rolling). Actions: create, edit, activate/deactivate.
-- **Endpoints** — loads `GET /endpoints`. Actions: create, edit pricing
-  (7.1), activate/deactivate.
-- **Cost dashboards** — loads `GET /reports/cost` for the chosen grouping
-  (8.1) and date range. The one view for both dashboards and reports (D3):
-  pick a grouping, a range, and optional project/agent filters; the view
-  renders cost, cost per completed ticket, cost per 1M tokens, p50/p95
-  latency, pass rate and token volume per group as tables with a bar chart
-  for cost.
-- **Projects** — loads `GET /projects` and project detail including the
-  permission table. Actions: create, archive, edit, manage grants.
-- **Users and roles** — loads `GET /users` (admin). Actions: create, edit
-  role, deactivate, issue an API token (the token is shown once).
-## 7. Cost Computation
+`awaiting=check`: the run's state is `completed`, its `result` is null, it is
+the claimant run of an `in_review` ticket, it has a machine check command,
+and it has no check result.
 
-### 7.1 Pricing config and formulas
+`awaiting=verdict`: the run's state is `completed`, its `result` is null, it
+is the claimant run of an `in_review` ticket, `requires_verdict` is true, it
+has no verdict, and either it has no machine check command or its check
+result passed. A verifier therefore never spends tokens on a run whose
+cheaper machine check is still open.
 
-model_endpoints.pricing is JSON, shaped by kind (D7, D8):
+Behaviour:
 
-Cloud endpoint:
-```json
-{ "input_per_mtok": 0.50, "output_per_mtok": 1.50, "cache_read_per_mtok": 0.05 }
+- The `usage` object is defined in 8.1. Wherever it is accepted it is merged into the run before anything else happens.
+- `heartbeat` sets `last_heartbeat_at` and merges `usage`. It appends no event.
+- `usage` is accepted in every run state, so a harness can deliver its numbers after a timeout, a cancel, or a completion made through MCP. On a run that is not `running` it then runs the verification roll-up again (8.5).
+- `complete` and `fail` follow 4.2 and 4.4.
+- `release` by a person is the way to free a ticket from a harness that is known to be stuck, without waiting for the timeout.
+- `verify` sets every `failed` generation of the run back to `pending` with `attempts = 0` and `next_attempt_at` now, then runs the roll-up (8.5).
+- A client that repeats `complete`, `fail` or `release` after a lost response gets 409 `run_not_running`. When `details.state` is the state the client intended, the first call succeeded.
+
+### 5.6 Signals: check results and verdicts
+
+| endpoint | who | request | success | specific errors |
+|---|---|---|---|---|
+| `POST /runs/{id}/check-result` | runner, member+ | `{"exit_code": integer, "output_tail": string or absent}` | 201 `{"check_result": check result, "ticket": ticket, "run": run}` | 403 `self_verification`; 409 `not_in_review`, `check_not_defined`, `check_exists` |
+| `POST /runs/{id}/verdict` | verifier, member+ | `{"passed": boolean, "score": number, "notes": string or absent}` | 201 `{"verdict": verdict, "ticket": ticket, "run": run}` | 403 `self_verification`; 409 `not_in_review`, `verdict_exists` |
+
+- The runner or verifier is the authenticated principal. No request field names it (D13).
+- The store sets `check_results.passed` from `exit_code` (3.11).
+- The runner executes `runs.machine_check_command`, the copy on the run, not the ticket's current value (D15).
+- Acceptance rules and the resulting ticket status follow 4.4. The response carries the ticket and run after the done rule ran.
+
+### 5.7 Agents, endpoints and prices
+
+| endpoint | who | request | success | specific errors |
+|---|---|---|---|---|
+| `GET /agents` | any | `?role=&is_active=`; paginated | 200 page of agents | |
+| `POST /agents` | global admin+ | body below | 201 agent | 409 `name_taken` |
+| `GET /agents/{id}` | any | | 200 agent | |
+| `PATCH /agents/{id}` | global admin+ | any body field below except `name` and `role` | 200 agent | |
+| `GET /endpoints` | any | paginated | 200 page of endpoints | |
+| `POST /endpoints` | global admin+ | body below | 201 endpoint | 409 `name_taken` |
+| `GET /endpoints/{id}` | any | | 200 endpoint | |
+| `PATCH /endpoints/{id}` | global admin+ | any body field below except `name` and `kind` | 200 endpoint | |
+| `GET /endpoints/{id}/prices` | any | | 200 `{"items": [price]}`, all rows, ordered by `model` | |
+| `PUT /endpoints/{id}/prices` | global admin+ | price body below | 200 price | |
+| `DELETE /endpoints/{id}/prices/{price_id}` | global admin+ | | 200 `{"deleted": true}` | |
+
+Agents and endpoints are never deleted; set `is_active` to false instead.
+`{id}` for an agent or endpoint accepts the id or the name.
+
+Agent body:
+
+| field | type | create | rule |
+|---|---|---|---|
+| `name` | string | required | 2.10 |
+| `role` | string | optional, default `worker` | 2.9 |
+| `endpoint_id` | string or null | required when `role` is `worker` | an existing endpoint |
+| `model` | string or null | required when `role` is `worker` | the model the agent asks for |
+| `parameters` | object | optional, default `{}` | 2.10; stored normalized, hashed per 3.14 |
+| `tools` | array of strings | optional, default empty | 2.10 |
+| `tier` | integer | optional, default 2 | D14 |
+| `is_active` | boolean | optional, default true | |
+
+Endpoint body:
+
+| field | type | create | rule |
+|---|---|---|---|
+| `name` | string | required | 2.10 |
+| `kind` | string | required | `cloud` or `local` |
+| `base_url` | string or null | optional | |
+| `provider_api` | string | optional, default `none` | must be `none` when `kind` is `local` |
+| `per_gpu_hour_usd` | number or null | required when `kind` is `local` | 0 or greater (D8) |
+| `gpu_count` | integer | optional, default 1 | 1 or greater |
+| `is_active` | boolean | optional, default true | |
+
+Price body: `model` (string, required), `input_per_mtok` (number, required),
+`output_per_mtok` (number, required), `cache_read_per_mtok` (number, optional,
+default 0). All three rates are 0 or greater. `PUT` inserts the price for
+that endpoint and model, or replaces the rates when the pair already exists.
+Price changes never alter the stored cost of finished runs.
+
+### 5.8 Reports
+
+| endpoint | who | request | success |
+|---|---|---|---|
+| `GET /reports/cost` | any | query parameters of 9.1 | 200 report object of 9.3 |
+
+A user's report covers only the projects that user can see. An agent's
+report covers all projects.
+
+### 5.9 Events
+
+| endpoint | who | request | success |
+|---|---|---|---|
+| `GET /events` | any | `?after=&project_id=&limit=` | 200 `{"items": [event], "next_after": integer}` |
+
+This is the feed that replaces a message broker (D18).
+
+- `after` is an integer, default 0, or the word `latest`. With an integer, the response holds events with `seq` greater than `after`, in ascending `seq` order, at most `limit` of them (default 50, maximum 200).
+- `next_after` is the `seq` of the last event returned, or the request's `after` when no event was returned. A client stores it and sends it as `after` next time.
+- With `after=latest` the response has no items and `next_after` is the highest `seq` in the table, or 0 when the table is empty. A client that does not want history starts this way.
+- `project_id` narrows the feed to one project. A user receives only events of projects that user can see.
+- The guarantee of 3.12 means a client never misses an event by polling this way.
+
+### 5.10 Auth, tokens and users
+
+| endpoint | who | request | success | specific errors |
+|---|---|---|---|---|
+| `POST /auth/login` | public | `{"email": string, "password": string}` | 200 `{"token": string, "expires_at": timestamp, "user": user}` | 401 `invalid_credentials` |
+| `POST /auth/logout` | any | `{}` | 200 `{"ok": true}` | |
+| `GET /auth/me` | any | | 200 `{"principal": string, "user": user or null, "agent": agent or null}` | |
+| `GET /auth/tokens` | any | `?principal=`; paginated | 200 page of tokens | |
+| `POST /auth/tokens` | any user | `{"principal": string or absent, "name": string, "expires_at": timestamp or absent}` | 201 `{"token": string, "record": token}` | |
+| `DELETE /auth/tokens/{id}` | any user | | 200 `{"revoked": true}` | |
+| `GET /users` | global admin+ | paginated | 200 page of users | |
+| `POST /users` | global admin+ | `{"email", "display_name", "password", "role"}`, all required | 201 user | 409 `email_taken` |
+| `GET /users/{id}` | global admin+, self | | 200 user | |
+| `PATCH /users/{id}` | global admin+, self | any of `display_name`, `password`, `current_password`, `role`, `is_active` | 200 user | 409 `last_owner` |
+
+- `login` creates a token of kind `session` (11.2). `logout` revokes the token that made the request.
+- `GET /auth/me` is how a harness learns its own agent id, role and tier.
+- The token string appears only in the responses of `login` and `POST /auth/tokens`. It cannot be read again.
+- The rules for who may create, list and revoke which tokens, and who may change which user, are in 11.5.
+
+### 5.11 Health
+
+These two are outside `/api/v1` and need no token.
+
+| endpoint | success | failure |
+|---|---|---|
+| `GET /healthz` | 200 `{"status": "ok"}` whenever the process is running | none |
+| `GET /readyz` | 200 `{"status": "ready"}` when a `SELECT 1` succeeds and every migration is applied | 503 `not_ready` |
+## 6. MCP Tools
+
+The MCP endpoint lets a model read and act on tickets through tool calls
+(D9). It is a second door onto the same service functions the REST API uses:
+a tool never contains a rule of its own.
+
+### 6.1 Server
+
+The MCP server runs inside the main process, mounted at `/mcp/`, using the
+Streamable HTTP transport in stateless mode. Clients must use the URL with
+the trailing slash; `/mcp` answers with a redirect to it.
+
+The official SDK renamed its server class in version 2. The class is
+`MCPServer`, imported from `mcp.server`. The module `mcp.server.fastmcp` and
+the name `FastMCP` do not exist in the pinned version (13.1); code that
+imports them fails at start-up.
+
+Reference code, file `clockwork/mcp_server.py`. Every SDK call in it was run
+against the pinned SDK version. Service functions take the store and the
+principal as their first two arguments (13.3).
+
+```python
+from contextlib import asynccontextmanager
+
+from mcp.server import MCPServer
+from mcp.server.mcpserver import Context
+from mcp.server.mcpserver.exceptions import ToolError
+from mcp.server.transport_security import TransportSecuritySettings
+
+from clockwork import auth, runtime
+from clockwork.errors import ApiError
+from clockwork.services import tickets as ticket_service
+
+mcp = MCPServer("clockwork")
+
+
+def call(ctx: Context, fn, *args, **kwargs) -> dict:
+    """Authenticate the tool call, run one service function, map ApiError to ToolError."""
+    try:
+        store = runtime.get_store()
+        header = (ctx.headers or {}).get("authorization", "")
+        principal = auth.principal_from_header(store, header)  # raises ApiError
+        return fn(store, principal, *args, **kwargs)
+    except ApiError as err:
+        raise ToolError(f"{err.code}: {err.message}") from err
+
+
+@mcp.tool()
+def add_comment(ticket_id: str, body: str, ctx: Context) -> dict:
+    """Add a comment to a ticket."""
+    return call(ctx, ticket_service.add_comment, ticket_id, body)
+
+
+# ... one function per tool of 6.3, each a single call(...) line ...
+
+
+mcp_app = mcp.streamable_http_app(
+    streamable_http_path="/",
+    stateless_http=True,
+    json_response=True,
+    transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
+)
+
+
+@asynccontextmanager
+async def mcp_lifespan():
+    """Entered by the FastAPI lifespan in clockwork/main.py; a mounted app's own lifespan never runs."""
+    async with mcp.session_manager.run():
+        yield
 ```
-cost = (tokens_input / 1e6) * input_per_mtok
-     + (tokens_output / 1e6) * output_per_mtok
-     + (tokens_cache_read / 1e6) * cache_read_per_mtok
 
-tokens_input counts non-cached input only, so cache reads are
-billed once, at their own rate.
+In `clockwork/main.py` the FastAPI lifespan enters `mcp_lifespan()` and the
+app mounts the MCP app with `app.mount("/mcp", mcp_app)`.
 
-Local endpoint:
-```json
-{ "per_gpu_hour_usd": 0.35, "gpu_count": 1 }
+Rules:
+
+- Tool functions are plain `def` functions. The SDK runs them in a worker thread, so they may call the synchronous service layer directly.
+- The `ctx: Context` parameter is injected by the SDK and is not part of the tool's arguments.
+- `mcp.session_manager` exists only after `streamable_http_app()` has been called, so the order in the reference code matters.
+- DNS-rebinding protection is switched off because every tool call must carry a bearer token; host filtering belongs to the reverse proxy in front of the service.
+
+### 6.2 Authentication and errors
+
+- Every tool call carries `Authorization: Bearer <token>` as an HTTP header, the same token the REST API takes (11.2). Each call is authenticated on its own; there is no MCP session state.
+- A tool acts as the token's principal and is subject to exactly the permissions of 11.4. A tool the principal may not use returns the `forbidden` error; tools are not hidden per role.
+- A tool that succeeds returns the same JSON object as its REST endpoint.
+- A tool that fails raises `ToolError` with the text `<code>: <message>`, using the codes of 2.7, for example `ticket_not_open: Ticket PRJ-007 is in_review.` The client receives a result marked as an error.
+- Argument validation failures use the code `validation_failed`.
+
+### 6.3 Tools
+
+The tool name, argument names and docstring are exactly as written here. The
+docstring is what the calling model reads. Arguments marked optional default
+to `None` and are then left out of the service call.
+
+| tool | arguments | REST equivalent | docstring |
+|---|---|---|---|
+| `whoami` | none | `GET /auth/me` | Return who you are: your principal, role and tier. |
+| `list_projects` | `status` optional | `GET /projects` | List the projects you can see. |
+| `list_tickets` | `project_id`, `status`, `type`, `priority`, `label`, `ready`, `limit`, `cursor`, all optional | `GET /tickets` | List tickets, newest first. Use ready=true to see only tickets that can be claimed. |
+| `get_ticket` | `ticket_id` | `GET /tickets/{id}` | Get one ticket with its acceptance criteria and every earlier run, check result and verdict. |
+| `create_ticket` | `project_id`, `title`, `acceptance_criteria`; optional `description`, `type`, `priority`, `parent_id`, `labels`, `depends_on`, `machine_check_command` | `POST /projects/{id}/tickets` | Create a new ticket, for example a follow-up or a sub-task. State how success is judged in acceptance_criteria. |
+| `add_comment` | `ticket_id`, `body` | `POST /tickets/{id}/comments` | Add a comment to a ticket. |
+| `claim_next` | `project_id`, `type`, `min_tier_at_least`, all optional | `POST /claims/next` | Claim the most urgent ticket you are allowed to work. Returns the ticket and your run, or nulls when there is nothing to do. |
+| `claim_ticket` | `ticket_id` | `POST /tickets/{id}/claim` | Claim one specific open ticket. |
+| `complete_run` | `run_id`, `result_summary`; optional `artifacts` | `POST /runs/{id}/complete` | Report that your work on the run is finished. Describe what you did and where the result is. An independent check decides whether it passes. |
+| `fail_run` | `run_id`, `error`; optional `result_summary` | `POST /runs/{id}/fail` | Report that you could not do the work, and why. |
+| `release_run` | `run_id`; optional `reason` | `POST /runs/{id}/release` | Give the ticket back without a result, for example when a tool or service is unavailable. |
+| `block_ticket` | `ticket_id`, `reason` | `POST /tickets/{id}/block` | Stop work on your ticket because it needs a person or another ticket first. Say exactly what is needed. |
+| `list_runs` | `ticket_id`, `agent_id`, `state`, `awaiting`, `limit`, `cursor`, all optional | `GET /runs` | List runs. Use awaiting=verdict or awaiting=check to find runs waiting for you. |
+| `get_run` | `run_id` | `GET /runs/{id}` | Get one run with its result summary, artifacts, usage and signals. |
+| `record_check_result` | `run_id`, `exit_code`; optional `output_tail` | `POST /runs/{id}/check-result` | Record the exit code of the machine check you executed for a run. |
+| `record_verdict` | `run_id`, `passed`, `score`; optional `notes` | `POST /runs/{id}/verdict` | Record your independent verdict on a run: whether it meets the ticket's acceptance criteria, and a score from 0 to 100. |
+| `get_cost_report` | `group_by`; optional `date_from`, `date_to`, `project_id` | `GET /reports/cost` | Get cost and quality figures grouped by the dimensions in group_by, for example "model". |
+| `list_events` | `after`, `project_id`, `limit`, all optional | `GET /events` | List what changed since event number `after`. |
+
+- `claim_next` returns `{"ticket": null, "run": null}` where the REST endpoint returns 204.
+- `date_from` and `date_to` map to the REST parameters `from` and `to`.
+
+### 6.4 What MCP deliberately leaves out
+
+There is no heartbeat tool and no usage tool, and `complete_run`, `fail_run`
+and `release_run` take no usage argument. A model does not know its own token
+counts, cost, latency or generation ids, and it cannot send a heartbeat
+while it is generating. Those belong to the harness, which uses the REST
+endpoints of 5.5 (section 12). Token, user, agent, endpoint, price and
+permission management are also REST-only.
+## 7. Web UI Views
+
+The web UI lets a person see what is going on and manage tickets (D9). It
+has ticket views and cost-performance dashboards. People do not work tickets
+through it: there is no claim, complete, fail, heartbeat or usage control
+anywhere in the UI.
+
+### 7.1 Rules
+
+- Pages are rendered on the server with Jinja2 templates in `clockwork/ui/templates/`. There is no JavaScript build step and no single-page app (D17).
+- UI routes live under `/ui` and call the same service functions as the REST API (13.3). They never call the REST API over HTTP.
+- Every state-changing control is an HTML `<form method="post">`. The handler calls one service function and answers with a 303 redirect back to the page the form was on.
+- When the service raises an `ApiError`, the handler redirects to the same page with `?error=` set to the error message. The base template shows that text in a banner.
+- htmx is used for one thing only: refreshing a page fragment on a timer (7.5). The file `clockwork/ui/static/htmx.min.js` is vendored; the page loads no script from another host.
+- One hand-written stylesheet, `clockwork/ui/static/app.css`. No CSS framework.
+- Authentication is the session cookie of 11.2. A request without a valid session is redirected to `/ui/login`.
+- A control the current user's role does not allow is not rendered. The service layer enforces the permission regardless (11.4).
+- Timestamps are shown in UTC as `YYYY-MM-DD HH:MM`. Money is shown as dollars with 4 decimal places. A ticket is always shown by its ref.
+
+The vendored htmx file:
+
 ```
-cost = (inference_time_s / 3600) * per_gpu_hour_usd * gpu_count
-
-D8's shadow price, stored alongside for local runs so local and cloud runs
-compare on the same axis:
+version: 2.0.11
+source:  https://cdn.jsdelivr.net/npm/htmx.org@2.0.11/dist/htmx.min.js
+sha384:  2OatzQy1H+Zd/IIrjr1TcuDGqLXeHhbooAyJY1KdQMKnr4LZ22k31GBLdYKHmVjg
 ```
-throughput_tps = (tokens_input + tokens_output) / inference_time_s
-shadow_cost_per_mtok = cost / ((tokens_input + tokens_output) / 1e6)
+
+### 7.2 Pages
+
+Every page extends `base.html`, which renders the navigation bar (Activity,
+Tickets, Costs, Agents, Endpoints, Projects, Users, Tokens, Log out), the
+error banner and the page body. "Users" is shown to global admins and owners
+only.
+
+| route | template | who | shows |
+|---|---|---|---|
+| `GET /ui/login` | `login.html` | public | email and password form |
+| `GET /ui/` | none | any user | redirect to `/ui/activity` |
+| `GET /ui/activity` | `activity.html` | any user | what is happening now (7.3) |
+| `GET /ui/tickets` | `tickets.html` | any user | filterable ticket list, table or board layout (7.3) |
+| `GET /ui/tickets/new` | `ticket_form.html` | member+ in the chosen project | form with every field of the ticket body in 5.4 |
+| `GET /ui/tickets/{ref}` | `ticket_detail.html` | viewer+ | one ticket with its full history (7.3) |
+| `GET /ui/tickets/{ref}/edit` | `ticket_form.html` | member+ | the same form, pre-filled |
+| `GET /ui/costs` | `costs.html` | any user | cost-performance dashboard (7.3) |
+| `GET /ui/agents` | `agents.html` | any user | agent table: name, role, tier, endpoint, model, active, 30-day cost, 30-day pass rate |
+| `GET /ui/agents/{name}` | `agent_detail.html` | any user; forms for global admin+ | agent fields, edit form, its tokens with create and revoke |
+| `GET /ui/endpoints` | `endpoints.html` | any user | endpoint table: name, kind, provider api, GPU rate, active |
+| `GET /ui/endpoints/{name}` | `endpoint_detail.html` | any user; forms for global admin+ | endpoint fields, edit form, price table with add and delete |
+| `GET /ui/projects` | `projects.html` | any user | visible projects: key, name, status, open and in-progress counts |
+| `GET /ui/projects/{key}` | `project_detail.html` | viewer+; forms for admin+ | project fields, policy defaults, edit form, permission table with add, change and remove |
+| `GET /ui/users` | `users.html` | global admin+ | user table with create form, role select, activate and deactivate |
+| `GET /ui/tokens` | `tokens.html` | any user | the user's own API tokens with create and revoke |
+
+A newly created token is shown once, on the page returned by the create
+form, with the text "Copy this token now. It cannot be shown again."
+
+### 7.3 The main views
+
+**Activity** answers "what is going on right now". Four blocks, top to bottom:
+
+| block | rows | columns |
+|---|---|---|
+| Running | every run in state `running` in visible projects, oldest first | ticket ref and title, agent, model, started, seconds since last heartbeat, tokens so far, cost so far |
+| Waiting for review | every `in_review` ticket | ref, title, waiting on (`check`, `verdict`, or both), since |
+| Needs attention | every `needs_human` and `blocked` ticket | ref, title, status, reason (`blocked_reason`, or the last event), since |
+| Recent events | the 50 newest events | time, ticket ref, kind, actor, one-line summary of `detail` |
+
+A heartbeat age above 60 seconds is highlighted.
+
+**Tickets** is a filterable list. Filters (a GET form): project, status,
+type, priority, label, assignee, ready. Two layouts over the same data,
+chosen with `?layout=`:
+
+- `table` (default): one row per ticket with ref, title, type, status, priority, tier (`min_tier`), attempts (`attempt_count` of `max_attempts`), assignee, labels, updated. 50 rows per page with a "next page" link carrying the cursor.
+- `board`: one column per ticket status in the order of 2.9, each listing its tickets as cards with ref, title, priority and assignee. The board is read-only; cards cannot be dragged (D9). It shows at most 200 tickets and says so when more exist.
+
+**Ticket detail** shows, top to bottom:
+
+1. header: ref, title, status, type, priority, tier, attempts, timeouts, assignee, labels, parent, dependencies with their statuses, due date;
+2. description and acceptance criteria;
+3. machine check command and whether a verdict is required;
+4. runs, oldest first, one panel each: agent, state, result, model used, parameters, tokens (input, output, cache read), cost with its source (verified, reported or computed), mismatch flag and reasons, verification state, latency, rounds, result summary, artifacts as links, error, check result (exit code, passed, output tail), verdict (passed, score, notes, verifier);
+5. comments, oldest first, with an "add comment" form;
+6. event history, newest first.
+
+Action forms on this page, each shown only in the statuses where 4.2 allows
+the action, and only to member+:
+
+| form | fields | service call |
+|---|---|---|
+| Edit | link to the edit page | ticket update |
+| Block | reason | block |
+| Unblock | none | unblock |
+| Cancel | none | cancel |
+| Reopen | none | reopen |
+| Release run | reason | release, on the running run |
+| Record verdict | passed (yes or no), score, notes | verdict, on the claimant run while `in_review` |
+| Record check result | exit code, output tail | check result, on the claimant run while `in_review` and a check is defined |
+| Add comment | body | comment |
+
+**Costs** is the dashboard for D10. A GET form picks: group by (one to three
+of the dimensions in 9.1), date range (default the last 30 days), and the
+optional filters of 9.1. The page calls the report service once and shows:
+
+- a table with one row per group and one column per metric of 9.2;
+- a horizontal bar per row for `cost_usd`, drawn as a `<div>` whose CSS width is the row's cost divided by the largest cost, as a percentage;
+- the totals row from the report.
+
+Seven preset links sit above the form, one per question in 9.4.
+
+### 7.4 Form routes
+
+Every form posts to a route under `/ui` that mirrors the REST action, for
+example `POST /ui/tickets/{ref}/block`. The handler:
+
+1. reads the form fields and builds the same arguments the REST handler builds;
+2. calls the service function with the session's principal;
+3. redirects with status 303 to the page named in the form's hidden `next` field, which must start with `/ui/`; otherwise to `/ui/activity`.
+
+`POST /ui/login` checks the credentials, creates a session token, sets the
+cookie (11.2) and redirects to `/ui/activity`. On failure it re-renders the
+login page with the message "Wrong email or password." `POST /ui/logout`
+revokes the session token, clears the cookie and redirects to `/ui/login`.
+
+### 7.5 Refresh
+
+Three fragments refresh themselves, so a person watching sees agents move
+without reloading:
+
+| page | fragment route | refreshed element | interval |
+|---|---|---|---|
+| Activity | `GET /ui/fragments/activity` | the four blocks | 10 seconds |
+| Tickets | `GET /ui/fragments/tickets` with the page's query string | the table or board | 30 seconds |
+| Ticket detail | `GET /ui/fragments/tickets/{ref}` | header, runs and events; not the forms | 10 seconds |
+
+Reference markup for a refreshing element:
+
+```html
+<div id="activity" hx-get="/ui/fragments/activity" hx-trigger="every 10s" hx-swap="innerHTML">
+  {% include "fragments/activity.html" %}
+</div>
 ```
-That is, the shadow price is the run's cost spread over the tokens the
-run actually moved, measured over the run's inference time.
 
-The reported cost (from the agent) is kept; for cloud runs the store then
-fetches the provider's generation record (D7) and stores the verified cost
-too, flagging any mismatch. For local runs there is no provider record:
-verification_state is `not_applicable`, the cost is derived from measured
-inference time, and cost_verified_usd is left null.
+Each fragment route renders the same partial template the full page
+includes, so a fragment and its first render can never differ. Forms sit
+outside refreshed elements, so typing is never interrupted.
+## 8. Cost Computation
 
-**Which cost the reports use:** verified when verification_state is
-verified, otherwise reported. Mismatched runs are counted per group.
+Run data is reported and verified (D7): the harness reports what a run used,
+the store computes what it can, and for OpenRouter endpoints the store
+fetches the provider's own records. All three figures are kept.
 
-### 7.2 Reported run payloads
+### 8.1 Usage reports
 
-`POST /runs/{id}/complete` accepts one of two shapes, by endpoint kind.
+A usage object describes what a run has consumed so far. It is accepted by
+`heartbeat`, `usage`, `complete`, `fail`, `release` and `block` (5.4, 5.5), so
+usage reaches the store for every kind of ending, including failed and
+blocked attempts (D10).
 
-Cloud:
 ```json
 {
-  "model_requested": "auto",
-  "model_used": "qwen3.8-27b-uncensored",
+  "model_requested": "openrouter/auto",
+  "model_used": "vendor/model-x",
   "parameters": { "temperature": 0.8, "top_k": 40, "min_p": 0.05 },
   "tokens": { "input": 12500, "output": 3200, "cache_read": 8000 },
-  "latency_ms": 2750,
+  "latency_ms": 184000,
+  "inference_time_s": null,
   "rounds": 4,
-  "provider_generation_id": "gen_01J9ZK...",
   "cost_reported_usd": 0.01145,
-  "success_claimed": true
+  "generation_ids": ["gen-aaa", "gen-bbb", "gen-ccc", "gen-ddd"]
 }
 ```
 
-Local:
+Every field is optional. Unknown fields are rejected.
+
+| field | type | stored in | rule |
+|---|---|---|---|
+| `model_requested` | string | `model_requested` | the model name the harness sent to the endpoint |
+| `model_used` | string | `model_used_reported` | the `model` string in the endpoint's response, unchanged |
+| `parameters` | object | `parameters`, `parameters_hash` | every sampling parameter sent (D5); normalized and hashed per 3.14 |
+| `tokens.input` | integer | `tokens_input` | input tokens that were not read from cache |
+| `tokens.output` | integer | `tokens_output` | output tokens, including reasoning tokens |
+| `tokens.cache_read` | integer | `tokens_cache_read` | input tokens read from cache; 0 when the endpoint does not say |
+| `latency_ms` | integer | `latency_ms` | wall-clock time of the run so far |
+| `inference_time_s` | number | `inference_time_s` | time the model server spent on this run's calls; required for cost on a local endpoint (D8) |
+| `rounds` | integer | `rounds` | number of model calls so far |
+| `cost_reported_usd` | number | `cost_reported_usd` | cost as stated by the endpoint's responses, summed |
+| `generation_ids` | array of strings, at most 500 | rows of `run_generations` | one id per model call, as returned by the provider |
+
+Merge rules, applied in one transaction with the ticket and run locked (4.9):
+
+1. All numbers are totals for the whole run so far, never increments. Each field that is present replaces the stored value. A field that is absent leaves the stored value alone. `tokens` members are handled one by one.
+2. Each id in `generation_ids` that the run does not have yet is inserted into `run_generations` with `state = 'pending'`, `attempts = 0` and `next_attempt_at` now. Ids already present are ignored. Ids are never removed.
+3. `parameters_hash` is recomputed when `parameters` changed.
+4. The cost columns are recomputed with `compute_costs` (8.2).
+
+How a harness fills the token fields:
+
+| endpoint response style | `tokens.input` | `tokens.cache_read` | `tokens.output` |
+|---|---|---|---|
+| `prompt_tokens` with `prompt_tokens_details.cached_tokens` (OpenRouter and OpenAI style) | `prompt_tokens` minus `cached_tokens` | `cached_tokens` | `completion_tokens` |
+| `input_tokens` with `cache_read_input_tokens` (Anthropic style) | `input_tokens` plus `cache_creation_input_tokens` | `cache_read_input_tokens` | `output_tokens` |
+| local server reporting evaluated and reused prompt tokens | prompt tokens evaluated | prompt tokens reused from cache | generated tokens |
+
+For OpenRouter, `cost_reported_usd` is the sum of `usage.cost` over the
+run's responses, and each response's `id` is a generation id.
+
+### 8.2 Cost computation
+
+Reference code, file `clockwork/services/costs.py`. It is a pure function:
+no database access, no clock.
+
+```python
+def compute_costs(run: dict, endpoint: dict, price: dict | None) -> dict:
+    """Return the cost columns to store on the run.
+
+    run: the run row after the usage merge.
+    endpoint: the row of model_endpoints for run["endpoint_id"].
+    price: the row of model_prices for (endpoint, model), or None.
+    """
+    tokens_in = run["tokens_input"]
+    tokens_out = run["tokens_output"]
+    tokens_cache = run["tokens_cache_read"]
+    computed = throughput = shadow = None
+
+    if endpoint["kind"] == "cloud":
+        if price is not None:
+            computed = (tokens_in / 1e6 * price["input_per_mtok"]
+                        + tokens_out / 1e6 * price["output_per_mtok"]
+                        + tokens_cache / 1e6 * price["cache_read_per_mtok"])
+    else:
+        seconds = run["inference_time_s"]
+        if seconds is not None and seconds > 0:
+            computed = seconds / 3600 * endpoint["per_gpu_hour_usd"] * endpoint["gpu_count"]
+            moved = tokens_in + tokens_out
+            if moved > 0:
+                throughput = round(moved / seconds, 4)
+                shadow = round(computed / (moved / 1e6), 8)
+
+    if computed is not None:
+        computed = round(computed, 8)
+
+    effective = 0.0
+    for candidate in (run["cost_verified_usd"], run["cost_reported_usd"], computed):
+        if candidate is not None:
+            effective = candidate
+            break
+
+    return {
+        "cost_computed_usd": computed,
+        "throughput_tps": throughput,
+        "shadow_cost_per_mtok": shadow,
+        "cost_usd": round(effective, 8),
+        "model_used": (run["model_used_verified"] or run["model_used_reported"]
+                       or run["model_requested"]),
+    }
+```
+
+- The price row is looked up with the run's `endpoint_id` and the model name `model_used_reported`, or `model_requested` when nothing was reported yet. No row means no computed cost for a cloud run.
+- `tokens_input` holds non-cached input only, so cache reads are billed once, at their own rate.
+- Which cost reports use (`cost_usd`): verified when it exists, else reported, else computed, else 0.
+- For a local run the harness reports no cost; `cost_usd` is the computed GPU cost, and `shadow_cost_per_mtok` is the D8 shadow price: the run's cost spread over the tokens the GPU processed. It equals the GPU rate divided by measured throughput.
+- `compute_costs` runs after every usage merge and at the end of every verification roll-up (8.5).
+
+### 8.3 Worked example: cloud run
+
+Endpoint `cloud-a`, kind `cloud`, provider api `openrouter`. Price row for
+model `vendor/model-x`: input $0.50, output $1.50, cache read $0.05 per
+million tokens. The run made four model calls. Final usage: 12,500 input,
+3,200 output, 8,000 cache-read tokens, reported cost $0.01145, four
+generation ids.
+
+```
+cost_computed_usd = 12500/1e6 * 0.50 + 3200/1e6 * 1.50 + 8000/1e6 * 0.05
+                  = 0.00625 + 0.0048 + 0.0004
+                  = 0.01145
+```
+
+The verification job fetches the four generation records (8.5). Their costs
+are $0.00310, $0.00295, $0.00286 and $0.00270, all for model
+`vendor/model-x`.
+
+```
+cost_verified_usd = 0.00310 + 0.00295 + 0.00286 + 0.00270 = 0.01161
+difference        = |0.01145 - 0.01161| / 0.01161 = 0.01378   (1.378%)
+```
+
+1.378% is below the 5% threshold and the model matches, so `mismatch` stays
+false. The run ends with `verification_state = 'verified'`,
+`cost_reported_usd = 0.01145`, `cost_computed_usd = 0.01145`,
+`cost_verified_usd = 0.01161` and `cost_usd = 0.01161`.
+
+### 8.4 Worked example: local run
+
+Endpoint `local-a`, kind `local`, $0.35 per GPU-hour, 1 GPU. Final usage:
+12,500 input and 3,200 output tokens, `inference_time_s` of 90, no reported
+cost.
+
+```
+cost_computed_usd    = 90 / 3600 * 0.35 * 1          = 0.00875
+throughput_tps       = (12500 + 3200) / 90           = 174.4444
+shadow_cost_per_mtok = 0.00875 / (15700 / 1e6)       = 0.55732484
+```
+
+The run ends with `verification_state = 'not_applicable'`,
+`cost_reported_usd` null, `cost_verified_usd` null and `cost_usd = 0.00875`.
+The shadow price of about $0.557 per million tokens sits on the same axis as
+a cloud model's price (D8).
+
+### 8.5 Verification
+
+Verification applies to runs on an endpoint whose `provider_api` is
+`openrouter`. Each generation id is fetched on its own; the run's verified
+figures are the sum.
+
+The provider request:
+
+```
+GET {CLOCKWORK_OPENROUTER_BASE_URL}/generation?id=<provider_generation_id>
+Authorization: Bearer <provider key of the endpoint, 13.4>
+```
+
+The response body has one top-level member, `data`. Mapping:
+
+| `data` field | stored in `run_generations` |
+|---|---|
+| `model` | `model` |
+| `total_cost` | `cost_usd` |
+| `native_tokens_prompt` minus `native_tokens_cached`, not below 0 | `tokens_input` |
+| `native_tokens_cached` (0 when null) | `tokens_cache_read` |
+| `native_tokens_completion` | `tokens_output` |
+
+Outcome of one fetch:
+
+| provider answer | meaning | what happens |
+|---|---|---|
+| 200 | record found | generation becomes `verified` |
+| 404 | record not available yet | retry later |
+| 429, any 5xx, timeout, connection error | temporary failure | retry later |
+| 401, 403, any other 4xx | permanent failure | generation becomes `failed` at once; `error` holds the status |
+
+Retry schedule: at most 5 attempts per generation. After attempt 1 the next
+attempt is due 30 seconds later, then 60, 120 and 300 seconds. A generation
+still without a record after the fifth attempt becomes `failed` with error
+`provider record not found`. The request timeout is 10 seconds.
+
+Reference code for the job, file `clockwork/jobs.py`:
+
+```python
+RETRY_DELAYS = [30, 60, 120, 300]   # seconds after attempts 1..4
+MAX_FETCH_ATTEMPTS = 5
+
+
+def verify_once(store, provider) -> bool:
+    """Process one due generation. Returns False when none is due."""
+    with store.transaction("system") as tx:
+        gen = tx.lease_pending_generation()   # FOR UPDATE SKIP LOCKED
+        if gen is None:
+            return False
+        attempts = gen["attempts"] + 1
+        delay = RETRY_DELAYS[min(attempts, len(RETRY_DELAYS)) - 1]
+        tx.update("run_generations", {"id": gen["id"]},
+                  {"attempts": attempts,
+                   "next_attempt_at": tx.now + timedelta(seconds=delay)})
+        run = tx.get("runs", {"id": gen["run_id"]})
+        endpoint = tx.get("model_endpoints", {"id": run["endpoint_id"]})
+
+    # The HTTP call happens outside any transaction.
+    record, error, retryable = None, None, False
+    try:
+        record = provider.fetch_generation(endpoint, gen["provider_generation_id"])
+    except ProviderError as err:
+        error, retryable = str(err), err.retryable
+
+    with store.transaction("system") as tx:
+        run = tx.get("runs", {"id": gen["run_id"]})
+        ticket = tx.get("tickets", {"id": run["ticket_id"]}, for_update=True)
+        run = tx.get("runs", {"id": gen["run_id"]}, for_update=True)
+        current = tx.get("run_generations", {"id": gen["id"]}, for_update=True)
+        if current["state"] != "pending":
+            return True                      # re-queued or handled elsewhere
+        if record is not None:
+            tx.update("run_generations", {"id": gen["id"]},
+                      {"state": "verified", "model": record.model,
+                       "cost_usd": record.cost_usd,
+                       "tokens_input": record.tokens_input,
+                       "tokens_output": record.tokens_output,
+                       "tokens_cache_read": record.tokens_cache_read,
+                       "error": None, "verified_at": tx.now})
+        elif not retryable or attempts >= MAX_FETCH_ATTEMPTS:
+            message = error if not retryable else "provider record not found"
+            tx.update("run_generations", {"id": gen["id"]},
+                      {"state": "failed", "error": message})
+        rollup_verification(tx, ticket, run)
+    return True
+```
+
+The lease in the first transaction pushes `next_attempt_at` forward before
+the HTTP call, so a crash in the middle only delays the generation; nothing
+is lost and no replica coordination is needed.
+
+The roll-up turns the generations of a run into the run's verification
+columns. It is a function of the current rows, so it can run any number of
+times. Reference code, file `clockwork/services/verification.py`:
+
+```python
+def rollup_verification(tx, ticket: dict, run: dict) -> dict:
+    """Recompute verification columns of a run. Ticket and run must be locked (4.9)."""
+    endpoint = tx.get("model_endpoints", {"id": run["endpoint_id"]})
+    old_state = run["verification_state"]
+    changes = {"verification_error": None, "mismatch": False, "mismatch_reasons": [],
+               "cost_verified_usd": None, "model_used_verified": None, "models_verified": [],
+               "tokens_input_verified": None, "tokens_output_verified": None,
+               "tokens_cache_read_verified": None, "verified_at": None}
+
+    if endpoint["provider_api"] != "openrouter":
+        state = "not_applicable"
+    elif run["state"] == "running":
+        state = "pending"
+    else:
+        gens = tx.find("run_generations", {"run_id": run["id"]})
+        failed = [g for g in gens if g["state"] == "failed"]
+        if not gens:
+            state = "failed"
+            changes["verification_error"] = "no generation ids reported"
+        elif any(g["state"] == "pending" for g in gens):
+            state = "pending"
+        elif failed:
+            state = "failed"
+            changes["verification_error"] = (
+                f"{len(failed)} of {len(gens)} generation records unavailable")
+        else:
+            state = "verified"
+            cost_by_model: dict[str, float] = {}
+            for g in gens:
+                cost_by_model[g["model"]] = cost_by_model.get(g["model"], 0.0) + g["cost_usd"]
+            # the model that cost the most; ties go to the alphabetically first name
+            top_model = sorted(cost_by_model, key=lambda m: (-cost_by_model[m], m))[0]
+            verified_cost = round(sum(g["cost_usd"] for g in gens), 8)
+            changes.update({
+                "cost_verified_usd": verified_cost,
+                "model_used_verified": top_model,
+                "models_verified": sorted(cost_by_model),
+                "tokens_input_verified": sum(g["tokens_input"] for g in gens),
+                "tokens_output_verified": sum(g["tokens_output"] for g in gens),
+                "tokens_cache_read_verified": sum(g["tokens_cache_read"] for g in gens),
+                "verified_at": tx.now,
+            })
+            reasons = mismatch_reasons(run, verified_cost, changes["models_verified"])  # 8.6
+            changes["mismatch"] = bool(reasons)
+            changes["mismatch_reasons"] = reasons
+
+    changes["verification_state"] = state
+    merged = {**run, **changes}
+    price = tx.get("model_prices", {"endpoint_id": run["endpoint_id"],
+                                    "model": run["model_used_reported"] or run["model_requested"]})
+    changes.update(compute_costs(merged, endpoint, price))
+    run = tx.update("runs", {"id": run["id"]}, changes)
+    if state != old_state and state in ("verified", "failed"):
+        tx.append_event(ticket, "cost_verified", run_id=run["id"],
+                        detail={"verification_state": state, "mismatch": run["mismatch"],
+                                "mismatch_reasons": run["mismatch_reasons"]})
+    return run
+```
+
+The roll-up is called:
+
+- whenever a run leaves `running` (complete, fail, release, block, cancel, timeout);
+- after a usage merge on a run that is not `running`;
+- at the end of every `verify_once`;
+- by `POST /runs/{id}/verify` after it re-queues the failed generations.
+
+### 8.6 Mismatch rule
+
+Evaluated only when the run is `verified`. Reference code:
+
+```python
+MISMATCH_THRESHOLD = 0.05
+
+
+def mismatch_reasons(run: dict, verified_cost: float, models_verified: list[str]) -> list[str]:
+    reasons = []
+    reported_model = run["model_used_reported"]
+    if reported_model is not None and reported_model not in models_verified:
+        reasons.append("model")
+    reported_cost = run["cost_reported_usd"]
+    if reported_cost is not None:
+        if verified_cost > 0:
+            if abs(reported_cost - verified_cost) / verified_cost > MISMATCH_THRESHOLD:
+                reasons.append("cost")
+        elif reported_cost > 0.000001:
+            reasons.append("cost")
+    return reasons
+```
+
+- Model: the reported model is flagged when it is not among the models the provider records name. The comparison is exact and case-sensitive.
+- Cost: flagged when reported and verified differ by more than 5% of the verified cost. When the verified cost is 0, any reported cost above one millionth of a dollar is flagged.
+- A run with no reported model or no reported cost cannot mismatch on that reason.
+- A mismatched run is still `verified`: reports use its verified cost and count it in `mismatch_count`.
+- Token counts are stored both ways and are not compared, because providers count tokens with their own tokenizers.
+
+### 8.7 Provider client
+
+Reference code, file `clockwork/provider.py`:
+
+```python
+from dataclasses import dataclass
+from typing import Protocol
+
+
+@dataclass
+class GenerationRecord:
+    model: str
+    cost_usd: float
+    tokens_input: int
+    tokens_output: int
+    tokens_cache_read: int
+
+
+class ProviderError(Exception):
+    def __init__(self, message: str, retryable: bool):
+        super().__init__(message)
+        self.retryable = retryable
+
+
+class ProviderClient(Protocol):
+    def fetch_generation(self, endpoint: dict, generation_id: str) -> GenerationRecord:
+        """Return the record, or raise ProviderError."""
+```
+
+- `OpenRouterClient` implements the protocol with `httpx.Client(timeout=10)`, the request and mapping of 8.5, and the provider key of 13.4. A missing key raises `ProviderError("provider key not configured", retryable=False)`.
+- `FakeProviderClient` implements it for tests: it is built from a dictionary that maps a generation id to a `GenerationRecord` or to a `ProviderError` to raise. An id that is not in the dictionary raises `ProviderError("404", retryable=True)`.
+- The process-wide client is held in `clockwork.runtime` (13.5), so tests swap it without patching.
+## 9. Cost-Performance Reports
+
+The reports answer D10: what work costs, by model, parameter set, agent,
+project and ticket type, and how that trades against latency and
+correctness. One endpoint, `GET /reports/cost`, serves the dashboard, the MCP
+tool and any outside consumer.
+
+### 9.1 Request
+
+| parameter | value | default | rule |
+|---|---|---|---|
+| `group_by` | one to three dimension names separated by commas | required | names from the table below; a repeated or unknown name is 422 |
+| `from` | timestamp | `to` minus 30 days | inclusive |
+| `to` | timestamp | now | exclusive; must be later than `from` |
+| `project_id` | project id or key | none | filter |
+| `agent_id` | agent id or name | none | filter |
+| `endpoint_id` | endpoint id or name | none | filter |
+| `model` | string | none | filter on `runs.model_used` |
+| `type` | string | none | filter on ticket `type` |
+
+A report covers runs whose state is not `running` and whose `finished_at`
+lies in the range. Every such run counts, whatever its state or result, so
+the cost of failed, released and abandoned attempts is included (D10).
+
+Dimensions:
+
+| name | groups runs by | group value |
+|---|---|---|
+| `model` | `runs.model_used`, or the text `unknown` when null | model name |
+| `parameters` | `runs.parameters_hash` (3.14) | hash |
+| `agent` | `runs.agent_id` | agent id |
+| `project` | the ticket's `project_id` | project id |
+| `ticket_type` | the ticket's `type` | type |
+| `endpoint` | `runs.endpoint_id` | endpoint id |
+| `endpoint_kind` | the endpoint's `kind` | `cloud` or `local` |
+| `tier` | `runs.tier` | the tier as text, `1` to `4` |
+| `day` | the UTC calendar day of `finished_at` | `YYYY-MM-DD` |
+
+### 9.2 Metrics
+
+Every group carries exactly these metrics, in this order. "null" means JSON
+`null`.
+
+| metric | definition |
+|---|---|
+| `runs` | number of runs in the group |
+| `runs_completed`, `runs_failed`, `runs_released`, `runs_abandoned` | runs in that state |
+| `runs_passed`, `runs_rejected` | runs with that `result` |
+| `pass_rate` | `runs_passed / (runs_passed + runs_rejected + runs_failed)`; null when the divisor is 0. Released, abandoned and still-undecided runs are left out |
+| `checks_recorded`, `checks_passed` | check results on the group's runs, and those that passed |
+| `check_pass_rate` | `checks_passed / checks_recorded`; null when none |
+| `verdicts_recorded`, `verdicts_passed` | verdicts on the group's runs, and those that passed |
+| `verdict_pass_rate` | `verdicts_passed / verdicts_recorded`; null when none |
+| `verdict_score_avg` | mean verdict `score`; null when none |
+| `cost_usd` | sum of `runs.cost_usd` |
+| `cost_per_run_usd` | `cost_usd / runs` |
+| `cost_per_pass_usd` | `cost_usd / runs_passed`; null when no run passed. This is the cost of one accepted result in this group, with the group's failed attempts included |
+| `tokens_input`, `tokens_output`, `tokens_cache_read` | sums of the reported token columns |
+| `cost_per_mtok` | `cost_usd / ((tokens_input + tokens_output) / 1e6)`; null when the divisor is 0. Same token basis as the D8 shadow price, so local and cloud groups compare directly |
+| `latency_p50_ms`, `latency_p95_ms` | 50th and 95th percentile of `latency_ms` over runs that have one, by linear interpolation (`percentile_cont`); null when none |
+| `mismatch_count` | runs with `mismatch` true |
+| `runs_verified` | runs with `verification_state` `verified` |
+| `runs_unverified` | runs with `verification_state` `pending` or `failed` |
+
+Rounding of the output: money to 8 decimal places, the three rates to 4,
+`cost_per_mtok` to 6, `verdict_score_avg` to 2, percentiles to the nearest
+integer.
+
+### 9.3 Response
+
 ```json
 {
-  "model_requested": "qwen3.8-27b-uncensored",
-  "model_used": "qwen3.8-27b-uncensored",
-  "parameters": { "temperature": 0.8, "top_k": 40, "min_p": 0.05 },
-  "tokens": { "input": 12500, "output": 3200, "cache_read": 0 },
-  "latency_ms": 90000,
-  "inference_time_s": 90,
-  "rounds": 4,
-  "success_claimed": true
+  "group_by": ["model"],
+  "from": "2026-11-28T00:00:00.000Z",
+  "to": "2026-11-30T00:00:00.000Z",
+  "rows": [
+    { "group": { "model": "vendor/model-x" }, "metrics": { "runs": 5 } }
+  ],
+  "totals": { "runs": 10 },
+  "labels": { },
+  "truncated": false
 }
 ```
-The local shape has no provider_generation_id and no cost_reported_usd:
-the store computes both cost and shadow price from inference_time_s (D8).
-Each payload matches its worked example below.
 
-### 7.3 Worked example — cloud run
+- `rows` holds one object per group: `group` maps each requested dimension to its group value, and `metrics` holds every metric of 9.2 (the example is shortened).
+- Rows are ordered by `cost_usd` descending, then by the group values ascending.
+- `totals` holds the same metrics computed over all runs of the report, as if there were one group.
+- `labels` maps a dimension name to an object that maps each group value to a display name. It has an entry for `agent` (agent name), `project` (project key), `endpoint` (endpoint name) and `parameters` (the `parameters` object of one run with that hash) when that dimension was requested.
+- At most 1000 rows are returned; `truncated` is true when more groups exist.
+- A report with no runs has `rows` empty and `totals` with counts of 0 and null for every derived metric.
 
-Endpoint "openrouter": input $0.50/1M, output $1.50/1M, cache read
-$0.05/1M. Reported usage: 12,500 input, 3,200 output, 8,000 cache-read.
+### 9.4 The questions
 
-```
-cost = 12500/1e6 * 0.50 + 3200/1e6 * 1.50 + 8000/1e6 * 0.05
-     = 0.00625 + 0.0048 + 0.0004
-     = $0.01145
-```
-
-The store then fetches the OpenRouter generation record (D7). It reports the
-real model behind auto-routing and a billed cost of $0.01161. Both values are
-stored. |0.01145 − 0.01161| / 0.01161 = 1.40%, which is below the 5%
-threshold, so the run is **not** flagged: mismatch stays 0 and
-verification_state is verified.
-
-Mismatch flag rule: mismatch = 1 when the model_used in the provider record
-differs from the agent's model_used, or |reported − verified| exceeds 5% of
-the verified cost. A mismatched run still counts as verified: reports use
-the verified cost and count the run in its group's mismatch total.
-
-### 7.4 Worked example — local run
-
-Endpoint "local-gpu-a": $0.35 per GPU-hour, 1 GPU. Run used 90 seconds of
-measured inference time and moved 15,700 tokens (12,500 input + 3,200
-output).
-
-```
-cost     = (90 / 3600) * 0.35 * 1 = $0.00875
-shadow   = 0.00875 / (15700 / 1e6) = $0.557 per 1M tokens
-```
-
-The run stores cost_reported_usd = 0.00875 (the store computes it from the
-measured inference time; there is no provider record for local runs) and
-shadow_cost_per_mtok = 0.557, so
-it lines up next to cloud runs on a $/1M-token chart (D8).
-
-### 7.5 Verification mechanics (cloud runs)
-
-When: the fetch happens when the agent posts the completion payload
-(7.2). The store looks up the provider record with
-provider_generation_id via the endpoint's provider_api (2.11).
-
-Retry: up to 5 attempts over roughly 10 minutes (first attempt immediate,
-then backoff). The run keeps its completed state throughout; only
-verification_state moves.
-
-Outcomes:
-- Record found: store the provider's model and cost. If they disagree with
-  the payload, mismatch = 1 per the 7.3 rule. Either way
-  verification_state = verified, verified_at set.
-- No record after the retries: verification_state = failed with a note
-  "provider record not found" (or the provider's error). The run keeps its
-  reported cost, which reports then use.
-
-Where the provider API key lives: it is a service secret per endpoint,
-held by the store process (config or secret store), not a column in the
-database (2.11).
-## 8. Cost-Performance Reports
-
-The reports answer D10: what it costs per task, by model and parameters,
-and how that trades against latency and correctness.
-
-### 8.1 The questions and their groupings
-
-`GET /reports/cost` takes `group_by` (one or more, in order) and a date
-range. Each report row shows: cost, cost per completed ticket, cost per 1M
-tokens, p50/p95 latency, pass rate (machine-check and verdict), and token
-volume.
-
-| question | group_by |
+| question | `group_by` |
 |---|---|
-| Which model is the best cost-performance? | model_used |
-| Which parameter settings pay off? | model_used, parameters_hash (2.15) |
-| Which agent burns the most per ticket? | agent |
-| Where does each project's money go? | project, agent |
-| Which kinds of work are expensive? | ticket_type, model_used |
-| Local vs cloud at the same job? | endpoint_kind, ticket_type |
-| Trend over time? | date (day), model_used |
+| Which model gives the best result for the money? | `model` |
+| Which parameter settings pay off? | `model,parameters` |
+| Which agent burns the most per accepted result? | `agent` |
+| Where does each project's money go? | `project,agent` |
+| Which kinds of work are expensive? | `ticket_type,model` |
+| Local or cloud for the same kind of work? | `endpoint_kind,ticket_type` |
+| How is it trending? | `day,model` |
 
-Rows that mix reported and verified costs show the verified column when
-available (D7); mismatches are counted per group.
+These seven are the preset links on the Costs page (7.3). The first one is
+also how a tier score is checked against real results (D14): compare
+`pass_rate` and `cost_per_pass_usd` across models on the same `ticket_type`.
 
-## 9. Storage Interface
+### 9.5 Reference SQL
 
-v1 is SQLite (D3), but no SQL leaks above the interface:
+The query is assembled from a fixed table of dimension expressions. No
+request text is ever placed into the SQL.
 
-- `Store` exposes one method per read or write the API needs, e.g.
-  `createTicket`, `claimTicket`, `appendRun`, `recordVerdict`,
-  `reportCost(groupBy, range)`.
-- Queries are written in portable SQL: no SQLite-only functions, no
-  `PRAGMA` in query code, types limited to the 2.x set, JSON stored as TEXT
-  and parsed in the store.
-- The SQLite implementation uses WAL mode and a single writer connection.
-- Moving to Postgres-class storage (D3) means a new driver implementing
-  `Store` plus a migration of the schema; the API, MCP and UI layers do not
-  change.
+```python
+DIMENSION_SQL = {
+    "model": "COALESCE(r.model_used, 'unknown')",
+    "parameters": "r.parameters_hash",
+    "agent": "r.agent_id",
+    "project": "t.project_id",
+    "ticket_type": "t.type",
+    "endpoint": "r.endpoint_id",
+    "endpoint_kind": "e.kind",
+    "tier": "r.tier::text",
+    "day": "to_char(r.finished_at AT TIME ZONE 'UTC', 'YYYY-MM-DD')",
+}
+```
 
-## 10. Authentication and Authorization
+For `group_by=model` the assembled statement is exactly this. More dimensions
+add `g2` and `g3` to the SELECT list, the GROUP BY and the ORDER BY. The
+totals query is the same statement without the group column, the GROUP BY and
+the group part of the ORDER BY.
 
-Multi-user in v1 (D4).
+```sql
+SELECT COALESCE(r.model_used, 'unknown') AS g1,
+       count(*) AS runs,
+       count(*) FILTER (WHERE r.state = 'completed') AS runs_completed,
+       count(*) FILTER (WHERE r.state = 'failed') AS runs_failed,
+       count(*) FILTER (WHERE r.state = 'released') AS runs_released,
+       count(*) FILTER (WHERE r.state = 'abandoned') AS runs_abandoned,
+       count(*) FILTER (WHERE r.result = 'passed') AS runs_passed,
+       count(*) FILTER (WHERE r.result = 'rejected') AS runs_rejected,
+       count(c.id) AS checks_recorded,
+       count(c.id) FILTER (WHERE c.passed) AS checks_passed,
+       count(v.id) AS verdicts_recorded,
+       count(v.id) FILTER (WHERE v.passed) AS verdicts_passed,
+       avg(v.score) AS verdict_score_avg,
+       COALESCE(sum(r.cost_usd), 0) AS cost_usd,
+       COALESCE(sum(r.tokens_input), 0) AS tokens_input,
+       COALESCE(sum(r.tokens_output), 0) AS tokens_output,
+       COALESCE(sum(r.tokens_cache_read), 0) AS tokens_cache_read,
+       percentile_cont(0.5) WITHIN GROUP (ORDER BY r.latency_ms) AS latency_p50_ms,
+       percentile_cont(0.95) WITHIN GROUP (ORDER BY r.latency_ms) AS latency_p95_ms,
+       count(*) FILTER (WHERE r.mismatch) AS mismatch_count,
+       count(*) FILTER (WHERE r.verification_state = 'verified') AS runs_verified,
+       count(*) FILTER (WHERE r.verification_state IN ('pending','failed')) AS runs_unverified
+FROM runs r
+JOIN tickets t ON t.id = r.ticket_id
+JOIN projects p ON p.id = t.project_id
+JOIN model_endpoints e ON e.id = r.endpoint_id
+LEFT JOIN check_results c ON c.run_id = r.id
+LEFT JOIN verdicts v ON v.run_id = r.id
+WHERE r.state <> 'running'
+  AND r.finished_at >= %(date_from)s AND r.finished_at < %(date_to)s
+  AND (%(project_ids)s::text[] IS NULL OR t.project_id = ANY(%(project_ids)s::text[]))
+  AND (%(agent_id)s::text IS NULL OR r.agent_id = %(agent_id)s)
+  AND (%(endpoint_id)s::text IS NULL OR r.endpoint_id = %(endpoint_id)s)
+  AND (%(model)s::text IS NULL OR r.model_used = %(model)s)
+  AND (%(ticket_type)s::text IS NULL OR t.type = %(ticket_type)s)
+GROUP BY g1
+ORDER BY cost_usd DESC, g1
+LIMIT 1001;
+```
 
-### 10.1 Humans
+- `project_ids` is null for an agent, and the list of visible project ids for a user. When the request has `project_id`, the list holds that one id (after checking the user can see it).
+- A run has at most one check result and one verdict (3.11), so the two LEFT JOINs never multiply rows.
+- The derived metrics (`pass_rate`, `check_pass_rate`, `verdict_pass_rate`, `cost_per_run_usd`, `cost_per_pass_usd`, `cost_per_mtok`) and all rounding are done in Python from the query's columns, with the formulas of 9.2.
+- `LIMIT 1001` fetches one row more than is returned, to set `truncated`.
 
-Login is email + password (argon2id hash). Sessions are bearer tokens
-valid for 7 days. The global role (users.role, 2.1) sets what a user can
-do across projects: owner (everything, including users and endpoints),
-admin (manage projects and grants), member (create and edit tickets in
-their projects), viewer (read).
+### 9.6 Test data and expected output
 
-### 10.2 Agents
+The report test builds this data with direct `tx.insert` calls, then compares
+the API response with the expected output. The expected numbers below were
+produced by running the reference SQL of 9.5 on PostgreSQL.
 
-Each agent authenticates with its own credential (D4): an api_tokens row
-with principal_kind = agent and principal id = the agent (2.5), issued by
-`POST /auth/token`. A run made with that token is attributed to the agent;
-every record carries created_by and the acting principal (D4). Users
-authenticate the same way, via api_tokens rows with principal_kind = user.
+One project with key `PRJ`. Two endpoints: `cloud-a` (cloud, openrouter) and
+`local-a` (local, $0.35 per GPU-hour, 1 GPU). Two worker agents: `agent-x`
+(tier 3, `cloud-a`) and `agent-q` (tier 2, `local-a`). Six tickets:
 
-### 10.3 Per-project permissions
+| ticket | type |
+|---|---|
+| PRJ-001, PRJ-002, PRJ-004, PRJ-006 | `task` |
+| PRJ-003, PRJ-005 | `bug` |
 
-The grant rule, stated once here: a project grant overrides the global
-role within the project, in either direction. A user who is viewer
-globally may hold an admin grant on one project; a user who is admin
-globally may hold a viewer grant on another. The effective role is the
-project grant if one exists, else the global role. Project owners
-(created_by) always have full rights.
-## 11. Dispatcher Contract
+Eleven runs. `model_used` is `vendor/model-x` for `agent-x` and `qwen3.8-27b`
+for `agent-q`. Token columns are input / output / cache read. All
+`finished_at` times are UTC.
 
-The dispatcher is outside this service (D1). Its contract:
+| run | ticket | agent | state | result | `cost_usd` | tokens | `latency_ms` | `verification_state` | `mismatch` | `finished_at` |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 1 | PRJ-001 | agent-x | completed | passed | 0.0200 | 10000 / 2000 / 5000 | 60000 | verified | false | 2026-11-28 10:00 |
+| 2 | PRJ-002 | agent-x | completed | rejected | 0.0300 | 15000 / 3000 / 0 | 90000 | verified | true | 2026-11-28 11:00 |
+| 3 | PRJ-003 | agent-x | failed | null | 0.0100 | 5000 / 500 / 0 | 30000 | failed | false | 2026-11-28 12:00 |
+| 4 | PRJ-003 | agent-x | completed | passed | 0.0250 | 12000 / 2500 / 6000 | 120000 | verified | false | 2026-11-29 09:00 |
+| 5 | PRJ-002 | agent-q | completed | passed | 0.00875 | 12500 / 3200 / 0 | 90000 | not_applicable | false | 2026-11-29 10:00 |
+| 6 | PRJ-004 | agent-q | completed | rejected | 0.0050 | 8000 / 1500 / 0 | 52000 | not_applicable | false | 2026-11-28 13:00 |
+| 7 | PRJ-004 | agent-q | abandoned | null | 0 | 2000 / 100 / 0 | null | not_applicable | false | 2026-11-28 14:00 |
+| 8 | PRJ-005 | agent-q | released | null | 0.0010 | 1000 / 200 / 0 | 10000 | not_applicable | false | 2026-11-29 11:00 |
+| 9 | PRJ-005 | agent-q | completed | passed | 0.0070 | 10000 / 2500 / 0 | 72000 | not_applicable | false | 2026-11-29 12:00 |
+| 10 | PRJ-006 | agent-x | completed | null | 0.0150 | 7000 / 1500 / 0 | 45000 | pending | false | 2026-11-29 13:00 |
+| 11 | PRJ-004 | agent-q | running | null | 0 | 500 / 50 / 0 | null | not_applicable | false | null |
 
-1. List work: `GET /projects/{id}/tickets?status=open&assignee={agent}`.
-   Polling is the v1 mechanism; see 13.3 on webhooks.
-2. Claim: `POST /tickets/{id}/claim` with its agent. A 409 means another
-   dispatcher won the race; move on.
-3. Run the agent, sending heartbeats at least every 30 seconds. A run with
-   no heartbeat for 2 minutes is marked abandoned (3.2).
-4. Finish: `POST /runs/{id}/complete` with the reported payload (7.2), or
-   `POST /runs/{id}/fail` with the error.
-5. Block: `POST /tickets/{id}/block` with a reason when the ticket needs a
-   human or another ticket first.
+Check results: run 1 exit code 0, run 5 exit code 0, run 6 exit code 2.
+Verdicts: run 1 passed with score 90, run 2 failed with score 40, run 4
+passed with score 80, run 5 passed with score 85, run 9 passed with score 95.
 
-The store does not care how the agent runs (D1): it records what happened.
+Request:
 
-## 12. v1 Acceptance Criteria
+```
+GET /api/v1/reports/cost?group_by=model&from=2026-11-28T00:00:00Z&to=2026-11-30T00:00:00Z
+```
 
-Each item is testable against a running v1.
+Expected `rows`, in order, and `totals`. Run 11 is excluded because it is
+still running.
 
-1. A user logs in with email and password and gets a session token.
-2. An owner creates a project and a second user with no grant sees it as
-   viewer only; a member grant lets the second user create tickets.
-3. Creating tickets in a project numbers them PRJ-001, PRJ-002, ... within
-   the project, and the number survives restart.
-4. An agent with its own token claims an open ticket; a second claim on the
-   same ticket returns 409.
-5. Completing a run stores every field of 7.2, computes cost per 7.1, and
-   keeps the run even when the ticket is re-run later (D5).
-6. A failed run keeps its row, marks the ticket failed, and a reopen + new
-   run leaves both attempts in the run history.
-7. A machine check with a failing exit code does not move the ticket to
-   done; a passing exit code plus a passing verdict does (D6).
-8. A verdict from the run's own agent is rejected (D6).
-9. For a cloud endpoint, the verified cost is fetched and stored; a
-   >5% difference from the reported cost sets the mismatch flag (D7).
-10. For a local endpoint, cost equals inference time × rate and the shadow
-    $/1M-token price is stored (D8).
-11. `GET /reports/cost?group_by=model_used` returns cost, latency p50/p95,
-    pass rate and token volume per model for the date range.
-12. The MCP server can list, create, claim, complete and report on tickets
-    using only an agent token.
-13. The web UI board shows tickets by status per project and the ticket
-    detail shows all runs, checks and verdicts.
-14. The API test suite passes unchanged against a second Store
-    implementation built on a different database (D3).
-15. A ticket with a due date, a parent ticket, comments and edits shows
-    them on its detail view and in the event history.
-16. Every row returned by any endpoint carries created_by and updated_by
-    matching the acting principal (D4).
-## 13. Open Decisions
+```json
+{
+  "rows": [
+    {
+      "group": { "model": "vendor/model-x" },
+      "metrics": {
+        "runs": 5, "runs_completed": 4, "runs_failed": 1, "runs_released": 0, "runs_abandoned": 0,
+        "runs_passed": 2, "runs_rejected": 1, "pass_rate": 0.5,
+        "checks_recorded": 1, "checks_passed": 1, "check_pass_rate": 1.0,
+        "verdicts_recorded": 3, "verdicts_passed": 2, "verdict_pass_rate": 0.6667, "verdict_score_avg": 70.0,
+        "cost_usd": 0.1, "cost_per_run_usd": 0.02, "cost_per_pass_usd": 0.05,
+        "tokens_input": 49000, "tokens_output": 9500, "tokens_cache_read": 11000,
+        "cost_per_mtok": 1.709402,
+        "latency_p50_ms": 60000, "latency_p95_ms": 114000,
+        "mismatch_count": 1, "runs_verified": 3, "runs_unverified": 2
+      }
+    },
+    {
+      "group": { "model": "qwen3.8-27b" },
+      "metrics": {
+        "runs": 5, "runs_completed": 3, "runs_failed": 0, "runs_released": 1, "runs_abandoned": 1,
+        "runs_passed": 2, "runs_rejected": 1, "pass_rate": 0.6667,
+        "checks_recorded": 2, "checks_passed": 1, "check_pass_rate": 0.5,
+        "verdicts_recorded": 2, "verdicts_passed": 2, "verdict_pass_rate": 1.0, "verdict_score_avg": 90.0,
+        "cost_usd": 0.02175, "cost_per_run_usd": 0.00435, "cost_per_pass_usd": 0.010875,
+        "tokens_input": 33500, "tokens_output": 7500, "tokens_cache_read": 0,
+        "cost_per_mtok": 0.530488,
+        "latency_p50_ms": 62000, "latency_p95_ms": 87300,
+        "mismatch_count": 0, "runs_verified": 0, "runs_unverified": 0
+      }
+    }
+  ],
+  "totals": {
+    "runs": 10, "runs_completed": 7, "runs_failed": 1, "runs_released": 1, "runs_abandoned": 1,
+    "runs_passed": 4, "runs_rejected": 2, "pass_rate": 0.5714,
+    "checks_recorded": 3, "checks_passed": 2, "check_pass_rate": 0.6667,
+    "verdicts_recorded": 5, "verdicts_passed": 4, "verdict_pass_rate": 0.8, "verdict_score_avg": 78.0,
+    "cost_usd": 0.12175, "cost_per_run_usd": 0.012175, "cost_per_pass_usd": 0.0304375,
+    "tokens_input": 82500, "tokens_output": 17000, "tokens_cache_read": 11000,
+    "cost_per_mtok": 1.223618,
+    "latency_p50_ms": 60000, "latency_p95_ms": 108000,
+    "mismatch_count": 1, "runs_verified": 3, "runs_unverified": 2
+  }
+}
+```
 
-The four items DECISIONS.md leaves undecided, plus two the spec raises. Each has
-its proposed answer.
+Two more expected values from the same data, for the filter and the day
+dimension:
 
-### 13.1 Ticket numbering: per-project or global?
-Proposed: per-project sequential (PRJ-001). It matches how tickets are read
-out loud and keeps each project's history independent. Cost: the same number
-can exist in two projects, so the human id is always key-number.
+```
+group_by=model&type=bug    rows: vendor/model-x runs 2 cost_usd 0.035; qwen3.8-27b runs 2 cost_usd 0.008
+group_by=day               rows: 2026-11-28 runs 5 cost_usd 0.065 pass_rate 0.25; 2026-11-29 runs 5 cost_usd 0.05675 pass_rate 1.0
+```
+## 10. Storage Interface
 
-### 13.2 Enforce depends_on or just record it?
-Proposed: record only in v1. Enforcement means the store blocks a
-completion on an unfinished dependency, which couples the store to work it
-does not own (D1). The dispatcher can check before claiming.
+All database access goes through one interface (D3). Nothing outside
+`clockwork/store/` imports `psycopg` or contains SQL. v1 ships one
+implementation, `PostgresStore`. A contract-test suite written against the
+interface (10.5) is what any later driver must pass.
 
-### 13.3 Polling or webhooks for dispatchers?
-Proposed: polling in v1, with the claim endpoint's 409 making races safe.
-Webhooks add a delivery-retry problem for one subscriber class; add them
-when a second dispatcher exists.
+### 10.1 Shape
 
-### 13.4 Who runs machine checks: the store or a runner?
-Proposed: a runner reports the result. The check command often needs the
-agent's working tree and secrets; the store should not hold those. The store
-stores the command, the exit code and the output tail (2.9).
+Two protocols, file `clockwork/store/base.py`:
 
-### 13.5 Mismatch threshold (Proposed)
-Proposed: flag when reported and verified cost differ by more than 5%, or
-when the model differs at all. One threshold keeps the flag meaningful
-without a per-endpoint config.
+- `Store`: owns the connection pool. `store.transaction(actor)` is a context manager that yields a `Tx`. It commits when the block ends normally and rolls back when the block raises.
+- `Tx`: one database transaction. It exposes five generic operations (10.2) and the named queries (10.3). It carries `tx.actor`, the principal reference written to the audit columns (2.6), and `tx.now`, the time read once from `clockwork.clock.now()` when the transaction started. All timestamps written inside one transaction use `tx.now`.
 
-### 13.6 Heartbeat timeout (Proposed)
-Proposed: 2 minutes of silence marks a run abandoned, heartbeat cadence 30
-seconds. Long enough for a slow tool call, short enough that a dead process
-does not hold a ticket.
+Rows are plain `dict` objects keyed by column name. `jsonb` columns arrive
+as Python `dict` or `list`, `timestamptz` columns as timezone-aware
+`datetime`.
+
+Rules for callers:
+
+- One service function is one transaction, with two exceptions that the reference code shows: `sweep_once` (4.5) and `verify_once` (8.5).
+- A transaction is short. No HTTP call and no sleep happens inside one.
+- The isolation level is PostgreSQL's default, READ COMMITTED. Correctness comes from the row locks of 4.9, not from a stricter level.
+
+### 10.2 Generic operations
+
+Reference code, file `clockwork/store/postgres.py`. This code was run against
+PostgreSQL with the pinned `psycopg` version.
+
+```python
+from contextlib import contextmanager
+from datetime import datetime
+
+from psycopg import sql
+from psycopg.rows import dict_row
+from psycopg.types.json import Jsonb
+from psycopg_pool import ConnectionPool
+
+from clockwork import clock
+
+TABLES = {
+    "users", "projects", "project_permissions", "model_endpoints", "model_prices",
+    "agents", "api_tokens", "tickets", "ticket_labels", "ticket_dependencies",
+    "ticket_comments", "runs", "run_generations", "check_results", "verdicts",
+    "ticket_events",
+}
+
+
+def _adapt(value):
+    """psycopg needs dict and list wrapped to store them in a jsonb column."""
+    return Jsonb(value) if isinstance(value, (dict, list)) else value
+
+
+class PostgresTx:
+    def __init__(self, conn, actor: str, now: datetime):
+        self.conn = conn
+        self.actor = actor
+        self.now = now
+
+    def _table(self, table: str) -> sql.Identifier:
+        if table not in TABLES:
+            raise ValueError(f"unknown table: {table}")
+        return sql.Identifier(table)
+
+    def _where(self, key: dict | None):
+        parts, params = [], []
+        for column, value in (key or {}).items():
+            if value is None:
+                parts.append(sql.SQL("{} IS NULL").format(sql.Identifier(column)))
+            else:
+                parts.append(sql.SQL("{} = %s").format(sql.Identifier(column)))
+                params.append(_adapt(value))
+        clause = sql.SQL(" AND ").join(parts) if parts else sql.SQL("TRUE")
+        return clause, params
+
+    def insert(self, table: str, values: dict) -> dict:
+        row = {**values, "created_by": self.actor, "created_at": self.now,
+               "updated_by": self.actor, "updated_at": self.now}
+        query = sql.SQL("INSERT INTO {} ({}) VALUES ({}) RETURNING *").format(
+            self._table(table),
+            sql.SQL(", ").join(sql.Identifier(c) for c in row),
+            sql.SQL(", ").join(sql.Placeholder() * len(row)))
+        return self.conn.execute(query, [_adapt(v) for v in row.values()]).fetchone()
+
+    def update(self, table: str, key: dict, values: dict) -> dict:
+        row = {**values, "updated_by": self.actor, "updated_at": self.now}
+        where, where_params = self._where(key)
+        query = sql.SQL("UPDATE {} SET {} WHERE {} RETURNING *").format(
+            self._table(table),
+            sql.SQL(", ").join(sql.SQL("{} = %s").format(sql.Identifier(c)) for c in row),
+            where)
+        result = self.conn.execute(
+            query, [_adapt(v) for v in row.values()] + where_params).fetchone()
+        if result is None:
+            raise LookupError(f"no row in {table} for {key}")
+        return result
+
+    def delete(self, table: str, key: dict) -> int:
+        where, params = self._where(key)
+        query = sql.SQL("DELETE FROM {} WHERE {}").format(self._table(table), where)
+        return self.conn.execute(query, params).rowcount
+
+    def get(self, table: str, key: dict, for_update: bool = False) -> dict | None:
+        where, params = self._where(key)
+        query = sql.SQL("SELECT * FROM {} WHERE {}{}").format(
+            self._table(table), where, sql.SQL(" FOR UPDATE" if for_update else ""))
+        return self.conn.execute(query, params).fetchone()
+
+    def find(self, table: str, where: dict | None = None, *, order_by: str = "id",
+             descending: bool = True, limit: int | None = None, before=None) -> list[dict]:
+        clause, params = self._where(where)
+        if before is not None:
+            comparison = " < %s" if descending else " > %s"
+            clause = clause + sql.SQL(" AND ") + sql.Identifier(order_by) + sql.SQL(comparison)
+            params.append(before)
+        query = sql.SQL("SELECT * FROM {} WHERE {} ORDER BY {} {}").format(
+            self._table(table), clause, sql.Identifier(order_by),
+            sql.SQL("DESC" if descending else "ASC"))
+        if limit is not None:
+            query = query + sql.SQL(" LIMIT %s")
+            params.append(limit)
+        return self.conn.execute(query, params).fetchall()
+
+    def append_event(self, ticket: dict, kind: str, *, run_id: str | None = None,
+                     detail: dict | None = None) -> dict:
+        self.conn.execute("SELECT pg_advisory_xact_lock(7001)")  # 3.12
+        return self.insert("ticket_events", {
+            "project_id": ticket["project_id"], "ticket_id": ticket["id"],
+            "run_id": run_id, "kind": kind, "detail": detail or {}})
+
+
+class PostgresStore:
+    def __init__(self, database_url: str, min_size: int = 2, max_size: int = 10):
+        self.pool = ConnectionPool(database_url, min_size=min_size, max_size=max_size,
+                                   kwargs={"row_factory": dict_row}, open=True)
+
+    @contextmanager
+    def transaction(self, actor: str):
+        with self.pool.connection() as conn:  # commit on success, rollback on exception
+            yield PostgresTx(conn, actor, clock.now())
+
+    def close(self) -> None:
+        self.pool.close()
+```
+
+What the five operations guarantee:
+
+| operation | behaviour |
+|---|---|
+| `insert(table, values)` | inserts one row, fills the four audit columns, returns the stored row |
+| `update(table, key, values)` | updates the one row matching `key`, fills `updated_by` and `updated_at`, returns the stored row; raises `LookupError` when no row matches |
+| `delete(table, key)` | deletes matching rows, returns how many |
+| `get(table, key, for_update=False)` | returns the one row matching `key`, or `None`; `for_update=True` locks it until the transaction ends |
+| `find(table, where, order_by, descending, limit, before)` | returns matching rows ordered by one column; `before` is the pagination cursor of 2.8 |
+
+In `key` and `where`, every entry is an equality test and all entries must
+hold; a value of `None` tests for NULL. Column names in these dictionaries
+come from code, never from a request.
+
+### 10.3 Named queries
+
+Each is a method of `Tx`. Anything not listed here is done with the generic
+operations.
+
+| method | returns | definition |
+|---|---|---|
+| `next_ticket_number(project_id)` | `int` | reference SQL in 4.8 |
+| `select_next_ticket(agent, project_id, ticket_type, min_tier_at_least)` | ticket row or `None`, locked | reference SQL in 4.6 |
+| `next_higher_tier(min_tier)` | `int` or `None` | `SELECT min(tier) FROM agents WHERE role = 'worker' AND is_active AND tier > %s` |
+| `unmet_dependencies(ticket_id)` | list of ticket rows | tickets that `ticket_id` depends on whose status is not `done` |
+| `dependency_edges(project_id, excluding_ticket_id)` | list of `(ticket_id, depends_on_ticket_id)` | every dependency pair of the project except those whose `ticket_id` is the excluded one (4.6) |
+| `replace_labels(ticket_id, labels)` | none | delete the ticket's labels, insert the new set |
+| `replace_dependencies(ticket_id, ticket_ids)` | none | delete the ticket's dependencies, insert the new set |
+| `ticket_extras(ticket_ids)` | dict: ticket id to `{"labels", "depends_on", "ready"}` | the added ticket fields of 5.2, for a batch |
+| `find_tickets(filters, limit, before)` | list of ticket rows | the filters of 5.4 plus `project_ids` (visibility); order `id` descending |
+| `run_extras(run_ids)` | dict: run id to `{"check_result", "verdict"}` | the added run fields of 5.2, for a batch |
+| `find_runs(filters, limit, before)` | list of run rows | the filters of 5.5 plus `project_ids`; order `id` descending |
+| `stale_running_run_ids(cutoff)` | list of run ids | `SELECT id FROM runs WHERE state = 'running' AND last_heartbeat_at < %s ORDER BY id` |
+| `add_generations(run_id, generation_ids)` | number inserted | insert pending rows, skipping ids the run already has |
+| `lease_pending_generation()` | generation row or `None`, locked | reference SQL below |
+| `requeue_failed_generations(run_id)` | number changed | set `failed` generations of the run to `pending`, `attempts = 0`, `next_attempt_at = tx.now` |
+| `visible_project_ids(user)` | list of project ids | reference SQL below |
+| `events_after(after, project_ids, limit)` | list of event rows | `seq > after`, optional project filter, order `seq` ascending |
+| `max_event_seq()` | `int` | `SELECT COALESCE(max(seq), 0) FROM ticket_events` |
+| `cost_report(dimensions, filters)` | `(rows, totals)` | reference SQL in 9.5 |
+| `count_active_owners()` | `int` | `SELECT count(*) FROM users WHERE role = 'owner' AND is_active` |
+
+`project_ids` is `None` for "all projects" (agents) and a list for a user.
+An empty list matches nothing.
+
+Reference SQL for the less obvious ones:
+
+```sql
+-- unmet_dependencies
+SELECT dt.*
+FROM ticket_dependencies d
+JOIN tickets dt ON dt.id = d.depends_on_ticket_id
+WHERE d.ticket_id = %(ticket_id)s AND dt.status <> 'done'
+ORDER BY dt.id;
+
+-- ticket_extras, the "ready" part: ids from the batch that are NOT ready
+SELECT t.id
+FROM tickets t
+WHERE t.id = ANY(%(ticket_ids)s)
+  AND (t.status <> 'open' OR EXISTS (
+        SELECT 1
+        FROM ticket_dependencies d
+        JOIN tickets dt ON dt.id = d.depends_on_ticket_id
+        WHERE d.ticket_id = t.id AND dt.status <> 'done'));
+
+-- add_generations
+INSERT INTO run_generations
+    (id, run_id, provider_generation_id, state, attempts, next_attempt_at,
+     created_by, created_at, updated_by, updated_at)
+VALUES (%(id)s, %(run_id)s, %(generation_id)s, 'pending', 0, %(now)s,
+        %(actor)s, %(now)s, %(actor)s, %(now)s)
+ON CONFLICT (run_id, provider_generation_id) DO NOTHING;
+
+-- lease_pending_generation
+SELECT *
+FROM run_generations
+WHERE state = 'pending' AND next_attempt_at <= %(now)s
+ORDER BY next_attempt_at, id
+LIMIT 1
+FOR UPDATE SKIP LOCKED;
+
+-- visible_project_ids: a grant replaces the global role; 'none' hides the project
+SELECT p.id
+FROM projects p
+LEFT JOIN project_permissions g ON g.project_id = p.id AND g.user_id = %(user_id)s
+WHERE %(global_role)s = 'owner' OR COALESCE(g.role, %(global_role)s) <> 'none'
+ORDER BY p.id;
+
+-- find_runs, the extra condition for awaiting=check
+r.state = 'completed' AND r.result IS NULL AND r.machine_check_command IS NOT NULL
+AND t.status = 'in_review' AND t.claimant_run_id = r.id
+AND NOT EXISTS (SELECT 1 FROM check_results c WHERE c.run_id = r.id)
+
+-- find_runs, the extra condition for awaiting=verdict
+r.state = 'completed' AND r.result IS NULL AND r.requires_verdict
+AND t.status = 'in_review' AND t.claimant_run_id = r.id
+AND NOT EXISTS (SELECT 1 FROM verdicts v WHERE v.run_id = r.id)
+AND (r.machine_check_command IS NULL
+     OR EXISTS (SELECT 1 FROM check_results c WHERE c.run_id = r.id AND c.passed))
+```
+
+`find_tickets` and `find_runs` build their WHERE clause from a list of
+fixed condition strings, one per filter that is present, joined with
+` AND `, with all values passed as parameters. `find_runs` always joins
+`tickets t ON t.id = r.ticket_id`.
+
+### 10.4 Connections and migrations
+
+- `PostgresStore` opens one `psycopg_pool.ConnectionPool` with the sizes from configuration (13.4). The process creates exactly one store, at start-up, and closes it at shutdown.
+- `store.migrate()` applies pending migration files (13.6). `store.ping()` runs `SELECT 1` and returns `True` or `False`; `/readyz` uses it.
+- Unique-constraint violations surface as `psycopg.errors.UniqueViolation`. The service layer catches that exception only where 2.7 names a "taken" or "exists" code, and maps it to that code.
+
+### 10.5 Contract tests
+
+`tests/store/` holds the contract tests. They use only `Store` and `Tx`
+methods, never SQL, and they are the suite a later driver must pass (D3).
+They cover, at least:
+
+1. `insert` fills the audit columns from `tx.actor` and `tx.now`; `update` changes only `updated_by` and `updated_at` of the four.
+2. `get` with a missing key returns `None`; `update` with a missing key raises `LookupError`.
+3. A `dict` and a `list` written to a `jsonb` column are read back equal.
+4. `find` returns newest first and `before` continues exactly after the last row, with no gap and no repeat, across three pages.
+5. A block that raises leaves no row behind; a block that ends normally commits.
+6. `next_ticket_number` returns 1, 2, 3 for three calls on a new project.
+7. `select_next_ticket` honours priority order, `min_tier`, assignee, the type and tier filters, and skips a ticket with an unmet dependency.
+8. Two transactions open at once: the second `select_next_ticket` does not return the ticket the first one locked.
+9. Inserting a second `running` run for one ticket raises a unique violation.
+10. `append_event` returns rising `seq` values, and `events_after` returns them in order.
+11. `visible_project_ids` honours a grant in both directions, including `none`, and returns everything for a global owner.
+12. `lease_pending_generation` returns only due generations and each one to a single caller.
+## 11. Authentication and Authorization
+
+Multi-user in v1 (D4). Every request is made by a principal (2.6): a user or
+an agent. Each agent has its own credential (D4).
+
+### 11.1 Passwords
+
+Reference code, file `clockwork/auth.py`. It was run against the pinned
+`argon2-cffi` version.
+
+```python
+import hashlib
+import secrets
+
+from argon2 import PasswordHasher
+from argon2.exceptions import InvalidHashError, VerificationError, VerifyMismatchError
+
+_hasher = PasswordHasher()   # argon2id with the library defaults
+
+
+def hash_password(password: str) -> str:
+    return _hasher.hash(password)
+
+
+def verify_password(password_hash: str, password: str) -> bool:
+    try:
+        return _hasher.verify(password_hash, password)
+    except (VerifyMismatchError, VerificationError, InvalidHashError):
+        return False
+
+
+def new_token() -> str:
+    return "cwk_" + secrets.token_urlsafe(32)
+
+
+def hash_token(token: str) -> str:
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+```
+
+Login looks the user up by lowercased email. A missing user, a wrong
+password and an inactive user all return the same 401 `invalid_credentials`.
+
+### 11.2 Tokens and sessions
+
+- A token is the string `cwk_` followed by 43 URL-safe characters. Only its sha256 hash is stored (3.6).
+- Two kinds. A `session` token is created by login and expires `CLOCKWORK_SESSION_TTL_HOURS` (default 168, seven days) after creation; the expiry does not slide. An `api` token is created with `POST /auth/tokens` and expires only when an `expires_at` was given.
+- REST and MCP requests send the token as `Authorization: Bearer <token>`.
+- The web UI keeps its session token in a cookie named `cwk_session`, set with `HttpOnly`, `SameSite=Strict`, `Path=/`, a `Max-Age` equal to the session lifetime in seconds, and `Secure` when `CLOCKWORK_COOKIE_SECURE` is true. `SameSite=Strict` is the cross-site request protection: another site cannot make the browser send the cookie.
+- A request is authenticated from the `Authorization` header when present, otherwise from the cookie.
+
+Reference code for resolving the principal, same file:
+
+```python
+from dataclasses import dataclass
+from datetime import timedelta
+
+from clockwork.errors import ApiError
+
+
+@dataclass
+class Principal:
+    kind: str        # "user" or "agent"
+    id: str
+    ref: str         # the principal reference of 2.6
+    row: dict        # the users row or the agents row
+    token_id: str
+
+
+def principal_from_token(store, token: str) -> Principal:
+    denied = ApiError("unauthenticated", "A valid token is required.")
+    with store.transaction("system") as tx:
+        record = tx.get("api_tokens", {"token_hash": hash_token(token)})
+        if record is None or record["revoked_at"] is not None:
+            raise denied
+        if record["expires_at"] is not None and record["expires_at"] <= tx.now:
+            raise denied
+        kind, _, ident = record["principal"].partition(":")
+        row = tx.get("users" if kind == "user" else "agents", {"id": ident})
+        if row is None or (kind == "user" and not row["is_active"]):
+            raise denied
+        last_used = record["last_used_at"]
+        if last_used is None or tx.now - last_used > timedelta(minutes=5):
+            tx.update("api_tokens", {"id": record["id"]}, {"last_used_at": tx.now})
+        return Principal(kind, ident, record["principal"], row, record["id"])
+
+
+def principal_from_header(store, header: str) -> Principal:
+    if not header.lower().startswith("bearer "):
+        raise ApiError("unauthenticated", "A valid token is required.")
+    return principal_from_token(store, header[7:].strip())
+```
+
+- `last_used_at` is refreshed at most once every five minutes per token, so authentication is a read on almost every request.
+- An inactive agent still authenticates, so it can finish the runs it holds; it only loses the right to claim (4.6).
+- Every service transaction after authentication uses `principal.ref` as its actor.
+
+### 11.3 Roles and effective role
+
+Roles in rising order: `none`, `viewer`, `member`, `admin`, `owner`. "`member`
+or higher" is written `member+`.
+
+A user has one global role (`users.role`). A row in `project_permissions`
+is a grant and replaces the global role inside that one project, upward or
+downward. A user whose global role is `owner` is `owner` in every project;
+grants do not lower a global owner.
+
+Reference code, file `clockwork/auth.py`:
+
+```python
+RANK = {"none": 0, "viewer": 1, "member": 2, "admin": 3, "owner": 4}
+
+
+def effective_role(tx, user: dict, project_id: str) -> str:
+    if user["role"] == "owner":
+        return "owner"
+    grant = tx.get("project_permissions", {"project_id": project_id, "user_id": user["id"]})
+    return grant["role"] if grant is not None else user["role"]
+
+
+def require_project_role(tx, principal: Principal, project_id: str, minimum: str) -> None:
+    """Raise unless the principal may act at `minimum` level in the project.
+
+    Agents pass only for minimum == "viewer": agents read everything (D13)
+    and get their write rights from their agent role, checked by the caller.
+    """
+    if principal.kind == "agent":
+        if minimum != "viewer":
+            raise ApiError("forbidden", "Agents cannot do this.")
+        return
+    role = effective_role(tx, principal.row, project_id)
+    if RANK[role] < RANK["viewer"]:
+        raise ApiError("not_found", "No such resource.")   # hidden project (D16)
+    if RANK[role] < RANK[minimum]:
+        raise ApiError("forbidden", f"This needs the role {minimum} in the project.")
+
+
+def require_global_role(principal: Principal, minimum: str) -> None:
+    if principal.kind != "user" or RANK[principal.row["role"]] < RANK[minimum]:
+        raise ApiError("forbidden", f"This needs the global role {minimum}.")
+```
+
+A project is visible to a user when the effective role is `viewer` or higher.
+`none` hides it: every resource of the project answers 404, and lists,
+reports and the event feed leave it out (D16). `tx.visible_project_ids`
+(10.3) gives the list for a user; agents see all projects.
+
+### 11.4 Who may do what
+
+| action | a user needs | an agent needs |
+|---|---|---|
+| read a project and its tickets, comments, events, runs; include it in reports | `viewer+` in the project | nothing more; every agent may |
+| read agents, endpoints, prices | any role | nothing more |
+| create a ticket | `member+` | role `worker` |
+| edit a ticket (`PATCH`) | `member+` | not allowed (D13) |
+| comment | `member+` | nothing more |
+| block an `open` ticket; unblock; cancel; reopen | `member+` | not allowed |
+| block an `in_progress` ticket | `member+` | to be the run's agent |
+| claim, claim next | not allowed (D9) | role `worker` |
+| heartbeat, usage, complete, fail | not allowed | to be the run's agent |
+| release a run | `member+` | to be the run's agent |
+| record a check result | `member+` | role `runner` |
+| record a verdict | `member+` | role `verifier` |
+| re-queue verification of a run | `admin+` | not allowed |
+| edit or archive a project; manage its permissions | `admin+` | not allowed |
+| create a project; create or edit agents, endpoints, prices | global `admin+` | not allowed |
+| manage users and tokens | see 11.5 | not allowed |
+
+"`member+`" and "`admin+`" in the user column always mean the effective role
+in the project the resource belongs to.
+
+A worker cannot record signals at all, and a runner or verifier never owns a
+run, so no agent can pass judgment on its own work. The explicit
+`self_verification` check of 4.4 states the D6 rule on its own and keeps it
+true if roles ever change.
+
+### 11.5 Users and tokens
+
+Users:
+
+| rule | detail |
+|---|---|
+| who creates users | global `admin+`. An admin can create users with role `none`, `viewer` or `member`. Only an owner can create an `admin` or `owner` |
+| who changes `role` or `is_active` | an owner can change anyone. An admin can change users whose current role is below `admin`, and only to a role below `admin` |
+| what a user changes on their own record | `display_name`, and `password` when `current_password` is correct |
+| password reset by someone else | global `admin+`, under the same limits as a role change; `current_password` is not needed |
+| last owner | a change that would leave no active user with the global role `owner` is 409 `last_owner` |
+| deactivation | setting `is_active` to false makes every token of the user invalid at once (11.2) |
+
+Tokens:
+
+| rule | detail |
+|---|---|
+| create for yourself | any user: `POST /auth/tokens` without `principal`. Kind `api` |
+| create for an agent | global `admin+`: `principal` is `agent:` plus the agent id |
+| create for another user | never, by anyone. Nobody can mint a credential that acts as another person |
+| list | your own by default. `?principal=agent:<id>` needs global `admin+`. `?principal=user:<id>` for another user needs global `owner` |
+| revoke | your own; an agent's with global `admin+`; another user's with global `owner`. Revoking sets `revoked_at` and never deletes the row |
+| agents | an agent cannot create, list or revoke tokens |
+
+### 11.6 Bootstrap
+
+A new database has no users, and creating a user needs an admin. So at
+start-up, after migrations, the service runs this once:
+
+- when the `users` table is empty and both `CLOCKWORK_BOOTSTRAP_EMAIL` and `CLOCKWORK_BOOTSTRAP_PASSWORD` are set, it inserts one active user with that email, that password (hashed), display name `Owner` and global role `owner`, with actor `system`;
+- in every other case it does nothing.
+
+The two variables can be removed after the first start. The password must
+satisfy 2.10; if it does not, the service logs the reason and exits.
+## 12. Worker, Verifier and Runner Contracts
+
+The dispatcher, the verifier and the check runner are programs outside this
+service (D1, D13, D15). This section is their contract. They use only HTTP
+(D18): they poll, and nothing is pushed to them.
+
+### 12.1 Worker harness
+
+The harness is the program that runs a worker model. It holds the token of
+one agent with role `worker`. Its loop:
+
+1. Learn who it is: `GET /auth/me` once at start.
+2. Ask for work: `POST /claims/next`. On 204 wait 5 seconds or longer and ask again. On 200 it holds a ticket and a run.
+3. Start a timer that calls `POST /runs/{id}/heartbeat` every 30 seconds for as long as the run lasts. The timer runs on its own thread or task, independent of the model call, because one model call can last longer than the timeout. Each heartbeat should carry the usage so far.
+4. Give the model the ticket: title, description, acceptance criteria, and the summaries, errors and verdict notes of earlier runs from `GET /tickets/{id}`, so a retry learns from the last attempt.
+5. End the run with exactly one of:
+
+| situation | call | counted as a failed attempt |
+|---|---|---|
+| the model says the work is done | `POST /runs/{id}/complete` with `result_summary`, `artifacts`, final `usage` | decided by the signals (4.4) |
+| the model could not do the work | `POST /runs/{id}/fail` with `error`, final `usage` | yes |
+| the harness cannot continue for a reason that says nothing about the model: provider outage, rate limit, shutdown | `POST /runs/{id}/release` with `reason`, final `usage` | no |
+| the ticket needs a person or another ticket first | `POST /tickets/{id}/block` with `reason`, final `usage` | no |
+
+6. Stop the heartbeat timer and go back to step 2.
+
+Rules:
+
+- The final `usage` holds totals for the whole run: every model call, every generation id (8.1).
+- A heartbeat that answers 409 `run_not_running` means the run was ended from outside: a timeout, a cancel, or a person's release. The harness stops the model, sends what usage it has with `POST /runs/{id}/usage`, and returns to step 2.
+- After a crash, the harness finds runs it left behind with `GET /runs?agent_id=me&state=running` and releases them.
+- `claim next` already applies tier, assignee, dependency and project rules; the harness does not re-check them.
+- A dispatcher that serves several agents runs this loop once per agent token. To keep an expensive agent for escalated work only, it passes `min_tier_at_least`.
+
+### 12.2 Model-driven variant
+
+A model with MCP access can call `claim_next`, `complete_run`, `fail_run`,
+`release_run` and `block_ticket` itself (6.3). The harness still owns the
+two things a model cannot do:
+
+- heartbeats: after every tool call, or on a short timer, the harness checks `GET /runs?agent_id=me&state=running` and starts the heartbeat timer for any run it finds;
+- usage: when the run ends, the harness sends the totals with `POST /runs/{id}/usage`. This endpoint accepts a run in any state, so it works after the model called `complete_run`.
+
+### 12.3 Verifier
+
+A verifier holds the token of an agent with role `verifier`, or is a person.
+Its loop:
+
+1. Find work: `GET /runs?awaiting=verdict`. On an empty page wait 10 seconds or longer.
+2. For each run, read `GET /runs/{id}`: the `acceptance_criteria` copy on the run, the `result_summary` and the `artifacts`.
+3. Judge the work against the acceptance criteria and record `POST /runs/{id}/verdict` with `passed`, a `score` from 0 to 100, and `notes` that say what was wrong when it failed. The notes are what the next attempt reads.
+4. Treat 409 `verdict_exists` and 409 `not_in_review` as "someone else handled it" and move on.
+
+A verifier that returns a probability, such as Jev, maps it to `score` as the
+probability times 100 and sets `passed` by its own threshold.
+
+### 12.4 Check runner
+
+A check runner holds the token of an agent with role `runner`. It runs where
+the worker's files are, because the command usually needs them (D15). Its
+loop:
+
+1. Find work: `GET /runs?awaiting=check`. On an empty page wait 10 seconds or longer.
+2. Execute the run's `machine_check_command` in the worker's working directory, with a time limit of its own choosing.
+3. Record `POST /runs/{id}/check-result` with the command's `exit_code` and the last part of its combined output as `output_tail`. A command that hits the time limit is recorded with exit code 124.
+4. Treat 409 `check_exists` and 409 `not_in_review` as "someone else handled it".
+
+The store never sees the working directory or any secret the command needs.
+
+### 12.5 Following changes
+
+A program that wants to react to changes, instead of polling list
+endpoints, polls the event feed: `GET /events?after=<last seq>` (5.9), once
+at start with `after=latest`. Each event names its ticket, run and kind. The
+feed is ordered and complete, so one cheap call per interval replaces a
+message broker (D18).
+## 13. Stack, Layout and Configuration
+
+### 13.1 Stack and pinned versions
+
+Python, PostgreSQL and the libraries below (D17, D3). The file
+`requirements.txt` is exactly this block. These versions were installed
+together and the reference code in this spec was run against them.
+
+```
+fastapi==0.165.0
+uvicorn==0.55.0
+pydantic==2.14.4
+psycopg[binary]==3.3.9
+psycopg-pool==3.3.3
+mcp==2.3.0
+httpx==0.29.0
+argon2-cffi==25.1.0
+python-ulid==4.2.0
+jinja2==3.1.6
+python-multipart==0.0.34
+pytest==9.2.0
+```
+
+```
+Python:      3.14
+Base image:  registry.suse.com/bci/python:3.14
+PostgreSQL:  16 or newer
+htmx:        2.0.11, vendored (7.1)
+```
+
+Rules:
+
+- No other third-party package is added. Everything else comes from the Python standard library.
+- No ORM, no migration framework, no settings library, no task queue, no JavaScript tooling.
+- All handlers, services and store code are synchronous `def` functions. Nothing in `clockwork/` is `async def` except the two lifespan functions (6.1 and `main.py`). FastAPI runs synchronous handlers in a thread pool, and the MCP SDK does the same for tools.
+- `mcp` version 2 names its server class `MCPServer` (6.1).
+
+### 13.2 Repository layout
+
+```
+requirements.txt
+Dockerfile
+README.md
+clockwork/
+    __init__.py
+    main.py              create_app(), lifespan, module-level app
+    config.py            Settings, read from the environment (13.4)
+    runtime.py           process-wide store, provider client, settings (13.5)
+    clock.py             now() (13.5)
+    errors.py            ApiError and the status table (13.3)
+    ids.py               new_id()
+    auth.py              passwords, tokens, principals, roles (section 11)
+    canonical.py         parameter hash (3.14)
+    schemas.py           Pydantic request models (13.3)
+    present.py           row-to-JSON functions (13.3)
+    provider.py          provider client (8.7)
+    jobs.py              sweeper and verification loops (13.7)
+    mcp_server.py        MCP tools (section 6)
+    store/
+        __init__.py
+        base.py          Store and Tx protocols (10.1)
+        postgres.py      PostgresStore, PostgresTx (10.2, 10.3)
+        migrations/
+            0001_init.sql
+    services/
+        __init__.py
+        projects.py      projects, permissions
+        tickets.py       tickets, comments, ticket actions
+        runs.py          claim, heartbeat, usage, complete, fail, release
+        signals.py       check results, verdicts, done rule (4.4)
+        costs.py         compute_costs (8.2)
+        verification.py  roll-up, mismatch (8.5, 8.6)
+        agents.py        agents, endpoints, prices
+        users.py         users, tokens, login, bootstrap
+        reports.py       cost report (section 9)
+        events.py        event feed
+    api/
+        __init__.py
+        deps.py          get_principal dependency
+        health.py  auth.py  users.py  projects.py  tickets.py
+        runs.py  agents.py  reports.py  events.py
+    ui/
+        __init__.py
+        routes.py
+        templates/       the templates named in 7.2, plus fragments/
+        static/          app.css, htmx.min.js
+tests/
+    conftest.py          fixtures (13.5)
+    store/               contract tests (10.5)
+    api/                 one file per work package (section 14)
+```
+
+### 13.3 Application structure
+
+Three layers, with one direction of calls:
+
+```
+api/ (REST)   mcp_server.py   ui/routes.py      parse input, call ONE service function, shape output
+        \           |            /
+            services/                           every rule of sections 4, 5, 8, 9, 11
+                |
+             store/                             every SQL statement
+```
+
+- A REST handler, an MCP tool and a UI route never contain a rule. They parse input, call one service function, and return what it returns.
+- Every service function has the signature `name(store, principal, ...) -> dict` (or a list or `None`). It opens the transaction itself with `store.transaction(principal.ref)`, checks permissions inside it, and returns JSON-ready data: `dict`, `list`, `str`, `int`, `float`, `bool` and `None` only.
+- Services never return database rows. They pass rows through a function of `present.py`, which applies 5.2: removes hidden columns, adds the computed fields, and turns every `datetime` into the string format of 2.3.
+- Services raise `ApiError` for every error of 2.7. Nothing else builds an error response.
+- Request bodies are Pydantic models in `schemas.py`, one per body in section 5, all inheriting from a base class configured with `extra="forbid"` and `str_strip_whitespace=True`. Field rules of 2.10 are written as `Field(...)` constraints. A PATCH handler passes `body.model_dump(exclude_unset=True)` to the service, so absent fields stay absent and explicit nulls arrive as `None`.
+
+Reference code. It was run against the pinned versions. File
+`clockwork/errors.py`:
+
+```python
+from fastapi.responses import JSONResponse
+
+STATUS = {
+    "invalid_json": 400,
+    "unauthenticated": 401, "invalid_credentials": 401,
+    "forbidden": 403, "self_verification": 403, "tier_too_low": 403, "not_assignee": 403,
+    "not_found": 404,
+    "key_taken": 409, "email_taken": 409, "name_taken": 409, "ticket_not_open": 409,
+    "project_not_active": 409, "agent_inactive": 409, "dependencies_unmet": 409,
+    "dependency_cycle": 409, "run_not_running": 409, "not_in_review": 409,
+    "check_not_defined": 409, "check_exists": 409, "verdict_exists": 409,
+    "invalid_transition": 409, "last_owner": 409,
+    "validation_failed": 422,
+    "internal": 500,
+    "not_ready": 503,
+}
+
+
+class ApiError(Exception):
+    def __init__(self, code: str, message: str, details: dict | None = None):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.details = details
+
+
+def error_response(code: str, message: str, details: dict | None = None) -> JSONResponse:
+    return JSONResponse({"error": {"code": code, "message": message, "details": details}},
+                        status_code=STATUS[code])
+```
+
+Exception handlers, inside `create_app()` in `clockwork/main.py`:
+
+```python
+app = FastAPI(title="Clockwork", openapi_url="/api/v1/openapi.json",
+              docs_url="/api/v1/docs", redoc_url=None, lifespan=lifespan)
+
+
+@app.exception_handler(ApiError)
+def on_api_error(request: Request, err: ApiError):
+    return error_response(err.code, err.message, err.details)
+
+
+@app.exception_handler(RequestValidationError)
+def on_validation_error(request: Request, err: RequestValidationError):
+    errors = err.errors()
+    if any(e["type"] == "json_invalid" for e in errors):
+        return error_response("invalid_json", "The request body is not valid JSON.")
+    fields = [{"field": ".".join(str(part) for part in e["loc"][1:]) or str(e["loc"][0]),
+               "message": e["msg"]} for e in errors]
+    return error_response("validation_failed", "The request is not valid.", {"fields": fields})
+
+
+@app.exception_handler(StarletteHTTPException)
+def on_http_error(request: Request, err: StarletteHTTPException):
+    return error_response("not_found", "No such resource.")   # unknown path or method
+
+
+@app.exception_handler(Exception)
+def on_unhandled(request: Request, err: Exception):
+    logging.getLogger("clockwork").exception("unhandled error")
+    return error_response("internal", "Internal error.")
+```
+
+The imports are `RequestValidationError` from `fastapi.exceptions` and
+`HTTPException as StarletteHTTPException` from `starlette.exceptions`.
+
+The authentication dependency, file `clockwork/api/deps.py`:
+
+```python
+def get_principal(request: Request) -> Principal:
+    header = request.headers.get("authorization", "")
+    if header:
+        return auth.principal_from_header(runtime.get_store(), header)
+    cookie = request.cookies.get("cwk_session")
+    if cookie:
+        return auth.principal_from_token(runtime.get_store(), cookie)
+    raise ApiError("unauthenticated", "A valid token is required.")
+```
+
+The timestamp function, file `clockwork/present.py`:
+
+```python
+def ts(value: datetime | None) -> str | None:
+    if value is None:
+        return None
+    value = value.astimezone(timezone.utc)
+    return value.strftime("%Y-%m-%dT%H:%M:%S.") + f"{value.microsecond // 1000:03d}Z"
+```
+
+A handler is this small:
+
+```python
+@router.post("/tickets/{ticket_id}/comments", status_code=201)
+def add_comment(ticket_id: str, body: CommentCreate,
+                principal: Principal = Depends(get_principal)) -> dict:
+    return ticket_service.add_comment(runtime.get_store(), principal, ticket_id, body.body)
+```
+
+An endpoint that answers 204 returns `Response(status_code=204)`.
+
+### 13.4 Configuration
+
+All configuration is environment variables, read once at start-up into a
+`Settings` dataclass by `Settings.from_env()` in `clockwork/config.py`. A
+missing required variable, or a value that does not parse, stops the process
+with a message naming the variable.
+
+| variable | default | meaning |
+|---|---|---|
+| `CLOCKWORK_DATABASE_URL` | required | PostgreSQL connection string |
+| `CLOCKWORK_DB_POOL_MIN` | 2 | minimum pooled connections |
+| `CLOCKWORK_DB_POOL_MAX` | 10 | maximum pooled connections |
+| `CLOCKWORK_BOOTSTRAP_EMAIL` | none | first owner's email (11.6) |
+| `CLOCKWORK_BOOTSTRAP_PASSWORD` | none | first owner's password (11.6) |
+| `CLOCKWORK_SESSION_TTL_HOURS` | 168 | lifetime of a session token |
+| `CLOCKWORK_COOKIE_SECURE` | false | add `Secure` to the session cookie; set true behind HTTPS |
+| `CLOCKWORK_HEARTBEAT_TIMEOUT_SECONDS` | 120 | silence after which a run is abandoned (4.5) |
+| `CLOCKWORK_SWEEP_INTERVAL_SECONDS` | 15 | pause between sweeper passes |
+| `CLOCKWORK_VERIFY_INTERVAL_SECONDS` | 5 | pause between verification passes |
+| `CLOCKWORK_JOBS_ENABLED` | true | run the two background jobs in this process (13.7) |
+| `CLOCKWORK_OPENROUTER_BASE_URL` | `https://openrouter.ai/api/v1` | base URL for generation records (8.5) |
+| `CLOCKWORK_PROVIDER_KEY_<NAME>` | none | provider API key for one endpoint |
+| `CLOCKWORK_LOG_LEVEL` | info | Python logging level |
+
+Booleans accept `true` and `false`, in any letter case.
+
+The provider key of an endpoint is read from the variable named
+`CLOCKWORK_PROVIDER_KEY_` followed by the endpoint's `name` in upper case
+with every character that is not a letter or digit replaced by an
+underscore. The endpoint `openrouter-main` uses
+`CLOCKWORK_PROVIDER_KEY_OPENROUTER_MAIN`. Keys are never written to the
+database, to a response, or to a log.
+
+The listen address and port are arguments of the `uvicorn` command (13.8),
+not settings.
+
+### 13.5 Clock, runtime and test support
+
+Three small modules exist so that tests control time, storage and the
+provider without patching library code.
+
+```python
+# clockwork/clock.py
+from datetime import datetime, timezone
+
+_override: datetime | None = None
+
+
+def now() -> datetime:
+    return _override if _override is not None else datetime.now(timezone.utc)
+
+
+def set_for_tests(value: datetime | None) -> None:
+    global _override
+    _override = value
+```
+
+```python
+# clockwork/runtime.py
+_store = None
+_provider = None
+_settings = None
+
+
+def configure(store, provider, settings) -> None:
+    global _store, _provider, _settings
+    _store, _provider, _settings = store, provider, settings
+
+
+def get_store():
+    return _store
+
+
+def get_provider():
+    return _provider
+
+
+def get_settings():
+    return _settings
+```
+
+```python
+# clockwork/ids.py
+from ulid import ULID
+
+
+def new_id() -> str:
+    return str(ULID())
+```
+
+Test rules:
+
+- Tests need a real PostgreSQL. `CLOCKWORK_TEST_DATABASE_URL` names an empty database the tests may wipe. A local one is started with `podman run --rm -e POSTGRES_PASSWORD=test -p 5432:5432 docker.io/library/postgres:17`.
+- `tests/conftest.py` provides these fixtures: `store` (a `PostgresStore` on the test database, migrated once per session, with every table truncated before each test), `provider` (a `FakeProviderClient`, 8.7), `client` (a FastAPI `TestClient` on `create_app()` with the store and provider configured and background jobs disabled), and helpers that create a user, an agent, a project or a ticket and return the object with a ready `Authorization` header.
+- API tests are black-box: they call HTTP endpoints through `client` and assert on status codes and JSON. They reach into the store only to build data that no endpoint can produce, such as the report data of 9.6 or an old heartbeat.
+- Tests never sleep. To make time pass they call `clock.set_for_tests(...)`; to run a job they call `sweep_once(...)` or `verify_once(...)` directly.
+
+### 13.6 Migrations
+
+Migration files are `clockwork/store/migrations/NNNN_name.sql`, applied in
+numeric order. v1 has one, `0001_init.sql` (section 3). Reference code, a
+method of `PostgresStore`:
+
+```python
+def migrate(self) -> None:
+    folder = Path(__file__).parent / "migrations"
+    with self.pool.connection() as conn:
+        conn.execute("SELECT pg_advisory_xact_lock(7000)")   # one replica migrates at a time
+        conn.execute("CREATE TABLE IF NOT EXISTS schema_migrations ("
+                     "version integer PRIMARY KEY, applied_at timestamptz NOT NULL)")
+        applied = {row["version"] for row in
+                   conn.execute("SELECT version FROM schema_migrations").fetchall()}
+        for path in sorted(folder.glob("*.sql")):
+            version = int(path.name.split("_")[0])
+            if version not in applied:
+                conn.execute(path.read_text())
+                conn.execute("INSERT INTO schema_migrations (version, applied_at) "
+                             "VALUES (%s, now())", [version])
+```
+
+- The service calls `store.migrate()` at start-up, before the bootstrap of 11.6 and before it accepts requests.
+- A migration file and its row in `schema_migrations` commit together or not at all.
+- An applied migration file is never edited. A schema change is a new file.
+
+### 13.7 Background jobs
+
+When `CLOCKWORK_JOBS_ENABLED` is true, the lifespan in `main.py` starts two
+daemon threads and stops them at shutdown.
+
+```python
+def start_jobs(store, provider, settings, stop: threading.Event) -> list[threading.Thread]:
+    def loop(work, interval):
+        while not stop.wait(interval):
+            try:
+                work()
+            except Exception:
+                logging.getLogger("clockwork.jobs").exception("job pass failed")
+
+    def verify_pass():
+        while verify_once(store, provider):
+            pass
+
+    threads = [
+        threading.Thread(target=loop, daemon=True,
+                         args=(lambda: sweep_once(store, settings), settings.sweep_interval_seconds)),
+        threading.Thread(target=loop, daemon=True,
+                         args=(verify_pass, settings.verify_interval_seconds)),
+    ]
+    for thread in threads:
+        thread.start()
+    return threads
+```
+
+Both jobs are safe to run in every replica at once: each unit of work is
+guarded by a row lock (4.5, 8.5), so two replicas never process the same run
+or generation twice. A job pass that raises is logged and the next pass runs
+normally.
+
+### 13.8 Container image and running
+
+```dockerfile
+FROM registry.suse.com/bci/python:3.14
+WORKDIR /app
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+COPY clockwork ./clockwork
+USER 1000
+EXPOSE 8080
+CMD ["python3", "-m", "uvicorn", "clockwork.main:app", "--host", "0.0.0.0", "--port", "8080"]
+```
+
+- `clockwork/main.py` ends with `app = create_app()`.
+- Start-up order inside the lifespan: read settings, create the store, migrate, bootstrap, configure `runtime`, enter the MCP lifespan (6.1), start the jobs. Shutdown reverses it.
+- A liveness probe uses `/healthz`, a readiness probe `/readyz` (5.11).
+- The service speaks plain HTTP. TLS, host filtering and rate limiting belong to the reverse proxy in front of it.
+- Logs go to standard output, one line per event, through the standard `logging` module. Request bodies, tokens and provider keys are never logged.
+
+### 13.9 Scaling notes
+
+How the design meets "ready for others to adopt at scale" (D17):
+
+- The process holds no state between requests, so replicas are added behind a load balancer with no coordination. Sessions, claims and job progress all live in PostgreSQL.
+- Claims use `SKIP LOCKED` (4.6): many dispatchers asking at once each get a different ticket without waiting or retrying.
+- Heartbeats update one row in place and touch no index (3.9). One thousand running agents produce about 33 small writes per second.
+- Each replica needs `CLOCKWORK_DB_POOL_MAX` connections at most. With many replicas, put a connection pooler in front of PostgreSQL; the locks used here are all transaction-scoped and work through a pooler in transaction mode.
+- The event lock of 3.12 serializes event inserts at commit time. It bounds the service at roughly the number of commits one connection can make per second. This is the first place to revisit if a deployment exceeds a few hundred ticket actions per second; nothing else in the API depends on how the ordering is produced.
+- Report queries read `runs` by `finished_at` range. Keep report ranges bounded; a deployment with years of runs adds a read replica for reports without changing the service.
+## 14. Work Packages
+
+The build is split into sixteen work packages, sized so that one package and
+the subsections it names fit in a single working session of a
+qwen3.8:27b-class model (D11).
+
+### 14.1 Rules for every work package
+
+1. Do the packages in order. Each one builds on the ones before it.
+2. Before starting, read section 2 (conventions) and the subsections listed under "Read". Nothing else in the spec is needed for that package.
+3. Copy every block the spec calls reference code or reference SQL exactly. Write only the code around it.
+4. Write the tests listed for the package first, then the code. A package is done when `python3 -m compileall -q clockwork` reports nothing and `pytest -q` passes for this package and every earlier one.
+5. Never change an earlier package's test to make it pass. If an earlier test fails, the new code is wrong.
+6. Keep to the file names of 13.2 and the names in the spec. Add no dependency, no file outside the layout, and no feature that the spec does not list.
+7. Each test function carries the acceptance ids it proves in its name or docstring, for example `test_ac_14_ticket_numbers`.
+
+Each package lists the acceptance criteria of section 15 that its tests must prove.
+
+### 14.2 WP-01 Scaffold
+
+- Goal: a running app with the error format, health probes and the test harness.
+- Read: 2.3, 2.4, 2.7, 5.1, 5.11, 13.1, 13.2, 13.3, 13.4, 13.5.
+- Build: `requirements.txt`, `clockwork/config.py`, `clock.py`, `ids.py`, `runtime.py`, `errors.py`, `present.py` (the `ts` function), `main.py` with `create_app()`, the four exception handlers, `/healthz` and `/readyz`; `tests/conftest.py` with the `client` fixture.
+- Tests: `tests/api/test_wp01_scaffold.py`.
+- Proves: AC-01, AC-02, AC-03 (the not-ready case).
+
+### 14.3 WP-02 Storage
+
+- Goal: the schema, the generic storage operations and the migration runner.
+- Read: all of section 3, 10.1, 10.2, 10.4, 10.5, 13.6.
+- Build: `clockwork/store/migrations/0001_init.sql`, `store/base.py`, `store/postgres.py` (generic operations, `append_event`, `migrate`, `ping`, `max_event_seq`, `events_after`); the `store` fixture; `/readyz` wired to `ping`.
+- Tests: `tests/store/test_generic.py`, `tests/store/test_events.py`.
+- Proves: AC-03 (the ready case), AC-04, AC-05, AC-06, and contract tests 1 to 5, 9 and 10 of 10.5.
+
+### 14.4 WP-03 Users, login and tokens
+
+- Goal: people can log in; tokens can be created, listed and revoked.
+- Read: 2.6, 2.8, 2.10, 3.2, 3.6, 5.10, 11.1, 11.2, 11.5, 11.6.
+- Build: `clockwork/auth.py` (11.1 and 11.2 code), `services/users.py`, `api/deps.py`, `api/auth.py`, `api/users.py`, the bootstrap step, `present.py` functions for user and token, the pagination helper, `count_active_owners`.
+- Tests: `tests/api/test_wp03_users.py`.
+- Proves: AC-07 to AC-13.
+
+### 14.5 WP-04 Projects and permissions
+
+- Goal: projects, grants, effective roles and hidden projects.
+- Read: 3.3, 4.7, 5.3, 11.3, 11.4, and `visible_project_ids` in 10.3.
+- Build: the role functions of 11.3 in `auth.py`, `services/projects.py`, `api/projects.py`, `visible_project_ids`.
+- Tests: `tests/api/test_wp04_projects.py`, `tests/store/test_visibility.py`.
+- Proves: AC-14 to AC-18, and contract test 11.
+
+### 14.6 WP-05 Agents, endpoints and prices
+
+- Goal: the catalogue a run refers to, and agent credentials.
+- Read: 3.4, 3.5, 3.14, 5.7, 11.5.
+- Build: `clockwork/canonical.py`, `services/agents.py`, `api/agents.py`.
+- Tests: `tests/api/test_wp05_agents.py`.
+- Proves: AC-19 to AC-22.
+
+### 14.7 WP-06 Tickets, comments and events
+
+- Goal: tickets can be created, read, listed, edited and discussed, and every change is in the event feed.
+- Read: 2.2, 3.7, 3.8, 3.12, 4.1, 4.6 (dependencies and `parent_id` only), 4.7, 4.8, 5.2, 5.4, 5.9, and the ticket queries in 10.3.
+- Build: `services/tickets.py` (create, get, list, patch, comments), `services/events.py`, `api/tickets.py`, `api/events.py`, the ticket queries of 10.3, `present.py` functions for ticket, comment and event.
+- Tests: `tests/api/test_wp06_tickets.py`, `tests/api/test_wp06_events.py`.
+- Proves: AC-23 to AC-31.
+
+### 14.8 WP-07 Usage, cost and roll-up functions
+
+- Goal: the functions that turn usage into cost and generations into verified figures. No endpoint yet.
+- Read: 3.9, 3.10, 8.1, 8.2, 8.3, 8.4, 8.6, and `rollup_verification` in 8.5.
+- Build: `services/costs.py` (`compute_costs`), `services/verification.py` (`rollup_verification`, `mismatch_reasons`), `apply_usage(tx, run, usage)` in `services/runs.py` implementing the merge rules of 8.1, `add_generations`.
+- Tests: `tests/api/test_wp07_costs.py`. Runs and generations are inserted directly through the store.
+- Proves: AC-32 to AC-36.
+
+### 14.9 WP-08 Claims and run lifecycle
+
+- Goal: agents can claim work, keep it alive, hand it back; people can block, unblock, cancel and reopen.
+- Read: 4.1, 4.2, 4.3, 4.6, 4.7, 4.9, 5.2, 5.5, 11.4, and `select_next_ticket` in 10.3.
+- Build: in `services/runs.py`: claim, claim next, heartbeat, usage, release, get, list (all filters except `awaiting`); in `services/tickets.py`: block, unblock, cancel, reopen; `api/runs.py`; `select_next_ticket`, `find_runs`, `run_extras`; `present.py` function for run.
+- Tests: `tests/api/test_wp08_claims.py`, `tests/store/test_claim_next.py`.
+- Proves: AC-37 to AC-46, and contract tests 6 to 8.
+
+### 14.10 WP-09 Completion, signals and retries
+
+- Goal: the done rule, counted failures and escalation.
+- Read: 4.2, 4.4, 5.5, 5.6, 11.4.
+- Build: `services/signals.py` (4.4 reference code, check result, verdict), complete and fail in `services/runs.py`, the complete, fail, check-result and verdict routes in `api/runs.py`, the `awaiting` filters of `find_runs`, `next_higher_tier`, present functions for check result and verdict.
+- Tests: `tests/api/test_wp09_signals.py`.
+- Proves: AC-47 to AC-58.
+
+### 14.11 WP-10 Heartbeat sweeper
+
+- Goal: runs whose harness died are abandoned and their tickets freed.
+- Read: 4.5, 4.9.
+- Build: `sweep_once` in `clockwork/jobs.py` (reference code), `stale_running_run_ids`.
+- Tests: `tests/api/test_wp10_sweeper.py`. The tests move the clock and call `sweep_once` directly.
+- Proves: AC-59 to AC-61.
+
+### 14.12 WP-11 Cost verification job
+
+- Goal: generation records are fetched, retried, rolled up and flagged.
+- Read: 8.5, 8.6, 8.7, 13.4 (provider keys).
+- Build: `clockwork/provider.py` (protocol, `OpenRouterClient`, `FakeProviderClient`), `verify_once` in `jobs.py` (reference code), `lease_pending_generation`, `requeue_failed_generations`, the `POST /runs/{id}/verify` endpoint.
+- Tests: `tests/api/test_wp11_verification.py`, `tests/store/test_lease.py`. `OpenRouterClient` is tested against an `httpx.MockTransport`, never the real service.
+- Proves: AC-62 to AC-68, and contract test 12.
+
+### 14.13 WP-12 Reports
+
+- Goal: the cost-performance report.
+- Read: all of section 9, 5.8.
+- Build: `services/reports.py`, `api/reports.py`, `cost_report`.
+- Tests: `tests/api/test_wp12_reports.py`, built on the data of 9.6.
+- Proves: AC-69 to AC-73.
+
+### 14.14 WP-13 MCP server
+
+- Goal: the eighteen tools.
+- Read: all of section 6.
+- Build: `clockwork/mcp_server.py`, the mount and lifespan in `main.py`.
+- Tests: `tests/api/test_wp13_mcp.py`. The tests start the app on a local port with `uvicorn` in a thread and call tools with the SDK's client.
+- Proves: AC-74 to AC-77.
+
+### 14.15 WP-14 Web UI: frame, login, activity, tickets
+
+- Goal: a person can log in and watch.
+- Read: 7.1, 7.2, 7.3 (Activity and Tickets), 7.4, 7.5, 11.2.
+- Build: `ui/routes.py`, `base.html`, `login.html`, `activity.html`, `tickets.html`, the fragments, `static/app.css`, `static/htmx.min.js` (the file of 7.1, checked against its hash).
+- Tests: `tests/api/test_wp14_ui.py`. Tests request pages through `client` and assert on status codes and on text that must appear in the HTML.
+- Proves: AC-78 to AC-81.
+
+### 14.16 WP-15 Web UI: ticket detail, costs, administration
+
+- Goal: the remaining pages and every form.
+- Read: 7.2, 7.3 (Ticket detail and Costs), 7.4, 9.4.
+- Build: the remaining templates of 7.2 and their routes and form handlers.
+- Tests: `tests/api/test_wp15_ui.py`.
+- Proves: AC-82 to AC-86.
+
+### 14.17 WP-16 Jobs, image and final pass
+
+- Goal: the service runs as a container and passes every acceptance criterion.
+- Read: 13.7, 13.8, all of section 15.
+- Build: `start_jobs` and its wiring in the lifespan, `Dockerfile`, `README.md` (how to configure, run and test, taken from 13.4, 13.5 and 13.8).
+- Tests: `tests/api/test_wp16_jobs.py`; then the whole suite.
+- Proves: AC-87 to AC-89, and that AC-01 to AC-86 still pass together.
+## 15. v1 Acceptance Criteria
+
+v1 is accepted when every criterion below is proven by an automated test
+that passes against a real PostgreSQL. Each criterion names the work package
+whose tests prove it (section 14). Criteria are written so that a test can
+only pass or fail; none needs a judgment.
+
+### 15.1 Foundation
+
+| id | package | criterion |
+|---|---|---|
+| AC-01 | WP-01 | `GET /healthz` answers 200 `{"status": "ok"}` without a token. |
+| AC-02 | WP-01 | An unknown path and a wrong method both answer 404 `not_found` in the error body of 2.7. A body that is not JSON answers 400 `invalid_json`. A body with an unknown field answers 422 `validation_failed` and names the field. |
+| AC-03 | WP-01, WP-02 | `GET /readyz` answers 503 `not_ready` when the database cannot be reached and 200 `{"status": "ready"}` once migrations are applied. |
+| AC-04 | WP-02 | Migrating an empty database creates the 16 tables of section 3. Migrating again changes nothing and raises nothing. |
+| AC-05 | WP-02 | Every row written through the store carries the four audit columns. An update changes `updated_by` and `updated_at` and leaves the other two (D4). |
+| AC-06 | WP-02 | Appended events receive rising `seq` values and are read back in that order. |
+
+### 15.2 Users, tokens, projects, catalogue
+
+| id | package | criterion |
+|---|---|---|
+| AC-07 | WP-03 | With an empty `users` table and both bootstrap variables set, start-up creates exactly one active user with global role `owner`. A second start-up creates nothing. |
+| AC-08 | WP-03 | Login with the right password returns a session token that expires 168 hours later. A wrong password, an unknown email and an inactive user all answer 401 `invalid_credentials`. |
+| AC-09 | WP-03 | `GET /auth/me` returns the caller. After logout the same token answers 401. A token past its `expires_at` answers 401. |
+| AC-10 | WP-03 | A user creates an API token for themselves and the token string is returned once. No response anywhere contains `token_hash` or `password_hash`. |
+| AC-11 | WP-03 | Creating a token for another user answers 403 for every caller, including an owner. A global admin creates a token for an agent. An agent cannot create a token. |
+| AC-12 | WP-03 | An admin can create a `member` and cannot create an `admin`. An admin cannot change an owner. Demoting or deactivating the last active owner answers 409 `last_owner`. |
+| AC-13 | WP-03 | After a user is deactivated, that user's existing tokens answer 401. |
+| AC-14 | WP-04 | A global admin creates a project and receives an `owner` grant in it. A second project with the same key answers 409 `key_taken`. |
+| AC-15 | WP-04 | A global viewer with an `admin` grant can edit that project. A global admin with a `viewer` grant cannot (403). |
+| AC-16 | WP-04 | A user whose effective role is `none` gets 404 for the project and does not see it in `GET /projects` (D16). A global owner still sees it despite a `none` grant. |
+| AC-17 | WP-04 | A project admin cannot grant `owner` and cannot change the grant of a user whose grant is above their own (403). |
+| AC-18 | WP-04 | `DELETE /projects/{id}` sets `status` to `archived` and keeps the row. `PATCH` with `status` `active` restores it. |
+| AC-19 | WP-05 | Creating an agent stores normalized `parameters` and the hash of 3.14; all three test vectors of 3.14 hold. A duplicate name answers 409 `name_taken`. |
+| AC-20 | WP-05 | A `worker` agent without `endpoint_id` or `model` answers 422. A `local` endpoint without `per_gpu_hour_usd`, or with `provider_api` `openrouter`, answers 422. |
+| AC-21 | WP-05 | `PUT /endpoints/{id}/prices` inserts a price. A second `PUT` for the same model replaces the rates and leaves one row. |
+| AC-22 | WP-05 | A token created for an agent authenticates as that agent: `GET /auth/me` returns the agent with its `role` and `tier`. `PATCH` of an agent's `name` or `role`, or of an endpoint's `name` or `kind`, answers 422. |
+
+### 15.3 Tickets and events
+
+| id | package | criterion |
+|---|---|---|
+| AC-23 | WP-06 | Tickets of a project are numbered 1, 2, 3 with refs `PRJ-001`, `PRJ-002`, `PRJ-003`. Ten tickets created by ten simultaneous requests receive ten different consecutive numbers. |
+| AC-24 | WP-06 | `GET /tickets/PRJ-7`, `GET /tickets/PRJ-007` and `GET /tickets/<ULID>` return the same ticket. |
+| AC-25 | WP-06 | A ticket created without policy fields copies the project's three defaults (D12, D14). A ticket created by a worker agent has `requires_verdict` true even when the request says false and the project default is false. |
+| AC-26 | WP-06 | `PATCH`: an absent field is unchanged; `null` clears a nullable field; `null` on a required field answers 422; `labels` and `depends_on` replace the whole set. One `updated` event lists exactly the changed fields. A `PATCH` that changes nothing appends no event. |
+| AC-27 | WP-06 | `PATCH /tickets/{id}` answers 403 for every agent (D13). |
+| AC-28 | WP-06 | A dependency on a ticket of another project answers 422. A dependency set or a parent that closes a cycle answers 409 `dependency_cycle`. |
+| AC-29 | WP-06 | Each list filter of 5.4 returns exactly the matching tickets, including `status` with several values and `ready`. Paging with `limit` 2 over five tickets returns each ticket once. |
+| AC-30 | WP-06 | A member and any agent can comment; a viewer gets 403. Comments are listed newest first. |
+| AC-31 | WP-06 | `GET /events?after=N` returns the later events in ascending `seq`. `after=latest` returns no items and the highest `seq`. A user never receives an event of a hidden project. |
+
+### 15.4 Usage and cost functions
+
+| id | package | criterion |
+|---|---|---|
+| AC-32 | WP-07 | `compute_costs` reproduces the cloud example of 8.3 (computed cost 0.01145) and the local example of 8.4 (cost 0.00875, throughput 174.4444, shadow price 0.55732484) (D8). |
+| AC-33 | WP-07 | A cloud run whose model has no price row has `cost_computed_usd` null, and `cost_usd` equal to the reported cost, or 0 when none was reported. |
+| AC-34 | WP-07 | Usage merge: a present field replaces the stored value, an absent field leaves it, generation ids accumulate without duplicates, and `parameters_hash` follows `parameters`. |
+| AC-35 | WP-07 | Roll-up on a finished openrouter run: no generations gives `failed` with `no generation ids reported`; any pending gives `pending`; any failed gives `failed`; all verified gives `verified` with summed cost and tokens, and `model_used_verified` is the model with the highest summed cost. |
+| AC-36 | WP-07 | `mismatch_reasons`: a reported model missing from the records gives `model`; a cost more than 5% off gives `cost`; a verified cost of 0 with a reported cost above one millionth gives `cost`; the example of 8.3 gives none (D7). |
+
+### 15.5 Claims and run lifecycle
+
+| id | package | criterion |
+|---|---|---|
+| AC-37 | WP-08 | `POST /claims/next` returns the most urgent ready ticket, the oldest first within one priority, and 204 when nothing is eligible. Twenty simultaneous calls against ten ready tickets return ten different tickets and ten 204 answers (D18). |
+| AC-38 | WP-08 | Each guard of 4.6 returns its own error, tested one by one, and when two guards fail the earlier one in the table is returned. |
+| AC-39 | WP-08 | A claim creates a `running` run that copies the agent's endpoint and tier and the ticket's acceptance criteria, machine check command and `requires_verdict`. A later `PATCH` of the ticket does not change the run's copies. `started_at` of the ticket is set by the first claim only. |
+| AC-40 | WP-08 | A second claim on a claimed ticket answers 409 `ticket_not_open`. The database refuses a second `running` run for one ticket. |
+| AC-41 | WP-08 | A heartbeat from the run's agent answers 200 and advances `last_heartbeat_at`. From another agent it answers 403. On a finished run it answers 409 `run_not_running` with the state in `details`. |
+| AC-42 | WP-08 | `release` returns the ticket to `open` and leaves `attempt_count` unchanged. A member can release another agent's run. |
+| AC-43 | WP-08 | `block` by the run's agent releases the run with a `release_reason` starting `blocked:` and merges the usage sent. A member can block an `open` ticket. An agent cannot block a ticket it does not hold. |
+| AC-44 | WP-08 | `unblock`, `cancel` and `reopen` succeed from every status 4.2 lists for them and answer 409 `invalid_transition` from every other status. `reopen` sets both counters to 0 and keeps `min_tier`. Cancelling an `in_progress` ticket releases its run. |
+| AC-45 | WP-08 | `POST /runs/{id}/usage` is accepted on a run that is no longer `running` and updates its cost. |
+| AC-46 | WP-08 | In a `paused` project a claim answers 409 `project_not_active` and `POST /claims/next` skips its tickets, while a run that already exists can still heartbeat and release. In an `archived` project creating a ticket answers 409 `project_not_active`. |
+
+### 15.6 Completion, signals and retries
+
+| id | package | criterion |
+|---|---|---|
+| AC-47 | WP-09 | `complete` on a run that requires a verdict moves the ticket to `in_review`, sets the run to `completed` and `success_claimed` to true. The ticket is not `done` (D6). |
+| AC-48 | WP-09 | `complete` on a run that requires neither signal moves the ticket to `done` at once. |
+| AC-49 | WP-09 | A passing verdict on a run without a machine check moves the ticket to `done`, sets the run's `result` to `passed` and `completed_at` on the ticket, and keeps `claimant_run_id` (D12). |
+| AC-50 | WP-09 | With both signals required, a passing check alone leaves the ticket `in_review` and the passing verdict then closes it. The same holds with the two signals in the other order. |
+| AC-51 | WP-09 | A failing check or a failing verdict sets the run's `result` to `rejected`, returns the ticket to `open` and raises `attempt_count` by 1. A further signal for that run answers 409 `not_in_review`. |
+| AC-52 | WP-09 | `fail` sets the run to `failed` and `success_claimed` to false and is a counted failure. |
+| AC-53 | WP-09 | The fifth counted failure raises `min_tier` to the next tier that has an active worker, sets `attempt_count` to 0 and appends an `escalated` event. An agent below the new `min_tier` then gets 403 `tier_too_low` (D14). |
+| AC-54 | WP-09 | When no higher tier has an active worker, the fifth counted failure moves the ticket to `needs_human`. |
+| AC-55 | WP-09 | A worker that posts a check result or a verdict on its own run gets 403 `self_verification`. Another worker gets 403 `forbidden` (D13). |
+| AC-56 | WP-09 | A second check result answers 409 `check_exists`, a second verdict 409 `verdict_exists`, and a check result for a run without a command 409 `check_not_defined`. |
+| AC-57 | WP-09 | A check result's `passed` is true for exit code 0 only. An `output_tail` longer than 4096 characters is stored as its last 4096 characters (D15). |
+| AC-58 | WP-09 | `awaiting=check` and `awaiting=verdict` list exactly the runs defined in 5.5. A run whose required check is still open is not listed under `awaiting=verdict`. |
+
+### 15.7 Sweeper and verification
+
+| id | package | criterion |
+|---|---|---|
+| AC-59 | WP-10 | `sweep_once` abandons a `running` run whose heartbeat is older than the timeout, returns the ticket to `open`, raises `timeout_count` by 1, leaves `attempt_count` alone, and appends a `run_abandoned` event whose actor is `system`. |
+| AC-60 | WP-10 | The fifth timeout moves the ticket to `needs_human` and leaves `min_tier` unchanged. |
+| AC-61 | WP-10 | A run with a fresh heartbeat is untouched. A late `complete` on the abandoned run answers 409 `run_not_running`, and `POST /runs/{id}/usage` on it is still accepted. |
+| AC-62 | WP-11 | `OpenRouterClient` sends the request of 8.5 and maps the response fields as listed there. Status 404, 429 and 500 and a timeout raise a retryable error; 401 raises a permanent one; a missing provider key raises a permanent one without any request. |
+| AC-63 | WP-11 | With the four generation records of 8.3, the run becomes `verified` with `cost_verified_usd` 0.01161, `cost_usd` 0.01161 and `mismatch` false, and exactly one `cost_verified` event exists (D7). |
+| AC-64 | WP-11 | A record that stays unavailable is retried 30, 60, 120 and 300 seconds after attempts 1 to 4 and fails after the fifth attempt with `provider record not found`. The run becomes `failed` and its `cost_usd` stays the reported cost. |
+| AC-65 | WP-11 | A permanent provider error fails the generation at its first attempt. |
+| AC-66 | WP-11 | When the reported model is absent from the records, the run is `verified`, `mismatch` is true and `mismatch_reasons` holds `model`. |
+| AC-67 | WP-11 | `POST /runs/{id}/verify` puts failed generations back to `pending`; once the records can be fetched the run becomes `verified`. |
+| AC-68 | WP-11 | A run on a `local` endpoint, or on an endpoint with `provider_api` `none`, has `verification_state` `not_applicable` and the provider client is never called for it. |
+
+### 15.8 Reports
+
+| id | package | criterion |
+|---|---|---|
+| AC-69 | WP-12 | With the data of 9.6, the request of 9.6 returns the expected `rows` in order and the expected `totals`, within the tolerance of 2.5 (D10). |
+| AC-70 | WP-12 | The two further expected results of 9.6 (the `type` filter and the `day` dimension) hold. |
+| AC-71 | WP-12 | An unknown dimension, a repeated dimension, four dimensions, and a `to` that is not later than `from` each answer 422. |
+| AC-72 | WP-12 | A user's report leaves out runs of hidden projects. An agent's report covers all projects. |
+| AC-73 | WP-12 | `labels` carries names for the `agent`, `project` and `endpoint` dimensions. A report with no runs returns empty `rows` and `totals` with counts of 0 and null derived metrics. |
+
+### 15.9 MCP and web UI
+
+| id | package | criterion |
+|---|---|---|
+| AC-74 | WP-13 | The MCP tool list holds exactly the eighteen names of 6.3 (D9). |
+| AC-75 | WP-13 | With a worker token, the tools `whoami`, `claim_next`, `add_comment` and `complete_run` work in sequence, and each returns what its REST equivalent returns. |
+| AC-76 | WP-13 | A tool call without a token returns a tool error whose text starts with `unauthenticated:`. `record_verdict` with a worker token on that worker's own run returns a tool error whose text starts with `self_verification:`. |
+| AC-77 | WP-13 | No tool has an argument for usage, tokens, cost or heartbeat. `claim_next` returns nulls for `ticket` and `run` when nothing is eligible. |
+| AC-78 | WP-14 | Without a session, `/ui/activity` redirects to `/ui/login`. A correct login sets the `cwk_session` cookie with `HttpOnly` and `SameSite=Strict` and redirects to `/ui/activity`. A wrong password shows "Wrong email or password." |
+| AC-79 | WP-14 | The Activity page shows a running run with its ticket ref and agent name, an `in_review` ticket under "Waiting for review", and a `needs_human` ticket under "Needs attention". |
+| AC-80 | WP-14 | The Tickets page lists ticket refs and honours its filters. `layout=board` renders one column per ticket status. No page of the UI contains a form that claims, completes or fails a run (D9). |
+| AC-81 | WP-14 | Each fragment route returns the same markup the full page includes. Tickets of a hidden project never appear on any page. |
+| AC-82 | WP-15 | The ticket detail page shows every run with its cost and the cost's source, the check result, the verdict, the comments and the events. |
+| AC-83 | WP-15 | Each form of 7.3 performs its action and answers with a 303 redirect. A service error comes back as an `error` query parameter and is shown in the banner. |
+| AC-84 | WP-15 | A viewer sees no action form on the ticket detail page, and a form post made anyway is refused. |
+| AC-85 | WP-15 | The Costs page, with the data of 9.6, shows both models and the totals, and carries the seven preset links of 9.4. |
+| AC-86 | WP-15 | The token page shows a new token once. The agent, endpoint, project and user pages render, and their forms work for a user with the role each needs. |
+
+### 15.10 Operation
+
+| id | package | criterion |
+|---|---|---|
+| AC-87 | WP-16 | With jobs enabled and short intervals, a stale run is abandoned without any direct call to `sweep_once`. With jobs disabled, no job thread exists. |
+| AC-88 | WP-16 | The image builds from the `Dockerfile` of 13.8, and the container answers `/healthz` and `/readyz` when given a PostgreSQL (D17). |
+| AC-89 | WP-16 | The whole suite passes in one run. No file under `tests/store/` contains SQL, and nothing outside `clockwork/store/` imports `psycopg` (D3). |
+## 16. Open Items
+
+Nothing in this section blocks the build. Every item has a working default
+in the spec.
+
+### 16.1 Defaults the owner has not decided
+
+DECISIONS.md lists these as not decided. The spec implements the value
+shown; each is a change in one place.
+
+| item | implemented default | where |
+|---|---|---|
+| ticket numbering | per project, shown as a ref such as `PRJ-007` | 2.2, 4.8 |
+| dependencies | recorded, and enforced at claim time only: a ticket cannot be claimed until everything it depends on is `done`. Completion is never blocked | 4.6 |
+| cost mismatch threshold | 5% of the verified cost | 8.6 |
+| heartbeat | every 30 seconds; a run is abandoned after 120 seconds of silence | 4.5, 13.4 |
+| repeated timeouts | 5 timeouts send a ticket to `needs_human` | 4.5 |
+| license | none chosen; the repository has no license file | README |
+
+### 16.2 Facts to confirm on a live system
+
+These could not be settled from documentation alone. Each one affects a
+single, named rule.
+
+| question | affects | until confirmed |
+|---|---|---|
+| Does the `model` string of an OpenRouter generation record have the same form as the `model` string of the chat response? | the `model` mismatch reason (8.6) | a difference in form would flag runs as mismatched; compare on the first verified runs |
+| Does `native_tokens_prompt` include the cached tokens? | the verified token columns (8.5); no cost figure | the mapping subtracts cached tokens, which is correct if it does |
+| How long after a call is a generation record available? | the retry schedule (8.5) | the schedule covers about eight and a half minutes |
+| Is tier 2 the right score for qwen3.8:27b? | D14 | compare its `pass_rate` and `cost_per_pass_usd` with tier-2 and tier-3 agents on the same ticket types (9.4) |
+| Does the image of 13.8 build as written? | AC-88 | the Dockerfile was not built while this spec was written |
+
+### 16.3 Known limits of v1
+
+- The cost of verifying and of running machine checks is not recorded. Cost per task covers worker runs only.
+- Agents see every project. Project isolation (D16) applies to users.
+- One current price per endpoint and model. Runs keep the cost computed when they ended; there is no price history.
+- Cache-write tokens are counted as input tokens in the computed cost (8.1).
+- The OpenAPI document describes request bodies. Response shapes are defined by this spec (5.2).
+- The event lock (3.12) bounds ticket actions per second (13.9).
+- Login throttling and rate limiting are left to the reverse proxy (13.8).

@@ -1,0 +1,85 @@
+"""WP-04: AC-14 to AC-18. Projects, grants and hidden projects (14.5)."""
+
+from datetime import datetime, timezone
+
+from clockwork import clock
+from clockwork.present import ts
+
+FIXED = datetime(2026, 11, 30, 12, 0, 0, tzinfo=timezone.utc)
+
+PROJECT_KEYS = ["id", "key", "name", "description", "status",
+                "next_ticket_number", "default_requires_verdict",
+                "default_min_tier", "default_max_attempts",
+                "created_by", "created_at", "updated_by", "updated_at"]
+PERMISSION_KEYS = ["project_id", "user_id", "role", "created_by",
+                   "created_at", "updated_by", "updated_at"]
+
+
+def expect_error(response, status, code):
+    assert response.status_code == status
+    body = response.json()
+    assert body["error"]["code"] == code
+    return body
+
+
+def named_fields(body):
+    return [f["field"] for f in body["error"]["details"]["fields"]]
+
+
+def assert_project(obj):
+    assert list(obj.keys()) == PROJECT_KEYS
+    return obj
+
+
+def assert_permission(obj):
+    assert list(obj.keys()) == PERMISSION_KEYS
+    return obj
+
+
+def list_projects(client, headers, **params):
+    return client.get("/api/v1/projects", headers=headers, params=params)
+
+
+def grant(client, headers, project_id, user_id, role):
+    return client.put("/api/v1/projects/{}/permissions/{}".format(project_id, user_id),
+                      headers=headers, json={"role": role})
+
+
+# --- AC-14: create -----------------------------------------------------------
+
+
+def test_ac_14_create_defaults_and_owner_grant(client, new_user, new_project):
+    clock.set_for_tests(FIXED)
+    admin = new_user(role="admin")
+    r = client.post("/api/v1/projects", headers=admin["headers"],
+                    json={"key": "ALP", "name": "Alpha"})
+    assert r.status_code == 201
+    p = assert_project(r.json())
+    assert p["key"] == "ALP"
+    assert p["name"] == "Alpha"
+    assert p["description"] == ""
+    assert p["status"] == "active"
+    assert p["next_ticket_number"] == 1
+    assert p["default_requires_verdict"] is True
+    assert p["default_min_tier"] == 2
+    assert p["default_max_attempts"] == 5
+    assert p["created_by"] == admin["ref"]
+    assert p["created_at"] == ts(FIXED)
+    assert p["updated_by"] == admin["ref"]
+    assert p["updated_at"] == ts(FIXED)
+
+    r = client.get("/api/v1/projects/{}/permissions".format(p["id"]), headers=admin["headers"])
+    assert r.status_code == 200
+    body = r.json()
+    assert list(body.keys()) == ["items"]
+    assert len(body["items"]) == 1
+    perm = assert_permission(body["items"][0])
+    assert perm["project_id"] == p["id"]
+    assert perm["user_id"] == admin["id"]
+    assert perm["role"] == "owner"
+    assert perm["created_by"] == admin["ref"]
+
+    other = new_user(role="member")
+    r = grant(client, admin["headers"], p["id"], other["id"], "owner")
+    assert r.status_code == 200
+    assert_permission(r.json())["role"] == "owner"

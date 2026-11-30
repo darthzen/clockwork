@@ -284,3 +284,35 @@ def test_ac_15_agents_read_everything_write_nothing(client, new_user, new_agent,
                             plain["id"], owner["id"]))]:
         expect_error(client.request(method, url, headers=agent["headers"),
                      403, "forbidden")
+
+
+# --- AC-16: hidden projects ---------------------------------------------------
+
+
+def test_ac_16_none_grant_hides_project(client, new_user, new_project):
+    a = new_project(key="ALP", grants={})
+    b = new_project(key="BRA")
+    owner = new_user(role="owner")
+    grant(client, owner["headers"], a["id"], owner["id"], "none")
+    member = new_user(role="member")
+    grant(client, owner["headers"], a["id"], member["id"], "none")
+
+    r = client.get("/api/v1/projects/{}".format(a["id"]), headers=owner["headers"])
+    assert r.status_code == 200
+    control = r.json()
+
+    body = expect_error(client.get("/api/v1/projects/{}".format(a["id"]),
+                                   headers=member["headers"]), 404, "not_found")
+    assert body == client.get("/api/v1/projects/01H00000000000000000000000",
+                              headers=member["headers"]).json()
+    for method, url in [("PATCH", "/api/v1/projects/{}".format(a["id"])),
+                        ("DELETE", "/api/v1/projects/{}".format(a["id"])),
+                        ("GET", "/api/v1/projects/{}/permissions".format(a["id"])),
+                        ("PUT", "/api/v1/projects/{}/permissions/{}".format(
+                            a["id"], member["id"]))]:
+        expect_error(client.request(method, url, headers=member["headers"),
+                     404, "not_found")
+    r = list_projects(client, member["headers"])
+    assert r.status_code == 200
+    keys = [p["key"] for p in r.json()["items"]]
+    assert "BRA" in keys and "ALP" not in keys

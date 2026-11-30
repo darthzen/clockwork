@@ -105,9 +105,12 @@ class PostgresTx:
 
 
 class PostgresStore:
-    def __init__(self, database_url: str, min_size: int = 2, max_size: int = 10):
+    def __init__(self, database_url: str, min_size: int = 2, max_size: int = 10,
+                 open: bool = True):
+        # open=False defers connecting to first use (spec 10.2 code shows no
+        # such parameter; tests need it so pool creation never blocks).
         self.pool = ConnectionPool(database_url, min_size=min_size, max_size=max_size,
-                                   kwargs={"row_factory": dict_row}, open=True)
+                                   kwargs={"row_factory": dict_row}, open=open)
 
     @contextmanager
     def transaction(self, actor: str):

@@ -103,6 +103,23 @@ class PostgresTx:
             "project_id": ticket["project_id"], "ticket_id": ticket["id"],
             "run_id": run_id, "kind": kind, "detail": detail or {}})
 
+    def max_event_seq(self) -> int:
+        row = self.conn.execute(
+            "SELECT COALESCE(max(seq), 0) AS m FROM ticket_events").fetchone()
+        return int(row["m"])
+
+    def events_after(self, after: int, project_ids: list | None = None,
+                     limit: int | None = None) -> list[dict]:
+        query = ("SELECT * FROM ticket_events WHERE seq > %s"
+                 + (" AND project_id = ANY(%s)" if project_ids is not None else "")
+                 + " ORDER BY seq" + (" LIMIT %s" if limit is not None else ""))
+        params: list = [after]
+        if project_ids is not None:
+            params.append(project_ids)
+        if limit is not None:
+            params.append(limit)
+        return self.conn.execute(query, params).fetchall()
+
 
 class PostgresStore:
     def __init__(self, database_url: str, min_size: int = 2, max_size: int = 10,
@@ -147,21 +164,3 @@ class PostgresStore:
             return True
         except (OperationalError, psycopg.Error):
             return False
-
-    def max_event_seq(self) -> int:
-        with self.pool.connection() as conn:
-            row = conn.execute("SELECT COALESCE(max(seq), 0) AS m FROM ticket_events").fetchone()
-        return int(row["m"])
-
-    def events_after(self, after: int, project_ids: list | None = None,
-                     limit: int | None = None) -> list[dict]:
-        query = ("SELECT * FROM ticket_events WHERE seq > %s"
-                 + (" AND project_id = ANY(%s)" if project_ids is not None else "")
-                 + " ORDER BY seq" + (" LIMIT %s" if limit is not None else ""))
-        params: list = [after]
-        if project_ids is not None:
-            params.append(project_ids)
-        if limit is not None:
-            params.append(limit)
-        with self.pool.connection() as conn:
-            return conn.execute(query, params).fetchall()

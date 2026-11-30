@@ -126,3 +126,44 @@ def test_ac_14_create_key_taken(client, new_user):
     assert len(items) == 1
     assert items[0]["key"] == "CHI"
     assert items[0]["name"] == "Charlie"
+
+
+def test_ac_14_create_who(client, new_user, new_agent):
+    proj = new_project(key="DEL")
+    member = new_user(role="member")
+    body = expect_error(client.post("/api/v1/projects", headers=member["headers"],
+                                    json={"key": "DEL2", "name": "Delta"}),
+                        403, "forbidden")
+    assert body["error"]["details"] is None
+    viewer = new_user(role="viewer")
+    expect_error(client.post("/api/v1/projects", headers=viewer["headers"],
+                             json={"key": "DEL3", "name": "Delta"}),
+                 403, "forbidden")
+    agent = new_agent()
+    expect_error(client.post("/api/v1/projects", headers=agent["headers"],
+                             json={"key": "DEL4", "name": "Delta"}),
+                 403, "forbidden")
+    expect_error(client.post("/api/v1/projects",
+                             json={"key": "DEL5", "name": "Delta"}),
+                 401, "unauthenticated")
+
+
+def test_ac_14_create_validation(client, new_user):
+    admin = new_user(role="admin")
+
+    def invalid(payload, fields):
+        body = expect_error(client.post("/api/v1/projects", headers=admin["headers"],
+                                        json=payload), 422, "validation_failed")
+        assert set(named_fields(body)) == set(fields)
+
+    invalid({"key": "alp", "name": "x"}, ["key"])
+    invalid({"key": "A", "name": "x"}, ["key"])
+    invalid({"key": "1AB", "name": "x"}, ["key"])
+    invalid({"key": "ABCDEFGHIJK", "name": "x"}, ["key"])
+    invalid({"key": "OK1"}, [])
+    invalid({"key": "OK2", "name": ""}, ["name"])
+    invalid({"key": "OK3", "name": "x", "status": "active"}, ["status"])
+    invalid({"key": "OK4", "name": "x", "default_min_tier": 0}, ["default_min_tier"])
+    invalid({"key": "OK5", "name": "x", "default_min_tier": 5}, ["default_min_tier"])
+    invalid({"key": "OK6", "name": "x", "default_max_attempts": 0}, ["default_max_attempts"])
+    invalid({"key": "OK7", "name": "x", "default_max_attempts": 21}, ["default_max_attempts"])

@@ -1,9 +1,10 @@
 """The storage interface of 10.1.
 
 ``Store`` owns the connection pool; ``Tx`` is one database transaction.
-Only the methods that exist after WP-02 are listed: the five generic
-operations of 10.2, the two event queries of 10.3 (``max_event_seq``,
-``events_after``), and ``ping`` (10.4).
+Only the methods that exist after WP-02 are listed. ``Tx`` holds the
+five generic operations of 10.2 plus the two event queries of 10.3
+(``max_event_seq``, ``events_after``); ``Store`` holds ``transaction``,
+``migrate``, ``ping`` (10.4) and ``close``.
 """
 
 from contextlib import AbstractContextManager

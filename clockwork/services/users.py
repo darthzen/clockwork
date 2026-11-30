@@ -171,13 +171,14 @@ def patch_user(store, principal, user_id: str, changes: dict) -> dict:
             raise ApiError("not_found", "No such resource.")
         self = principal.kind == "user" and principal.id == user_id
         caller_rank = auth.RANK[principal.row["role"]] if principal.kind == "user" else auth.RANK["none"]
-        admin_plus = caller_rank >= auth.RANK["admin"]
+        if not self and caller_rank < auth.RANK["admin"]:
+            raise ApiError("forbidden", "This needs the global role admin.")
+        if not self and caller_rank < auth.RANK["owner"] and auth.RANK[target["role"]] >= auth.RANK["admin"]:
+            raise ApiError("forbidden", "An admin cannot change an admin or owner.")
         if "role" in changes or "is_active" in changes:
             _may_change(tx, principal, target, changes.get("role"), changes.get("is_active"))
         values = {}
         if "display_name" in changes:
-            if not self and not admin_plus:
-                raise ApiError("forbidden", "This needs the global role admin.")
             values["display_name"] = changes["display_name"]
         if "password" in changes:
             if self:
@@ -185,10 +186,6 @@ def patch_user(store, principal, user_id: str, changes: dict) -> dict:
                         target["password_hash"], changes["current_password"]):
                     raise ApiError("validation_failed", "The current password is wrong.",
                                    {"fields": [{"field": "current_password", "message": "required and correct"}]})
-            elif not admin_plus:
-                raise ApiError("forbidden", "This needs the global role admin.")
-            elif auth.RANK[target["role"]] >= auth.RANK["admin"]:
-                raise ApiError("forbidden", "An admin cannot change an admin or owner.")
             values["password_hash"] = auth.hash_password(changes["password"])
         if changes.get("role") is not None:
             values["role"] = changes["role"]

@@ -1,5 +1,4 @@
-# Agentic Ticketing System — Spec
+# Clockwork
 
-Status: draft for sign-off, v1. It is locked once section 13 is answered. Supersedes notes/draft-v0.1.md where the two differ.
+A ticket store for work done by AI agents, with per-run cost and quality data.
 Decisions D1–D10 in DECISIONS.md are fixed; this spec implements them.
-

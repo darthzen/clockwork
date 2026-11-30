@@ -99,7 +99,7 @@ the verified cost and count the run in its group's mismatch total.
 
 ### 7.4 Worked example — local run
 
-Endpoint "lab-v100-a": $0.35 per GPU-hour, 1 GPU. Run used 90 seconds of
+Endpoint "local-gpu-a": $0.35 per GPU-hour, 1 GPU. Run used 90 seconds of
 measured inference time and moved 15,700 tokens (12,500 input + 3,200
 output).
 

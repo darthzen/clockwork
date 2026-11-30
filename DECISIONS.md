@@ -1,7 +1,7 @@
-# Decisions — agentic ticketing system
+# Decisions — Clockwork
 
-Rick's decisions. They are fixed. Where `notes/draft-v0.1.md` disagrees, this file wins.
-Sources: Telegram 2026-11-24 (D1), interview 2026-11-30 (D2–D10).
+The project owner's decisions. They are fixed. Where the earlier draft disagrees, this file wins.
+Sources: owner interview 2026-11-24 (D1), owner interview 2026-11-30 (D2–D10).
 
 - **D1 Scope.** A standalone ticket store, a brand-new service. It does not dispatch work. Its API lets a separate dispatcher list, claim, complete, fail and block tickets.
 - **D2 Deliverable.** A locked spec only. No implementation now.
@@ -18,7 +18,7 @@ Sources: Telegram 2026-11-24 (D1), interview 2026-11-30 (D2–D10).
 - **D9 Interfaces in v1.** REST API, MCP server, web UI (ticket board plus cost-performance dashboards). No CLI.
 - **D10 Purpose.** Know what is being done, whether it is done right, and what it actually costs per task by model and parameters. Cost-performance reports are a first-class feature: cost, latency and verdicts by model, parameter set, agent, project and ticket type.
 
-## Not decided by Rick
+## Not decided by the owner
 
-The spec proposes an answer for each and lists it under "Needs Rick's sign-off":
+The spec proposes an answer for each and lists it under "Open Decisions":
 ticket numbering (per-project or global), whether the store enforces `depends_on`, polling versus webhooks for dispatchers, how machine checks are executed safely (the store runs them, or a runner reports the result).

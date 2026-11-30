@@ -5,7 +5,7 @@ Each item is testable against a running v1.
 1. A user logs in with email and password and gets a session token.
 2. An owner creates a project and a second user with no grant sees it as
    viewer only; a member grant lets the second user create tickets.
-3. Creating tickets in a project numbers them GWN-001, GWN-002, ... within
+3. Creating tickets in a project numbers them PRJ-001, PRJ-002, ... within
    the project, and the number survives restart.
 4. An agent with its own token claims an open ticket; a second claim on the
    same ticket returns 409.

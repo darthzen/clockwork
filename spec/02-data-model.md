@@ -43,7 +43,7 @@ in either direction.
 | column | type | notes |
 |---|---|---|
 | id | TEXT PK | ULID |
-| key | TEXT UNIQUE | short uppercase prefix, e.g. "GWN" |
+| key | TEXT UNIQUE | short uppercase prefix, e.g. "PRJ" |
 | name | TEXT | |
 | description | TEXT | optional |
 | status | TEXT | active / paused / archived |
@@ -68,7 +68,7 @@ One credential per principal; an agent is not a user.
 |---|---|---|
 | id | TEXT PK | ULID |
 | project_id | TEXT | FK projects |
-| number | INTEGER | unique within project, human id = key-number, e.g. GWN-001 |
+| number | INTEGER | unique within project, human id = key-number, e.g. PRJ-001 |
 | title | TEXT | |
 | description | TEXT | what to do |
 | acceptance_criteria | TEXT | how success is judged (D6) |
@@ -123,7 +123,7 @@ An agent is a named worker: a model endpoint plus parameters plus tools
 | column | type | notes |
 |---|---|---|
 | id | TEXT PK | ULID |
-| name | TEXT UNIQUE | e.g. "gwen-front" |
+| name | TEXT UNIQUE | e.g. "front-agent" |
 | endpoint_id | TEXT | FK model_endpoints |
 | parameters | TEXT | JSON: temperature, top_p, top_k, min_p, max_output_tokens, reasoning_effort, plus any extra keys |
 | parameters_hash | TEXT | canonical hash of parameters, see 2.15 |
@@ -140,7 +140,7 @@ Where a model is served and what it costs (D7, D8).
 | column | type | notes |
 |---|---|---|
 | id | TEXT PK | ULID |
-| name | TEXT UNIQUE | e.g. "openrouter", "lab-v100-a" |
+| name | TEXT UNIQUE | e.g. "openrouter", "local-gpu-a" |
 | kind | TEXT | cloud / local |
 | base_url | TEXT | for local servers |
 | provider_api | TEXT | for cloud: the API to fetch generation records from (7.5) |

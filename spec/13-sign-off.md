@@ -1,10 +1,10 @@
-## 13. Needs Rick's Sign-Off
+## 13. Open Decisions
 
-The four items DECISIONS.md leaves undecided, plus my own doubts. Each has
-my proposed answer.
+The four items DECISIONS.md leaves undecided, plus two the spec raises. Each has
+its proposed answer.
 
 ### 13.1 Ticket numbering: per-project or global?
-Proposed: per-project sequential (GWN-001). It matches how tickets are read
+Proposed: per-project sequential (PRJ-001). It matches how tickets are read
 out loud and keeps each project's history independent. Cost: the same number
 can exist in two projects, so the human id is always key-number.
 
@@ -23,12 +23,12 @@ Proposed: a runner reports the result. The check command often needs the
 agent's working tree and secrets; the store should not hold those. The store
 stores the command, the exit code and the output tail (2.9).
 
-### 13.5 Mismatch threshold (my doubt)
+### 13.5 Mismatch threshold (Proposed)
 Proposed: flag when reported and verified cost differ by more than 5%, or
 when the model differs at all. One threshold keeps the flag meaningful
 without a per-endpoint config.
 
-### 13.6 Heartbeat timeout (my doubt)
+### 13.6 Heartbeat timeout (Proposed)
 Proposed: 2 minutes of silence marks a run abandoned, heartbeat cadence 30
 seconds. Long enough for a slow tool call, short enough that a dead process
 does not hold a ticket.

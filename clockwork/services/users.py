@@ -14,7 +14,7 @@ ROLES = ("none", "viewer", "member", "admin", "owner")
 
 def login(store, email: str, password: str, ttl_hours: int) -> dict:
     with store.transaction("system") as tx:
-        row = tx.find_user_by_email(email)
+        row = tx.get("users", {"email": email.lower()})
         if row is None or not row["is_active"] or not auth.verify_password(row["password_hash"], password):
             raise ApiError("invalid_credentials", "Email or password is wrong.")
         tx.actor = "user:" + row["id"]

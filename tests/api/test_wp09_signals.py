@@ -1541,3 +1541,282 @@ def test_ac_50_an_unrequired_verdict_counts(client, store, new_user,
     assert ticket["status"] == "open"
     assert ticket["attempt_count"] == 1
     assert ticket["claimant_run_id"] is None
+
+
+# --- AC-51: a failing signal rejects the run --------------------------------
+
+
+def test_ac_51_failing_verdict_rejects(client, store, new_user, new_project):
+    """4.4: a failing verdict rejects the run and reopens the ticket."""
+    from datetime import timedelta
+    clock.set_for_tests(FIXED)
+    A = new_user(role="admin")
+    M = new_user(role="member")
+    W = api_agent(client, A)
+    V = api_agent(client, A, role="verifier")
+    proj = new_project(key="AC51A", grants={M["id"]: "member"})
+    t = policy_ticket(client, M, proj)
+    run_id = in_review(client, W, t)
+    clock.set_for_tests(FIXED + timedelta(hours=2))
+    r = verdict(client, V, run_id, passed=False, score=100,
+                notes="criterion 2 is not met")
+    assert r.status_code == 201, r.text
+    body = r.json()
+    v = assert_verdict(body["verdict"])
+    assert v["passed"] is False
+    run = assert_run(body["run"])
+    assert run["result"] == "rejected"
+    assert run["state"] == "completed"
+    ticket = assert_ticket(body["ticket"])
+    assert ticket["status"] == "open"
+    assert ticket["claimant_run_id"] is None
+    assert ticket["attempt_count"] == 1
+    assert ticket["completed_at"] is None
+    events = events_of(client, A["headers"], t)
+    ev = assert_event(events[-1])
+    assert ev["kind"] == "verdict_recorded"
+    assert ev["detail"] == {"verdict_id": v["id"], "passed": False,
+                            "score": 100, "status_from": "in_review",
+                            "status_to": "open", "attempt_count": 1}
+    # a further signal for that run: 409 not_in_review
+    r = verdict(client, V, run_id, passed=True)
+    body = expect_error(r, 409, "not_in_review")
+    assert body["error"]["details"] == {"status": "open"}
+    r = verdict(client, M, run_id, passed=True)
+    body = expect_error(r, 409, "not_in_review")
+    assert body["error"]["details"] == {"status": "open"}
+    assert get_ticket(client, A["headers"], t)["attempt_count"] == 1
+    # the notes are what the next attempt reads (12.1 line 15)
+    got = get_ticket(client, A["headers"], t)
+    assert got["runs"][0]["verdict"]["notes"] == "criterion 2 is not met"
+
+
+def test_ac_51_failing_check_rejects(client, store, new_user, new_project):
+    """4.4, rule 3 before rule 4: a failing check rejects the run."""
+    from datetime import timedelta
+    clock.set_for_tests(FIXED)
+    A = new_user(role="admin")
+    M = new_user(role="member")
+    W = api_agent(client, A)
+    R = api_agent(client, A, role="runner")
+    V = api_agent(client, A, role="verifier")
+    proj = new_project(key="AC51B", grants={M["id"]: "member"})
+    t = policy_ticket(client, M, proj, check=True)
+    run_id = in_review(client, W, t)
+    clock.set_for_tests(FIXED + timedelta(hours=2))
+    r = check(client, R, run_id, exit_code=1)
+    assert r.status_code == 201, r.text
+    body = r.json()
+    assert assert_check_result(body["check_result"])["passed"] is False
+    assert assert_run(body["run"])["result"] == "rejected"
+    ticket = assert_ticket(body["ticket"])
+    assert ticket["status"] == "open"
+    assert ticket["attempt_count"] == 1
+    ev = assert_event(events_of(client, A["headers"], t)[-1])
+    assert ev["kind"] == "check_recorded"
+    assert ev["detail"]["passed"] is False
+    assert ev["detail"]["status_to"] == "open"
+    assert ev["detail"]["attempt_count"] == 1
+    # the verdict now: not_in_review, and the run has no verdict
+    r = verdict(client, V, run_id, passed=True)
+    body = expect_error(r, 409, "not_in_review")
+    assert body["error"]["details"] == {"status": "open"}
+    assert get_run(client, A["headers"], run_id)["verdict"] is None
+    # a second check: not_in_review, NOT check_exists
+    r = check(client, R, run_id, exit_code=1)
+    body = expect_error(r, 409, "not_in_review")
+    assert body["error"]["details"] == {"status": "open"}
+    assert get_ticket(client, A["headers"], t)["attempt_count"] == 1
+
+
+def test_ac_51_one_failure_counts_once(client, store, new_user, new_project):
+    """4.4: the first failing signal rejects; later ones are refused."""
+    from datetime import timedelta
+    clock.set_for_tests(FIXED)
+    A = new_user(role="admin")
+    M = new_user(role="member")
+    W = api_agent(client, A)
+    R = api_agent(client, A, role="runner")
+    V = api_agent(client, A, role="verifier")
+    proj = new_project(key="AC51C", grants={M["id"]: "member"})
+    # passing check, then failing verdict
+    t = policy_ticket(client, M, proj, check=True)
+    run_id = in_review(client, W, t)
+    clock.set_for_tests(FIXED + timedelta(hours=2))
+    r = check(client, R, run_id, exit_code=0)
+    assert r.status_code == 201, r.text
+    r = verdict(client, V, run_id, passed=False)
+    assert r.status_code == 201, r.text
+    ticket = assert_ticket(r.json()["ticket"])
+    assert ticket["attempt_count"] == 1
+    assert ticket["status"] == "open"
+    # passing verdict, then failing check
+    t2 = policy_ticket(client, M, proj, check=True)
+    run2 = in_review(client, W, t2)
+    r = verdict(client, V, run2, passed=True)
+    assert r.status_code == 201, r.text
+    r = check(client, R, run2, exit_code=1)
+    assert r.status_code == 201, r.text
+    assert assert_ticket(r.json()["ticket"])["attempt_count"] == 1
+    # fail on the rejected run: 409 run_not_running
+    r = fail(client, W, run2)
+    body = expect_error(r, 409, "run_not_running")
+    assert body["error"]["details"] == {"state": "completed"}
+    assert get_ticket(client, A["headers"], t2)["attempt_count"] == 1
+
+
+def test_ac_51_an_old_run_can_never_be_judged_again(client, store, new_user,
+                                                    new_project):
+    """4.4: after a rejection a new run is the claimant; the old one is
+    closed to signals."""
+    from datetime import timedelta
+    clock.set_for_tests(FIXED)
+    A = new_user(role="admin")
+    M = new_user(role="member")
+    W = api_agent(client, A)
+    R = api_agent(client, A, role="runner")
+    V = api_agent(client, A, role="verifier")
+    proj = new_project(key="AC51D", grants={M["id"]: "member"})
+    t = policy_ticket(client, M, proj, check=True)
+    r = claim(client, W, t)
+    assert r.status_code == 201, r.text
+    r1 = r.json()["run"]["id"]
+    clock.set_for_tests(FIXED + timedelta(hours=1))
+    r = complete(client, W, r1)
+    assert r.status_code == 200, r.text
+    clock.set_for_tests(FIXED + timedelta(hours=2))
+    r = verdict(client, V, r1, passed=False)
+    assert r.status_code == 201, r.text
+    assert assert_ticket(r.json()["ticket"])["status"] == "open"
+    # W claims again and completes: run R2
+    r = claim(client, W, t)
+    assert r.status_code == 201, r.text
+    r2 = r.json()["run"]["id"]
+    clock.set_for_tests(FIXED + timedelta(hours=3))
+    r = complete(client, W, r2)
+    assert r.status_code == 200, r.text
+    got = get_ticket(client, A["headers"], t)
+    assert got["status"] == "in_review"
+    assert got["claimant_run_id"] == r2
+    assert got["attempt_count"] == 1
+    # signals on R1: not_in_review with the ticket's current status
+    r = check(client, R, r1, exit_code=0)
+    body = expect_error(r, 409, "not_in_review")
+    assert body["error"]["details"] == {"status": "in_review"}
+    r = verdict(client, V, r1, passed=True)
+    body = expect_error(r, 409, "not_in_review")
+    assert body["error"]["details"] == {"status": "in_review"}
+    # the ticket is untouched; R1 has no check result; R2 has no result
+    got = get_ticket(client, A["headers"], t)
+    assert got["claimant_run_id"] == r2
+    assert got["attempt_count"] == 1
+    assert get_run(client, A["headers"], r1)["check_result"] is None
+    assert get_run(client, A["headers"], r2)["result"] is None
+    # a passing check and a passing verdict on R2: done
+    clock.set_for_tests(FIXED + timedelta(hours=4))
+    r = check(client, R, r2, exit_code=0)
+    assert r.status_code == 201, r.text
+    r = verdict(client, V, r2, passed=True)
+    assert r.status_code == 201, r.text
+    assert assert_ticket(r.json()["ticket"])["status"] == "done"
+    assert get_run(client, A["headers"], r1)["result"] == "rejected"
+    assert get_run(client, A["headers"], r2)["result"] == "passed"
+
+
+def test_ac_51_every_other_not_in_review(client, store, new_user,
+                                         new_project):
+    """4.4 rule 3: every other way a run is not the claimant of an
+    in_review ticket answers 409 not_in_review with the current status."""
+    from datetime import timedelta
+    clock.set_for_tests(FIXED)
+    A = new_user(role="admin")
+    M = new_user(role="member")
+    W = api_agent(client, A)
+    W2 = api_agent(client, A)
+    R = api_agent(client, A, role="runner")
+    V = api_agent(client, A, role="verifier")
+    proj = new_project(key="AC51E", grants={M["id"]: "member"})
+
+    def both_ticket():
+        return policy_ticket(client, M, proj, check=True)
+
+    def claim_complete(ticket, worker=W):
+        r = claim(client, worker, ticket)
+        assert r.status_code == 201, r.text
+        rid = r.json()["run"]["id"]
+        r = complete(client, worker, rid)
+        assert r.status_code == 200, r.text
+        return rid
+
+    def signals_refused(run_id, status):
+        r = verdict(client, V, run_id, passed=True)
+        body = expect_error(r, 409, "not_in_review")
+        assert body["error"]["details"] == {"status": status}
+        r = check(client, R, run_id, exit_code=0)
+        body = expect_error(r, 409, "not_in_review")
+        assert body["error"]["details"] == {"status": status}
+
+    # control: a signal on a run that IS in review answers 201
+    t0 = both_ticket()
+    run0 = claim_complete(t0)
+    r = check(client, R, run0, exit_code=0)
+    assert r.status_code == 201, r.text
+
+    # the run is still running (ticket in_progress)
+    t1 = both_ticket()
+    r = claim(client, W, t1)
+    assert r.status_code == 201, r.text
+    run1 = r.json()["run"]["id"]
+    signals_refused(run1, "in_progress")
+
+    # the run was released (ticket open)
+    t2 = both_ticket()
+    run2 = claim_complete(t2)
+    r = run_action(client, W, run2, "release", {"reason": "stalled"})
+    assert r.status_code == 200, r.text
+    signals_refused(run2, "open")
+
+    # the run was failed (ticket open)
+    t3 = both_ticket()
+    r = claim(client, W, t3)
+    assert r.status_code == 201, r.text
+    run3 = r.json()["run"]["id"]
+    r = fail(client, W, run3)
+    assert r.status_code == 200, r.text
+    signals_refused(run3, "open")
+
+    # the ticket was cancelled in review by M (cancelled)
+    t4 = both_ticket()
+    run4 = claim_complete(t4)
+    r = ticket_action(client, M, t4, "cancel")
+    assert r.status_code == 200, r.text
+    signals_refused(run4, "cancelled")
+
+    # cancelled in review and then reopened (open; the run is completed
+    # with result null but is not the claimant)
+    t5 = both_ticket()
+    run5 = claim_complete(t5)
+    r = ticket_action(client, M, t5, "cancel")
+    assert r.status_code == 200, r.text
+    r = ticket_action(client, M, t5, "reopen")
+    assert r.status_code == 200, r.text
+    signals_refused(run5, "open")
+    got = get_run(client, A["headers"], run5)
+    assert got["state"] == "completed"
+    assert got["result"] is None
+
+    # the ticket is done (done: use a check-only ticket closed by its
+    # check, then send V's verdict)
+    t6 = policy_ticket(client, M, proj, check=True, verdict=False)
+    run6 = claim_complete(t6)
+    r = check(client, R, run6, exit_code=0)
+    assert r.status_code == 201, r.text
+    assert assert_ticket(r.json()["ticket"])["status"] == "done"
+    r = verdict(client, V, run6, passed=True)
+    body = expect_error(r, 409, "not_in_review")
+    assert body["error"]["details"] == {"status": "done"}
+    # the run is untouched after each
+    for rid in (run1, run2, run3, run4, run5, run6):
+        got = get_run(client, A["headers"], rid)
+        assert got["verdict"] is None
+        assert got["check_result"] is None

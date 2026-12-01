@@ -254,3 +254,69 @@ class TicketPatchBody(_Base):
 
 class CommentBody(_Base):
     body: str = Field(min_length=1, max_length=20000)
+
+class EmptyBody(_Base):
+    """5.5: claim, unblock, cancel and reopen send {}."""
+    pass
+
+
+class ClaimNextBody(_Base):
+    """5.5: every field optional; {} is valid."""
+    project_id: str | None = None
+    type: str | None = Field(default=None, pattern=TYPE_PATTERN)
+    min_tier_at_least: int | None = Field(default=None, ge=1, le=4)
+
+
+class UsageTokens(_Base):
+    """8.1: each member 0 or more, or absent."""
+    input: int | None = Field(default=None, ge=0)
+    output: int | None = Field(default=None, ge=0)
+    cache_read: int | None = Field(default=None, ge=0)
+
+
+class UsageBody(_Base):
+    """8.1: every field optional; None means absent, not zero."""
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True,
+                              protected_namespaces=())
+    model_requested: str | None = Field(default=None, min_length=1)
+    model_used: str | None = Field(default=None, min_length=1)
+    parameters: dict | None = None
+    tokens: UsageTokens | None = None
+    latency_ms: int | None = Field(default=None, ge=0)
+    rounds: int | None = Field(default=None, ge=0)
+    inference_time_s: float | None = Field(default=None, ge=0)
+    cost_reported_usd: float | None = Field(default=None, ge=0)
+    generation_ids: list[str] | None = Field(default=None, max_length=500)
+
+    @field_validator("parameters")
+    @classmethod
+    def _parameters(cls, v: dict | None) -> dict | None:
+        return v if v is None else _params_ok(v)
+
+    @field_validator("generation_ids")
+    @classmethod
+    def _generation_ids(cls, v: list[str] | None) -> list[str] | None:
+        if v is None:
+            return v
+        for entry in v:
+            if len(entry) < 1:
+                raise ValueError("generation ids are strings of 1 or more")
+        return v
+
+
+class HeartbeatBody(_Base):
+    usage: UsageBody | None = None
+
+
+class RunUsageBody(_Base):
+    usage: UsageBody
+
+
+class ReleaseBody(_Base):
+    reason: str | None = Field(default=None, max_length=4000)
+    usage: UsageBody | None = None
+
+
+class BlockBody(_Base):
+    reason: str = Field(min_length=1, max_length=4000)
+    usage: UsageBody | None = None

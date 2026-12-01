@@ -83,3 +83,25 @@ def event(row: dict, ticket_ref: str) -> dict:
     out = {k: ts(v) if k.endswith("_at") else v for k, v in row.items()}
     out["ticket_ref"] = ticket_ref
     return out
+
+def run(row: dict, ticket_ref: str, agent_name: str, extras: dict) -> dict:
+    """5.5: the runs row in column order, datetimes via ts, with
+    ticket_ref, agent_name, check_result and verdict as the last keys.
+    extras is the run_extras entry for this run."""
+    out = {k: ts(v) if k.endswith("_at") else v for k, v in row.items()}
+    out["ticket_ref"] = ticket_ref
+    out["agent_name"] = agent_name
+    check = extras.get("check_result")
+    out["check_result"] = ({k: ts(v) if k.endswith("_at") else v
+                            for k, v in check.items()}
+                           if check is not None else None)
+    verdict = extras.get("verdict")
+    out["verdict"] = ({k: ts(v) if k.endswith("_at") else v
+                       for k, v in verdict.items()}
+                      if verdict is not None else None)
+    return out
+
+
+def generation(row: dict) -> dict:
+    """3.10: the run_generations row in column order, datetimes via ts."""
+    return {k: ts(v) if k.endswith("_at") else v for k, v in row.items()}

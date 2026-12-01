@@ -3,7 +3,9 @@ import json
 from datetime import datetime
 from pathlib import Path
 
-from fastapi import APIRouter, Depends, Form, Request
+from typing import Annotated
+
+from fastapi import APIRouter, Depends, Form, Query, Request
 from fastapi.responses import RedirectResponse
 from urllib.parse import urlencode
 from starlette.templating import Jinja2Templates
@@ -412,6 +414,136 @@ def _ticket(principal: Principal, ref: str) -> dict:
     }
 
 
+@router.get("/tickets/new")
+def ticket_new_form(request: Request, project: str = Query("")):
+    principal = _session(request)
+    if principal is None:
+        return _to_login()
+    return _render(request, principal, "ticket_form.html",
+                   action="/ui/tickets/new", form={},
+                   project_key=project,
+                   projects=project_service.list_projects(
+                       runtime.get_store(), principal, None, 200,
+                       None)["items"],
+                   agents=agent_service.list_agents(
+                       runtime.get_store(), principal, None, None, 200,
+                       None)["items"],
+                   ticket_ref=None)
+
+
+def _ticket_form(project: str = Form(""),
+                 title: str = Form(""),
+                 acceptance_criteria: str = Form(""),
+                 description: str = Form(""),
+                 type: str = Form(""),
+                 priority: str = Form(""),
+                 requires_verdict: str = Form(""),
+                 min_tier: str = Form(""),
+                 max_attempts: str = Form(""),
+                 parent_id: str = Form(""),
+                 due_at: str = Form(""),
+                 estimate: str = Form(""),
+                 assignee_agent_id: str = Form(""),
+                 machine_check_command: str = Form(""),
+                 labels: str = Form(""),
+                 depends_on: str = Form(""),
+                 metadata: str = Form("")):
+    return {"project": project, "title": title,
+            "acceptance_criteria": acceptance_criteria,
+            "description": description, "type": type, "priority": priority,
+            "requires_verdict": requires_verdict, "min_tier": min_tier,
+            "max_attempts": max_attempts, "parent_id": parent_id,
+            "due_at": due_at, "estimate": estimate,
+            "assignee_agent_id": assignee_agent_id,
+            "machine_check_command": machine_check_command,
+            "labels": labels, "depends_on": depends_on,
+            "metadata": metadata}
+
+
+def _ticket_body(form: dict) -> dict:
+    body = {"title": form["title"],
+            "acceptance_criteria": form["acceptance_criteria"],
+            "description": form["description"]}
+    for name in ("type", "priority", "requires_verdict", "min_tier",
+                 "max_attempts"):
+        value = form[name]
+        if value:
+            body[name] = value
+    for name in ("parent_id", "due_at", "estimate", "assignee_agent_id",
+                 "machine_check_command"):
+        value = form[name]
+        body[name] = value if value else None
+    for name in ("labels", "depends_on"):
+        values = [part.strip() for part in form[name].split(",")]
+        body[name] = [v for v in values if v]
+    metadata = form["metadata"]
+    body["metadata"] = ({} if not metadata else json.loads(metadata))
+    return body
+
+
+@router.post("/tickets/new")
+def ticket_new(request: Request, form: Annotated[_ticket_form, Depends()]):
+    project = form["project"]
+    def fn(store, principal):
+        body = _ticket_body(form)
+        model = TicketCreateBody(**body)
+        return ticket_service.create_ticket(store, principal, project,
+                                            model.model_dump())
+    ok = lambda r: "/ui/tickets/" + r["ref"]
+    fail = "/ui/tickets/new?" + urlencode({"project": project})
+    return _act(request, ok, fail, fn)
+
+
+@router.get("/tickets/{ref}/edit")
+def ticket_edit_form(request: Request, ref: str):
+    principal = _session(request)
+    if principal is None:
+        return _to_login()
+    store = runtime.get_store()
+    ticket = ticket_service.get_ticket(store, principal, ref)
+    form = {"title": ticket["title"],
+            "acceptance_criteria": ticket["acceptance_criteria"],
+            "description": ticket["description"],
+            "type": ticket["type"],
+            "priority": ticket["priority"],
+            "requires_verdict": ("yes" if ticket["requires_verdict"]
+                                 else "no"),
+            "min_tier": str(ticket["min_tier"] or ""),
+            "max_attempts": str(ticket["max_attempts"] or ""),
+            "parent_id": (ticket["parent_id"]
+                          if ticket["parent_id"] else ""),
+            "due_at": ticket["due_at"] or "",
+            "estimate": str(ticket["estimate"] or ""),
+            "assignee_agent_id": (ticket["assignee_agent_id"]
+                                  or ""),
+            "machine_check_command": (ticket["machine_check_command"]
+                                      or ""),
+            "labels": ", ".join(ticket["labels"]),
+            "depends_on": ", ".join(ticket["depends_on"]),
+            "metadata": json.dumps(ticket["metadata"])}
+    return _render(request, principal, "ticket_form.html",
+                   action="/ui/tickets/{}/edit".format(ref), form=form,
+                   project_key=ticket["project_key"],
+                   projects=project_service.list_projects(
+                       store, principal, None, 200, None)["items"],
+                   agents=agent_service.list_agents(
+                       store, principal, None, None, 200,
+                       None)["items"],
+                   ticket_ref=ref)
+
+
+@router.post("/tickets/{ref}/edit")
+def ticket_edit(request: Request, ref: str,
+                form: Annotated[_ticket_form, Depends()]):
+    def fn(store, principal):
+        body = _ticket_body(form)
+        patch = TicketPatchBody(**body).model_dump(exclude_unset=True)
+        return ticket_service.patch_ticket(store, principal, ref, patch)
+    ok = "/ui/tickets/" + ref
+    fail = "/ui/tickets/" + ref
+    return _act(request, ok, fail, fn)
+
+
 @router.get("/tickets/{ref}")
 def ticket_detail(request: Request, ref: str):
     principal = _session(request)
@@ -459,3 +591,79 @@ def _act(request, ok, fail, fn):
     if callable(ok):
         ok = ok(result)
     return RedirectResponse(ok, status_code=303)
+
+
+@router.post("/tickets/{ref}/comments")
+def ticket_comment(request: Request, ref: str, body: str = Form(""),
+                   next: str = Form("")):
+    def fn(store, principal):
+        CommentBody(body=body)
+        return ticket_service.add_comment(store, principal, ref, body)
+    return _act(request, _next(next), _next(next), fn)
+
+
+@router.post("/tickets/{ref}/block")
+def ticket_block(request: Request, ref: str, reason: str = Form(""),
+                 next: str = Form("")):
+    def fn(store, principal):
+        BlockBody(reason=reason)
+        return ticket_service.block_ticket(store, principal, ref, reason,
+                                           None)
+    return _act(request, _next(next), _next(next), fn)
+
+
+@router.post("/tickets/{ref}/unblock")
+def ticket_unblock(request: Request, ref: str, next: str = Form("")):
+    def fn(store, principal):
+        return ticket_service.unblock_ticket(store, principal, ref)
+    return _act(request, _next(next), _next(next), fn)
+
+
+@router.post("/tickets/{ref}/cancel")
+def ticket_cancel(request: Request, ref: str, next: str = Form("")):
+    def fn(store, principal):
+        return ticket_service.cancel_ticket(store, principal, ref)
+    return _act(request, _next(next), _next(next), fn)
+
+
+@router.post("/tickets/{ref}/reopen")
+def ticket_reopen(request: Request, ref: str, next: str = Form("")):
+    def fn(store, principal):
+        return ticket_service.reopen_ticket(store, principal, ref)
+    return _act(request, _next(next), _next(next), fn)
+
+
+@router.post("/runs/{run_id}/release")
+def run_release(request: Request, run_id: str, reason: str = Form(""),
+                next: str = Form("")):
+    def fn(store, principal):
+        ReleaseBody(reason=reason or None)
+        return run_service.release_run(store, principal, run_id,
+                                       reason or None, None)
+    return _act(request, _next(next), _next(next), fn)
+
+
+@router.post("/runs/{run_id}/verdict")
+def run_verdict(request: Request, run_id: str, passed: str = Form(""),
+                score: str = Form(""), notes: str = Form(""),
+                next: str = Form("")):
+    def fn(store, principal):
+        if passed not in ("yes", "no"):
+            raise ValueError
+        VerdictBody(passed=passed == "yes", score=score, notes=notes)
+        return signal_service.record_verdict(
+            store, principal, run_id, passed == "yes",
+            float(score), notes or None)
+    return _act(request, _next(next), _next(next), fn)
+
+
+@router.post("/runs/{run_id}/check-result")
+def run_check_result(request: Request, run_id: str,
+                     exit_code: str = Form(""), output_tail: str = Form(""),
+                     next: str = Form("")):
+    def fn(store, principal):
+        CheckResultBody(exit_code=int(exit_code),
+                        output_tail=output_tail or None)
+        return signal_service.record_check_result(
+            store, principal, run_id, int(exit_code), output_tail or None)
+    return _act(request, _next(next), _next(next), fn)

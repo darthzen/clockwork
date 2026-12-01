@@ -1,0 +1,66 @@
+body {
+  font-family: system-ui, sans-serif;
+  margin: 0;
+  color: #222;
+  background: #fafafa;
+}
+nav {
+  display: flex;
+  align-items: center;
+  gap: 1em;
+  padding: 0.5em 1em;
+  background: #2b3a55;
+  color: #fff;
+}
+nav a {
+  color: #fff;
+  text-decoration: none;
+}
+nav a:hover {
+  text-decoration: underline;
+}
+nav form {
+  margin-left: auto;
+}
+#error-banner {
+  margin: 1em;
+  padding: 0.5em 1em;
+  background: #fde2e2;
+  border: 1px solid #c0392b;
+  color: #7b241c;
+}
+table {
+  border-collapse: collapse;
+  width: 100%;
+  margin-bottom: 2em;
+  background: #fff;
+}
+th, td {
+  border: 1px solid #ccc;
+  padding: 0.3em 0.6em;
+  text-align: left;
+}
+th {
+  background: #eef1f5;
+}
+.stale {
+  background: #fff3cd;
+  font-weight: bold;
+}
+#board {
+  display: flex;
+  gap: 1em;
+  align-items: flex-start;
+}
+.board-column {
+  flex: 1;
+  min-width: 12em;
+  background: #eef1f5;
+  padding: 0.5em;
+}
+.card {
+  background: #fff;
+  border: 1px solid #ccc;
+  padding: 0.5em;
+  margin-bottom: 0.5em;
+}

@@ -422,3 +422,100 @@ def mcp_err(port, headers, tool, code, **args):
     assert result.content[0].text.startswith(
         "Error executing tool %s: %s: " % (tool, code)), result.content[0].text
     return result.content[0].text
+
+
+# --- AC-74: the tool list ----------------------------------------------------
+
+
+def test_ac_74_eighteen_names(client, mcp_port, new_user):
+    owner = new_user(role="owner")
+    worker = api_agent(client, owner)
+    names = [t.name for t in mcp_tools(mcp_port, bearer(worker))]
+    assert len(names) == 18
+    assert len(set(names)) == 18
+    assert set(names) == set(EXPECTED_DOCS)
+
+
+def test_ac_74_not_hidden_per_role(client, mcp_port, new_user):
+    owner = new_user(role="owner")
+    worker = api_agent(client, owner)
+    verifier = api_agent(client, owner, role="verifier")
+    nobody = new_user(role="none")
+    names = set(t.name for t in mcp_tools(mcp_port, bearer(worker)))
+    assert names == set(EXPECTED_DOCS)
+    assert set(t.name for t in mcp_tools(mcp_port, NO_TOKEN)) == names
+    assert set(t.name for t in mcp_tools(mcp_port, bearer(verifier))) == names
+    assert set(t.name for t in mcp_tools(mcp_port, bearer(nobody))) == names
+
+
+def test_ac_74_docstrings(client, mcp_port, new_user):
+    owner = new_user(role="owner")
+    worker = api_agent(client, owner)
+    for t in mcp_tools(mcp_port, bearer(worker)):
+        assert t.description == EXPECTED_DOCS[t.name], t.name
+
+
+def test_ac_74_arguments(client, mcp_port, new_user):
+    owner = new_user(role="owner")
+    worker = api_agent(client, owner)
+    for t in mcp_tools(mcp_port, bearer(worker)):
+        required, optional = EXPECTED_ARGS[t.name]
+        props = set(t.input_schema.get("properties", {}))
+        req = set(t.input_schema.get("required", []))
+        assert props == required | optional, t.name
+        assert req == required, t.name
+        assert "ctx" not in props, t.name
+
+
+# --- AC-77: what MCP leaves out ----------------------------------------------
+
+
+def test_ac_77_no_usage_arguments(client, mcp_port, new_user):
+    owner = new_user(role="owner")
+    worker = api_agent(client, owner)
+    for t in mcp_tools(mcp_port, bearer(worker)):
+        for word in ("usage", "token", "cost", "heartbeat", "generation",
+                     "latency"):
+            for name in t.input_schema.get("properties", {}):
+                assert word not in name, (t.name, name)
+        assert "heartbeat" not in t.name
+        assert "usage" not in t.name
+
+
+def test_ac_77_usage_cannot_be_smuggled(client, mcp_port, new_user):
+    owner = new_user(role="owner")
+    project = new_project()
+    worker = api_agent(client, owner)
+    t = api_ticket(client, owner, project)
+    r = claim(client, worker, t)
+    assert r.status_code == 201, r.text
+    run_id = r.json()["run"]["id"]
+    out = mcp_ok(mcp_port, worker, "complete_run", run_id=run_id,
+                 result_summary="did it",
+                 usage={"tokens": {"input": 999}, "cost_reported_usd": 5})
+    run = get_run(client, owner["headers"], run_id)
+    assert run["tokens_input"] == 0
+    assert run["tokens_output"] == 0
+    assert run["cost_reported_usd"] is None
+
+
+def test_ac_77_claim_next_nulls(client, mcp_port, new_user):
+    owner = new_user(role="owner")
+    project = new_project()
+    worker = api_agent(client, owner)
+    assert mcp_ok(mcp_port, worker, "claim_next") == {"ticket": None,
+                                                      "run": None}
+    high = api_ticket(client, owner, project, min_tier=4)
+    assert mcp_ok(mcp_port, worker, "claim_next") == {"ticket": None,
+                                                      "run": None}
+    r = client.get("/api/v1/tickets/{}".format(high["id"]),
+                   headers=owner["headers"])
+    assert r.status_code == 200, r.text
+    assert r.json()["status"] == "open"
+    low = api_ticket(client, owner, project)
+    assert mcp_ok(mcp_port, worker, "claim_next",
+                  project_id="NOPE") == {"ticket": None, "run": None}
+    r = client.get("/api/v1/tickets/{}".format(low["id"]),
+                   headers=owner["headers"])
+    assert r.status_code == 200, r.text
+    assert r.json()["status"] == "open"

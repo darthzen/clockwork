@@ -1202,7 +1202,7 @@ def test_ac_42_release_with_reason_and_usage(client, store, new_user,
     assert run["cost_usd"] == pytest.approx(0.00875, abs=1e-8)
     events = events_of(client, admin["headers"], t)
     kinds = [e["kind"] for e in events]
-    assert kinds == ["created", "claimed", "released"]
+    assert kinds == ["claimed", "released"]
     last = events[-1]
     assert last["run_id"] == run_id
     assert last["created_by"] == w["ref"]
@@ -1326,7 +1326,7 @@ def test_ac_42_openrouter_no_gen_ids(client, store, new_user, new_project,
     assert run["verification_error"] == "no generation ids reported"
     events = events_of(client, admin["headers"], t)
     kinds = [e["kind"] for e in events]
-    assert kinds == ["created", "claimed", "cost_verified", "released"]
+    assert kinds == ["claimed", "cost_verified", "released"]
     cv = [e for e in events if e["kind"] == "cost_verified"][-1]
     assert cv["run_id"] == run_id
     assert cv["detail"] == {"verification_state": "failed",
@@ -1366,7 +1366,7 @@ def test_ac_42_openrouter_with_gen_ids(client, store, new_user, new_project,
     assert gen_ids == ["gen-aaa", "gen-bbb", "gen-ccc", "gen-ddd"]
     events = events_of(client, admin["headers"], t)
     kinds = [e["kind"] for e in events]
-    assert kinds == ["created", "claimed", "released"]
+    assert kinds == ["claimed", "released"]
 
 
 def test_ac_42_release_validation(client, store, new_user, new_project,
@@ -1923,7 +1923,7 @@ def test_ac_43_block_by_agent_releases_and_merges(client, store, new_user,
     assert got["tokens_input"] == 12500
     assert got["cost_computed_usd"] == pytest.approx(0.00875, abs=1e-8)
     events = events_of(client, admin["headers"], t)
-    assert [e["kind"] for e in events] == ["created", "claimed", "blocked"]
+    assert [e["kind"] for e in events] == ["claimed", "blocked"]
     last = events[-1]
     assert_event(last)
     assert last["run_id"] == run_id

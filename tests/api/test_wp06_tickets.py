@@ -286,8 +286,7 @@ def test_ac_23_create_who(client, new_user, new_project, new_agent):
     # must use a user with no grant at all and no role that sees projects.
     r_none = create_ticket(client, none_user["headers"], proj["id"])
     expect_error(r_none, 404, "not_found")
-    missing = new_project(key="ZZZ")
-    r_missing = create_ticket(client, none_user["headers"], missing["id"])
+    r_missing = create_ticket(client, none_user["headers"], "0" * 26)
     expect_error(r_missing, 404, "not_found")
     assert r_none.json() == r_missing.json()
 
@@ -1024,6 +1023,45 @@ def test_ac_28_cycle_with_ref_names(client, new_user, new_project):
     expect_error(r, 409, "dependency_cycle")
 
 
+def test_ac_28_self_and_unknown(client, new_user, new_project):
+    m, proj, other, t1, t2, t3, t4, t5 = _dep_setup(client, new_user,
+                                                    new_project)
+    a = t1
+    # a ticket depending on itself: 409, details null
+    b = expect_error(_patch(client, m["headers"], a["id"],
+                            {"depends_on": [a["id"]]}),
+                     409, "dependency_cycle")
+    assert b["error"]["details"] is None
+    # a ticket that is its own parent: 409
+    expect_error(_patch(client, m["headers"], a["id"],
+                        {"parent_id": a["id"]}),
+                 409, "dependency_cycle")
+    # unknown references: 422 naming depends_on
+    for bad in ("DEP-99", "0" * 26, t5["id"]):
+        b = expect_error(_patch(client, m["headers"], a["id"],
+                                {"depends_on": [bad]}),
+                         422, "validation_failed")
+        assert any(x == "depends_on" or x.startswith("depends_on.")
+                   for x in named_fields(b))
+    # an other-project parent: 422 naming parent_id
+    b = expect_error(_patch(client, m["headers"], a["id"],
+                            {"parent_id": t5["ref"]}),
+                     422, "validation_failed")
+    assert any(x == "parent_id" or x.startswith("parent_id.")
+               for x in named_fields(b))
+
+    # nothing stuck: depends_on [], parent_id null, exactly one event
+    r = client.get("/api/v1/tickets/{}".format(a["id"]),
+                   headers=m["headers"])
+    t = assert_get_ticket(r.json())
+    assert t["depends_on"] == []
+    assert t["parent_id"] is None
+    r = client.get("/api/v1/tickets/{}/events".format(a["id"]),
+                   headers=m["headers"])
+    assert r.status_code == 200, r.text
+    assert [e["kind"] for e in r.json()["items"]] == ["created"]
+
+
 # --- AC-29: list filters and paging -------------------------------------------
 
 
@@ -1143,17 +1181,28 @@ def test_ac_29_parent_id(client, new_user, new_project):
     assert sorted(_ids(by_ref)) == sorted([t2["id"], t3["id"]])
 
 
-def test_ac_29_ready(client, new_user, new_project):
+def test_ac_29_ready(client, new_user, new_project, new_ticket):
     m, proj, t1, t2, t3, t4, t5 = _list_setup(client, new_user, new_project)
     r = _patch(client, m["headers"], t2["id"], {"depends_on": [t1["id"]]})
     assert r.status_code == 200, r.text
 
+    # a done ticket is not ready (status is not open); a ticket that depends
+    # only on it IS ready: open, and every dependency is done
+    done = new_ticket(proj, status="done")
+    dep = assert_ticket(create_ticket(client, m["headers"], proj["id"],
+                                      title="depends on done",
+                                      depends_on=[done["id"]]).json())
+
     items = _list(client, m["headers"], "ready=true&limit=200")["items"]
     assert sorted(_ids(items)) == sorted([t1["id"], t3["id"], t4["id"],
-                                          t5["id"]])
+                                          t5["id"], dep["id"]])
+    assert all(i["ready"] for i in items)
+    assert done["id"] not in _ids(items)
 
     items = _list(client, m["headers"], "ready=false&limit=200")["items"]
-    assert _ids(items) == [t2["id"]]
+    assert sorted(_ids(items)) == sorted([t2["id"], done["id"]])
+    assert all(not i["ready"] for i in items)
+    assert dep["id"] not in _ids(items)
 
 
 def test_ac_29_visibility(client, new_user, new_project):
@@ -1190,21 +1239,21 @@ def test_ac_29_filters_combine(client, new_user, new_project):
 
 def test_ac_29_paging_limit_2(client, new_user, new_project):
     m, proj, t1, t2, t3, t4, t5 = _list_setup(client, new_user, new_project)
-    page = _list(client, m["headers"], "limit=2")
-    assert len(page["items"]) == 2
-    assert page["next_cursor"] is not None
-    seen = [i["id"] for i in page["items"]]
-
-    page = _list(client, m["headers"],
-                 "limit=2&cursor={}".format(page["next_cursor"]))
-    assert len(page["items"]) == 2
-    seen += [i["id"] for i in page["items"]]
-
-    page = _list(client, m["headers"],
-                 "limit=2&cursor={}".format(page["next_cursor"]))
-    assert len(page["items"]) == 1
-    seen += [i["id"] for i in page["items"]]
-    assert page["next_cursor"] is None
+    seen = []
+    cursor = None
+    while True:
+        params = "limit=2"
+        if cursor is not None:
+            params += "&cursor={}".format(cursor)
+        page = _list(client, m["headers"], params)
+        ids = [i["id"] for i in page["items"]]
+        assert ids == sorted(ids, reverse=True)
+        if page["next_cursor"] is not None:
+            assert page["next_cursor"] == ids[-1]
+        seen += ids
+        if page["next_cursor"] is None:
+            break
+        cursor = page["next_cursor"]
 
     assert sorted(seen) == sorted([t1["id"], t2["id"], t3["id"], t4["id"],
                                    t5["id"]])
@@ -1273,6 +1322,22 @@ def test_ac_29_project_route_only_its_project(client, new_user, new_project):
                    headers=m["headers"])
     assert r.status_code == 200, r.text
     assert sorted(_ids(r.json()["items"])) == sorted(prj_ids)
+
+
+def test_ac_29_assignee(client, new_user, new_project, new_agent):
+    m, proj, t1, t2, t3, t4, t5 = _list_setup(client, new_user, new_project)
+    worker = new_agent()
+    r = _patch(client, m["headers"], t3["id"],
+               {"assignee_agent_id": worker["id"]})
+    assert r.status_code == 200, r.text
+
+    items = _list(client, m["headers"],
+                  "assignee_agent_id={}&limit=200".format(worker["id"]))["items"]
+    assert [i["id"] for i in items] == [t3["id"]]
+    assert all(i["assignee_agent_id"] == worker["id"] for i in items)
+    # control: the other four tickets have no assignee
+    assert sorted(_ids(items)) != sorted(_ids(
+        _list(client, m["headers"], "limit=200")["items"]))
 
 
 # --- AC-30: comments -----------------------------------------------------------

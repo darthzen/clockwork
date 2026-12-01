@@ -318,3 +318,143 @@ def test_s71_no_script_from_another_host(client, new_user):
     assert "http://" not in text
     assert "https://" not in text
     assert text.count("<script") == 1
+
+
+# --- AC-79: the activity page --------------------------------------------------
+
+def test_ac_79_running(client, store, new_user, new_agent, new_project,
+                       new_ticket):
+    s = scene(client, store, new_user, new_agent, new_project, new_ticket)
+    member = s["member"]
+    clock.set_for_tests(T0 + timedelta(seconds=90))
+    b = block(page(client, member, "/ui/activity"), "running")
+    assert "VIS-001" in b
+    assert "OTH-001" in b
+    assert agent_name(client, member, s["agents"]["VIS-001"]) in b
+    assert "qwen3.8:27b" in b
+    assert "&lt;b&gt;bold&lt;/b&gt;" in b
+    assert "<td class=\"heartbeat stale\">90</td>" in b
+    assert "2026-12-01 12:00" in b
+    assert "$0.0000" in b
+    assert "<b>bold</b>" not in b
+    assert b.index("VIS-001") < b.index("OTH-001")
+    assert refs(b) == {"VIS-001", "OTH-001"}
+    clock.set_for_tests(T0 + timedelta(seconds=30))
+    b = block(page(client, member, "/ui/activity"), "running")
+    assert "<td class=\"heartbeat\">30</td>" in b
+    assert "stale" not in b
+    clock.set_for_tests(T0 + timedelta(seconds=60))
+    b = block(page(client, member, "/ui/activity"), "running")
+    assert "<td class=\"heartbeat\">60</td>" in b
+    assert "stale" not in b
+
+
+def test_ac_79_waiting_for_review(client, store, new_user, new_agent,
+                                  new_project, new_ticket):
+    s = scene(client, store, new_user, new_agent, new_project, new_ticket)
+    member = s["member"]
+    vis = s["projects"]["VIS"]
+    t6 = new_ticket(vis, title="VIS check verdict", requires_verdict=True,
+                    machine_check_command="pytest -q")
+    t7 = new_ticket(vis, title="VIS check only", requires_verdict=False,
+                    machine_check_command="pytest -q")
+    a6 = new_agent()
+    run6 = claim(client, a6, t6)
+    complete(client, a6, run6)
+    a7 = new_agent()
+    run7 = claim(client, a7, t7)
+    complete(client, a7, run7)
+    b = block(page(client, member, "/ui/activity"), "review")
+    assert refs(b) == {"VIS-002", "VIS-006", "VIS-007", "OTH-002"}
+    rows = b.split("<tr")
+    row6 = next(r for r in rows if "VIS-002" in r)
+    assert '<td class="waiting">verdict</td>' in row6
+    assert "VIS review" in row6
+    row6 = next(r for r in rows if "VIS-006" in r)
+    assert '<td class="waiting">check, verdict</td>' in row6
+    row7 = next(r for r in rows if "VIS-007" in r)
+    assert '<td class="waiting">check</td>' in row7
+
+
+def test_ac_79_needs_attention(client, store, new_user, new_agent,
+                               new_project, new_ticket):
+    s = scene(client, store, new_user, new_agent, new_project, new_ticket)
+    b = block(page(client, s["member"], "/ui/activity"), "attention")
+    assert refs(b) == {"VIS-003", "VIS-004", "OTH-003", "OTH-004"}
+    rows = b.split("<tr")
+    row3 = next(r for r in rows if "VIS-003" in r)
+    assert "needs_human" in row3
+    assert "VIS human" in row3
+    row4 = next(r for r in rows if "VIS-004" in r)
+    assert "blocked" in row4
+    assert "VIS reason text" in row4
+
+
+def test_ac_79_recent_events(client, store, new_user, new_agent,
+                             new_project, new_ticket):
+    s = scene(client, store, new_user, new_agent, new_project, new_ticket)
+    member = s["member"]
+    b = block(page(client, member, "/ui/activity"), "events")
+    assert "claimed" in b
+    assert "run_completed" in b
+    assert "VIS-001" in b
+    assert "2026-12-01 12:00" in b
+    assert "agent:" + s["agents"]["VIS-001"]["id"] in b
+    assert "HID" not in b
+    rows = b.split('<tr class="event"')
+    first = rows[1].split("</tr>")[0]
+    assert "OTH-002" in first
+    assert "run_completed" in first
+    for n in range(55):
+        r = client.post(
+            "/api/v1/tickets/{}/comments".format(s["tickets"]["VIS-005"]["id"]),
+            headers=member["headers"], json={"body": "note {}".format(n)})
+        assert r.status_code == 201, r.text[:300]
+    b = block(page(client, member, "/ui/activity"), "events")
+    assert b.count('<tr class="event"') == 50
+    for row in b.split('<tr class="event"')[1:]:
+        row = row.split("</tr>")[0]
+        assert "VIS-005" in row
+        assert "commented" in row
+
+
+def test_ac_79_hidden_project(client, store, new_user, new_agent,
+                              new_project, new_ticket):
+    s = scene(client, store, new_user, new_agent, new_project, new_ticket)
+    member = s["member"]
+    text = page(client, member, "/ui/activity")
+    assert "HID" not in text
+    hid = s["projects"]["HID"]
+    owner = new_user(role="owner")
+    hide(store, hid, owner)
+    text = page(client, owner, "/ui/activity")
+    b = block(text, "running")
+    assert "HID-001" in b
+    b = block(text, "review")
+    assert "HID-002" in b
+    b = block(text, "attention")
+    assert "HID-003" in b
+    assert "HID-004" in b
+    nobody = new_user(role="none")
+    r = client.get("/ui/activity", headers=ui(nobody),
+                   follow_redirects=False)
+    assert r.status_code == 200, r.text[:300]
+    assert refs(r.text) == set()
+
+
+def test_ac_79_empty(client, new_user):
+    member = new_user(role="member")
+    r = client.get("/ui/activity", headers=ui(member),
+                   follow_redirects=False)
+    assert r.status_code == 200, r.text[:300]
+    assert r.headers["content-type"].startswith("text/html")
+    text = r.text
+    positions = []
+    for heading in HEADINGS:
+        marker = "<h2>" + heading + "</h2>"
+        assert marker in text, marker
+        positions.append(text.index(marker))
+    assert positions == sorted(positions)
+    for section_id in ("running", "review", "attention", "events"):
+        assert '<section id="' + section_id + '">' in text, section_id
+    assert refs(text) == set()

@@ -1,0 +1,1134 @@
+"""WP-08: AC-37, AC-38, AC-40. Claims and the run lifecycle (14.9)."""
+
+import threading
+from concurrent.futures import ThreadPoolExecutor
+
+import pytest
+from datetime import datetime, timezone
+
+from clockwork import clock
+from clockwork.present import ts
+
+FIXED = datetime(2026, 11, 30, 12, 0, 0, tzinfo=timezone.utc)
+
+TICKET_KEYS = ["id", "project_id", "number", "title", "description",
+               "acceptance_criteria", "type", "status", "priority",
+               "assignee_agent_id", "claimant_run_id", "parent_id", "due_at",
+               "estimate", "blocked_reason", "machine_check_command",
+               "requires_verdict", "min_tier", "max_attempts", "attempt_count",
+               "timeout_count", "started_at", "completed_at", "metadata",
+               "created_by", "created_at", "updated_by", "updated_at", "ref",
+               "project_key", "labels", "depends_on", "ready"]
+GET_TICKET_KEYS = TICKET_KEYS + ["runs"]
+EVENT_KEYS = ["seq", "project_id", "ticket_id", "run_id", "kind", "detail",
+              "created_by", "created_at", "updated_by", "updated_at",
+              "ticket_ref"]
+RUN_KEYS = ["id", "ticket_id", "agent_id", "endpoint_id", "tier", "state",
+            "result", "acceptance_criteria", "machine_check_command",
+            "requires_verdict", "last_heartbeat_at", "model_requested",
+            "model_used_reported", "model_used_verified", "model_used",
+            "models_verified", "parameters", "parameters_hash", "tokens_input",
+            "tokens_output", "tokens_cache_read", "tokens_input_verified",
+            "tokens_output_verified", "tokens_cache_read_verified",
+            "cost_reported_usd", "cost_computed_usd", "cost_verified_usd",
+            "cost_usd", "verification_state", "verification_error",
+            "verified_at", "mismatch", "mismatch_reasons", "latency_ms",
+            "inference_time_s", "throughput_tps", "shadow_cost_per_mtok",
+            "rounds", "error", "success_claimed", "result_summary", "artifacts",
+            "release_reason", "started_at", "finished_at", "created_by",
+            "created_at", "updated_by", "updated_at", "ticket_ref",
+            "agent_name", "check_result", "verdict"]
+
+
+def expect_error(response, status, code):
+    assert response.status_code == status
+    body = response.json()
+    assert body["error"]["code"] == code
+    return body
+
+
+def named_fields(body):
+    return [f["field"] for f in body["error"]["details"]["fields"]]
+
+
+def assert_ticket(obj):
+    assert list(obj.keys()) == TICKET_KEYS
+    return obj
+
+
+def assert_get_ticket(obj):
+    assert list(obj.keys()) == GET_TICKET_KEYS
+    return obj
+
+
+def assert_event(obj):
+    assert list(obj.keys()) == EVENT_KEYS
+    return obj
+
+
+def assert_run(obj):
+    assert list(obj.keys()) == RUN_KEYS
+    return obj
+
+
+_agent_counter = 0
+
+
+def _next_agent_names(prefix):
+    global _agent_counter
+    _agent_counter += 1
+    return "wp08-{}-ep-{}".format(prefix, _agent_counter), \
+           "wp08-{}-agent-{}".format(prefix, _agent_counter)
+
+
+def api_agent(client, admin, *, role="worker", tier=2, provider_api="none",
+              parameters=None, is_active=True):
+    """An agent with a working token, made entirely through the API."""
+    body = {"role": role, "tier": tier}
+    endpoint_id = None
+    if role == "worker":
+        ep_name, agent_name = _next_agent_names("w")
+        ep_body = {"name": ep_name, "kind": "local",
+                   "per_gpu_hour_usd": 0.35}
+        if provider_api == "openrouter":
+            ep_body = {"name": ep_name, "kind": "cloud",
+                       "provider_api": "openrouter"}
+        r = client.post("/api/v1/endpoints", headers=admin["headers"],
+                        json=ep_body)
+        assert r.status_code == 201, r.text
+        endpoint_id = r.json()["id"]
+        body["name"] = agent_name
+        body["endpoint_id"] = endpoint_id
+        body["model"] = "vendor/model-x"
+        if parameters is not None:
+            body["parameters"] = parameters
+    else:
+        _, agent_name = _next_agent_names(role)
+        body["name"] = agent_name
+    r = client.post("/api/v1/agents", headers=admin["headers"], json=body)
+    assert r.status_code == 201, r.text
+    agent = r.json()
+    if parameters is not None:
+        from clockwork import canonical
+        assert agent["parameters_hash"] == canonical.parameters_hash(parameters)
+    else:
+        from clockwork import canonical
+        assert agent["parameters_hash"] == canonical.parameters_hash({})
+    if not is_active:
+        r = client.patch("/api/v1/agents/{}".format(agent["id"]),
+                         headers=admin["headers"],
+                         json={"is_active": False})
+        assert r.status_code == 200, r.text
+    r = client.post("/api/v1/auth/tokens", headers=admin["headers"],
+                    json={"name": "t",
+                          "principal": "agent:{}".format(agent["id"])})
+    assert r.status_code == 201, r.text
+    token = r.json()["token"]
+    return {"id": agent["id"], "ref": "agent:{}".format(agent["id"]),
+            "name": agent["name"],
+            "headers": {"Authorization": "Bearer " + token},
+            "endpoint_id": endpoint_id, "tier": tier,
+            "model": agent.get("model"),
+            "parameters": agent["parameters"],
+            "parameters_hash": agent["parameters_hash"]}
+
+
+def api_ticket(client, user, project, **fields):
+    body = {"title": "Do the thing", "acceptance_criteria": "it works"}
+    body.update(fields)
+    r = client.post("/api/v1/projects/{}/tickets".format(project["id"]),
+                    headers=user["headers"], json=body)
+    assert r.status_code == 201, r.text
+    return assert_ticket(r.json())
+
+
+def claim(client, agent, ticket):
+    return client.post("/api/v1/tickets/{}/claim".format(ticket["id"]),
+                       headers=agent["headers"], json={})
+
+
+def claim_next(client, agent, **body):
+    return client.post("/api/v1/claims/next", headers=agent["headers"],
+                       json=body)
+
+
+def store_update(store, table, row_id, **values):
+    with store.transaction("system") as tx:
+        return tx.update(table, {"id": row_id}, values)
+
+
+def get_ticket(client, headers, ticket):
+    r = client.get("/api/v1/tickets/{}".format(ticket["id"]),
+                   headers=headers)
+    assert r.status_code == 200, r.text
+    return assert_get_ticket(r.json())
+
+
+def events_of(client, headers, ticket):
+    r = client.get("/api/v1/tickets/{}/events?limit=200".format(ticket["id"]),
+                   headers=headers)
+    assert r.status_code == 200, r.text
+    items = r.json()["items"]
+    return sorted(items, key=lambda e: e["seq"])
+# spec/08-cost.md lines 15-25, the 8.1 usage object, character for character.
+USAGE_81 = """
+{
+  "model_requested": "openrouter/auto",
+  "model_used": "vendor/model-x",
+  "parameters": { "temperature": 0.8, "top_k": 40, "min_p": 0.05 },
+  "tokens": { "input": 12500, "output": 3200, "cache_read": 8000 },
+  "latency_ms": 184000,
+  "inference_time_s": null,
+  "rounds": 4,
+  "cost_reported_usd": 0.01145,
+  "generation_ids": ["gen-aaa", "gen-bbb", "gen-ccc", "gen-ddd"]
+}
+"""
+
+# spec/03-data-model.md line 560: hash of the canonical form of 8.1's parameters.
+PARAM_HASH_81 = "82a5dce1fef60147f31a02b68cc41bafe325eb5d31cccbca4ccbcdf80bb16674"
+
+# spec/08-cost.md 8.4: a local usage report.
+LOCAL_USAGE = {"tokens": {"input": 12500, "output": 3200},
+               "inference_time_s": 90}
+
+# spec/03-data-model.md 3.10, 3.11: the column names in table order.
+GEN_KEYS = ["id", "run_id", "provider_generation_id", "state", "attempts",
+            "next_attempt_at", "model", "cost_usd", "tokens_input",
+            "tokens_output", "tokens_cache_read", "error", "verified_at",
+            "created_by", "created_at", "updated_by", "updated_at"]
+CHECK_KEYS = ["id", "run_id", "exit_code", "passed", "output_tail",
+              "created_by", "created_at", "updated_by", "updated_at"]
+VERDICT_KEYS = ["id", "run_id", "passed", "score", "notes",
+                "created_by", "created_at", "updated_by", "updated_at"]
+
+
+def openrouter_worker(client, admin):
+    """A worker on an openrouter cloud endpoint with the 8.3 price row."""
+    w = api_agent(client, admin, provider_api="openrouter")
+    r = client.put("/api/v1/endpoints/{}/prices".format(w["endpoint_id"]),
+                   headers=admin["headers"],
+                   json={"model": "vendor/model-x", "input_per_mtok": 0.50,
+                         "output_per_mtok": 1.50, "cache_read_per_mtok": 0.05})
+    assert r.status_code == 200, r.text
+    return w
+
+
+def get_run(client, headers, run_id):
+    r = client.get("/api/v1/runs/{}".format(run_id), headers=headers)
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert list(body.keys())[:-1] == RUN_KEYS
+    assert list(body.keys())[-1] == "generations"
+    return body
+
+
+def run_action(client, caller, run_id, action, body):
+    return client.post("/api/v1/runs/{}/{}".format(run_id, action),
+                       headers=caller["headers"], json=body)
+
+
+def assert_generation(obj):
+    assert list(obj.keys()) == GEN_KEYS
+    return obj
+
+
+def assert_check_result(obj):
+    assert list(obj.keys()) == CHECK_KEYS
+    return obj
+
+
+def assert_verdict(obj):
+    assert list(obj.keys()) == VERDICT_KEYS
+    return obj
+
+def ticket_action(client, caller, ticket, action, body=None):
+    """POST /tickets/{id}/<action> with a JSON body ({} when body is None)."""
+    return client.post("/api/v1/tickets/{}/{}".format(ticket["id"], action),
+                       headers=caller["headers"], json=body or {})
+from datetime import timedelta
+import json
+
+
+def policy_ticket(client, user, project, *, check=False, verdict=True,
+                  **fields):
+    """A ticket with one of the four judging policies (14.10)."""
+    body = {"min_tier": 2, "max_attempts": 5, "requires_verdict": verdict}
+    if check:
+        body["machine_check_command"] = "pytest -q"
+    body.update(fields)
+    return api_ticket(client, user, project, **body)
+
+
+def complete(client, agent, run_id, **body):
+    full = {"result_summary": "did it"}
+    full.update(body)
+    return run_action(client, agent, run_id, "complete", full)
+
+
+def fail(client, agent, run_id, **body):
+    full = {"error": "boom"}
+    full.update(body)
+    return run_action(client, agent, run_id, "fail", full)
+
+
+# --- AC-47: complete on a run that needs a signal ---------------------------
+
+
+def test_ac_47_verdict_only_complete(client, store, new_user, new_project):
+    """4.4, 4.8: a verdict-only ticket completes to in_review, not done."""
+    from datetime import timedelta
+    clock.set_for_tests(FIXED)
+    A = new_user(role="admin")
+    M = new_user(role="member")
+    W = api_agent(client, A)
+    proj = new_project(key="AC47A", grants={M["id"]: "member"})
+    t = policy_ticket(client, M, proj)
+    r = claim(client, W, t)
+    assert r.status_code == 201, r.text
+    run_id = r.json()["run"]["id"]
+    clock.set_for_tests(FIXED + timedelta(hours=1))
+    r = complete(client, W, run_id,
+                 artifacts=[{"label": "PR", "url": "https://example.com/pr/1"}],
+                 usage=LOCAL_USAGE)
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert list(body.keys()) == ["ticket", "run"]
+    ticket = assert_ticket(body["ticket"])
+    run = assert_run(body["run"])
+    # ticket
+    assert ticket["status"] == "in_review"
+    assert ticket["status"] != "done"
+    assert ticket["claimant_run_id"] == run_id
+    assert ticket["completed_at"] is None
+    assert ticket["attempt_count"] == 0
+    # run
+    assert run["state"] == "completed"
+    assert run["success_claimed"] is True
+    assert run["result"] is None
+    assert run["result_summary"] == "did it"
+    assert run["artifacts"] == [
+        {"label": "PR", "url": "https://example.com/pr/1"}]
+    assert run["finished_at"] == ts(FIXED + timedelta(hours=1))
+    assert run["error"] is None
+    assert run["release_reason"] is None
+    assert run["tokens_input"] == 12500
+    assert run["cost_computed_usd"] == pytest.approx(0.00875, abs=1e-8)
+    assert run["check_result"] is None
+    assert run["verdict"] is None
+    assert run["updated_by"] == W["ref"]
+    got = get_run(client, A["headers"], run_id)
+    assert got["state"] == "completed"
+    assert got["success_claimed"] is True
+    assert got["result"] is None
+    assert got["finished_at"] == ts(FIXED + timedelta(hours=1))
+    assert got["cost_computed_usd"] == pytest.approx(0.00875, abs=1e-8)
+    got_t = get_ticket(client, A["headers"], t)
+    assert got_t["status"] == "in_review"
+    assert len(got_t["runs"]) == 1
+    # events
+    events = events_of(client, A["headers"], t)
+    kinds = [e["kind"] for e in events]
+    assert kinds == ["created", "claimed", "run_completed"]
+    last = assert_event(events[-1])
+    assert last["run_id"] == run_id
+    assert last["created_by"] == W["ref"]
+    assert last["detail"] == {"status_from": "in_progress",
+                              "status_to": "in_review"}
+
+
+def test_ac_47_both_and_check_only_complete(client, store, new_user,
+                                            new_project):
+    """4.4: both and check-only tickets also complete to in_review; no
+    artifacts member means the run keeps an empty list."""
+    from datetime import timedelta
+    clock.set_for_tests(FIXED)
+    A = new_user(role="admin")
+    M = new_user(role="member")
+    W = api_agent(client, A)
+    proj = new_project(key="AC47B", grants={M["id"]: "member"})
+    for policy in ("both", "check_only"):
+        if policy == "both":
+            t = policy_ticket(client, M, proj, check=True)
+        else:
+            t = policy_ticket(client, M, proj, check=True, verdict=False)
+        r = claim(client, W, t)
+        assert r.status_code == 201, r.text
+        run_id = r.json()["run"]["id"]
+        clock.set_for_tests(FIXED + timedelta(hours=1))
+        # no artifacts member at all
+        r = complete(client, W, run_id, usage=LOCAL_USAGE)
+        assert r.status_code == 200, r.text
+        ticket = assert_ticket(r.json()["ticket"])
+        run = assert_run(r.json()["run"])
+        assert ticket["status"] == "in_review"
+        assert ticket["completed_at"] is None
+        assert run["result"] is None
+        assert run["artifacts"] == []
+        # explicit null
+        t2 = policy_ticket(client, M, proj,
+                           **({"check": True} if policy == "both"
+                              else {"check": True, "verdict": False}))
+        r = claim(client, W, t2)
+        assert r.status_code == 201, r.text
+        run2 = r.json()["run"]["id"]
+        r = complete(client, W, run2, artifacts=None, usage=LOCAL_USAGE)
+        assert r.status_code == 200, r.text
+        run2b = assert_run(r.json()["run"])
+        assert run2b["artifacts"] == []
+        assert run2b["result"] is None
+        ticket2 = assert_ticket(r.json()["ticket"])
+        assert ticket2["status"] == "in_review"
+        assert ticket2["completed_at"] is None
+
+
+def test_ac_47_nothing_but_a_signal_closes_it(client, store, new_user,
+                                              new_project):
+    """4.3, 4.4: after a complete to in_review the run is closed to every
+    action but usage; the ticket stays in_review forever."""
+    from datetime import timedelta
+    clock.set_for_tests(FIXED)
+    A = new_user(role="admin")
+    M = new_user(role="member")
+    W = api_agent(client, A)
+    W2 = api_agent(client, A)
+    proj = new_project(key="AC47C", grants={M["id"]: "member"})
+    t = policy_ticket(client, M, proj)
+    r = claim(client, W, t)
+    assert r.status_code == 201, r.text
+    run_id = r.json()["run"]["id"]
+    clock.set_for_tests(FIXED + timedelta(hours=1))
+    r = complete(client, W, run_id, usage=LOCAL_USAGE)
+    assert r.status_code == 200, r.text
+    clock.set_for_tests(FIXED + timedelta(days=1))
+    assert get_ticket(client, A["headers"], t)["status"] == "in_review"
+    # another worker cannot claim
+    r = claim(client, W2, t)
+    body = expect_error(r, 409, "ticket_not_open")
+    assert body["error"]["details"] == {"status": "in_review"}
+    # heartbeat on the completed run
+    r = run_action(client, W, run_id, "heartbeat", {})
+    body = expect_error(r, 409, "run_not_running")
+    assert body["error"]["details"] == {"state": "completed"}
+    # complete again: 409, none of its usage is kept
+    r = complete(client, W, run_id, usage={"tokens": {"input": 99}})
+    body = expect_error(r, 409, "run_not_running")
+    assert body["error"]["details"] == {"state": "completed"}
+    got = get_run(client, A["headers"], run_id)
+    assert got["tokens_input"] == 12500
+    events = events_of(client, A["headers"], t)
+    assert [e["kind"] for e in events].count("run_completed") == 1
+    # fail on it: the same 409
+    r = fail(client, W, run_id)
+    body = expect_error(r, 409, "run_not_running")
+    assert body["error"]["details"] == {"state": "completed"}
+    assert got["success_claimed"] is True
+    assert get_ticket(client, A["headers"], t)["attempt_count"] == 0
+    # usage is accepted in every state
+    r = run_action(client, W, run_id, "usage", {"usage": {"rounds": 3}})
+    assert r.status_code == 200, r.text
+    assert get_ticket(client, A["headers"], t)["status"] == "in_review"
+
+
+def test_ac_47_the_workers_word_is_never_enough(client, store, new_user,
+                                                new_project):
+    """4.8 line 330 (D6): a complete body may not carry a result field."""
+    from datetime import timedelta
+    clock.set_for_tests(FIXED)
+    A = new_user(role="admin")
+    M = new_user(role="member")
+    W = api_agent(client, A)
+    proj = new_project(key="AC47D", grants={M["id"]: "member"})
+    t = policy_ticket(client, M, proj)
+    r = claim(client, W, t)
+    assert r.status_code == 201, r.text
+    run_id = r.json()["run"]["id"]
+    extra = {"result": "passed", "passed": True, "status": "done",
+             "success_claimed": True,
+             "verdict": {"passed": True, "score": 100}}
+    for key, value in extra.items():
+        r = run_action(client, W, run_id, "complete",
+                       {"result_summary": "did it", key: value})
+        body = expect_error(r, 422, "validation_failed")
+        assert key in named_fields(body)
+        got = get_run(client, A["headers"], run_id)
+        assert got["state"] == "running"
+    # control
+    r = complete(client, W, run_id)
+    assert r.status_code == 200, r.text
+    assert r.json()["ticket"]["status"] == "in_review"
+
+
+def test_ac_47_complete_who(client, store, new_user, new_project):
+    """5.5, 11-auth: only the run's agent may complete it."""
+    from datetime import timedelta
+    clock.set_for_tests(FIXED)
+    A = new_user(role="admin")
+    M = new_user(role="member")
+    owner = new_user(role="owner")
+    proj = new_project(key="AC47E", grants={M["id"]: "member"})
+    W = api_agent(client, A)
+    other_w = api_agent(client, A)
+    verifier = api_agent(client, A, role="verifier")
+    runner = api_agent(client, A, role="runner")
+    t = policy_ticket(client, M, proj)
+    r = claim(client, W, t)
+    assert r.status_code == 201, r.text
+    run_id = r.json()["run"]["id"]
+    for caller in (other_w, verifier, runner, M, owner):
+        r = complete(client, caller, run_id)
+        expect_error(r, 403, "forbidden")
+    none_user = new_user(role="member")
+    with store.transaction("system") as tx:
+        tx.insert("project_permissions",
+                  {"project_id": proj["id"], "user_id": none_user["id"],
+                   "role": "none"})
+    r = complete(client, none_user, run_id)
+    expect_error(r, 404, "not_found")
+    r = complete(client, W, "00000000-0000-0000-0000-000000000000")
+    expect_error(r, 404, "not_found")
+    r = client.post("/api/v1/runs/{}/complete".format(run_id),
+                    json={"result_summary": "did it"})
+    expect_error(r, 401, "unauthenticated")
+    got = get_run(client, A["headers"], run_id)
+    assert got["state"] == "running"
+    assert get_ticket(client, A["headers"], t)["status"] == "in_progress"
+    # control
+    r = complete(client, W, run_id)
+    assert r.status_code == 200, r.text
+
+
+def test_ac_47_complete_validation(client, store, new_user, new_project):
+    """2.2 line 52, 2.10: the complete body rules, one 422 each."""
+    from datetime import timedelta
+    clock.set_for_tests(FIXED)
+    A = new_user(role="admin")
+    M = new_user(role="member")
+    W = api_agent(client, A)
+    proj = new_project(key="AC47F", grants={M["id"]: "member"})
+    t = policy_ticket(client, M, proj)
+    r = claim(client, W, t)
+    assert r.status_code == 201, r.text
+    run_id = r.json()["run"]["id"]
+    # missing result_summary
+    r = run_action(client, W, run_id, "complete", {})
+    body = expect_error(r, 422, "validation_failed")
+    assert "result_summary" in named_fields(body)
+    # empty and blank
+    for value in ("", "   "):
+        r = run_action(client, W, run_id, "complete",
+                       {"result_summary": value})
+        body = expect_error(r, 422, "validation_failed")
+        assert "result_summary" in named_fields(body)
+    # too long
+    r = run_action(client, W, run_id, "complete",
+                   {"result_summary": "x" * 20001})
+    body = expect_error(r, 422, "validation_failed")
+    assert "result_summary" in named_fields(body)
+    # 21 artifacts
+    arts = [{"label": "a{}".format(i), "url": "https://e.com/{}".format(i)}
+            for i in range(21)]
+    r = run_action(client, W, run_id, "complete",
+                   {"result_summary": "did it", "artifacts": arts})
+    body = expect_error(r, 422, "validation_failed")
+    assert "artifacts" in named_fields(body)
+    # artifact without url
+    r = run_action(client, W, run_id, "complete",
+                   {"result_summary": "did it",
+                    "artifacts": [{"label": "PR"}]})
+    body = expect_error(r, 422, "validation_failed")
+    assert any(f.startswith("artifacts") for f in named_fields(body))
+    # blank label
+    r = run_action(client, W, run_id, "complete",
+                   {"result_summary": "did it",
+                    "artifacts": [{"label": "", "url": "https://e.com/1"}]})
+    body = expect_error(r, 422, "validation_failed")
+    assert any(f.startswith("artifacts") for f in named_fields(body))
+    # url too long
+    r = run_action(client, W, run_id, "complete",
+                   {"result_summary": "did it",
+                    "artifacts": [{"label": "PR", "url": "https://e.com/" +
+                                    "x" * 1990}]})
+    body = expect_error(r, 422, "validation_failed")
+    assert any(f.startswith("artifacts") for f in named_fields(body))
+    # third key in an artifact
+    r = run_action(client, W, run_id, "complete",
+                   {"result_summary": "did it",
+                    "artifacts": [{"label": "PR", "url": "https://e.com/1",
+                                   "size": 3}]})
+    body = expect_error(r, 422, "validation_failed")
+    assert any(f.startswith("artifacts") for f in named_fields(body))
+    # artifacts not a list
+    r = run_action(client, W, run_id, "complete",
+                   {"result_summary": "did it", "artifacts": "x"})
+    body = expect_error(r, 422, "validation_failed")
+    assert "artifacts" in named_fields(body)
+    # usage with an unknown field
+    r = run_action(client, W, run_id, "complete",
+                   {"result_summary": "did it", "usage": {"bogus": 1}})
+    body = expect_error(r, 422, "validation_failed")
+    assert "usage" in named_fields(body)
+    # the run kept nothing
+    got = get_run(client, A["headers"], run_id)
+    assert got["state"] == "running"
+    assert got["tokens_input"] == 0
+    # control: the maximum valid body
+    arts = [{"label": "a{}".format(i), "url": "https://e.com/{}".format(i)}
+            for i in range(20)]
+    r = run_action(client, W, run_id, "complete",
+                   {"result_summary": "x" * 20000, "artifacts": arts,
+                    "usage": LOCAL_USAGE})
+    assert r.status_code == 200, r.text
+
+
+def test_ac_47_openrouter_complete(client, store, new_user, new_project):
+    """8.5: leaving running runs the roll-up; no usage is failed, USAGE_81
+    is pending."""
+    from datetime import timedelta
+    clock.set_for_tests(FIXED)
+    A = new_user(role="admin")
+    M = new_user(role="member")
+    W = openrouter_worker(client, A)
+    proj = new_project(key="AC47G", grants={M["id"]: "member"})
+    t = policy_ticket(client, M, proj)
+    r = claim(client, W, t)
+    assert r.status_code == 201, r.text
+    run_id = r.json()["run"]["id"]
+    clock.set_for_tests(FIXED + timedelta(hours=1))
+    r = complete(client, W, run_id)
+    assert r.status_code == 200, r.text
+    run = assert_run(r.json()["run"])
+    assert run["verification_state"] == "failed"
+    events = events_of(client, A["headers"], t)
+    kinds = [e["kind"] for e in events]
+    assert kinds == ["created", "claimed", "cost_verified", "run_completed"]
+    # a second ticket, complete with USAGE_81
+    t2 = policy_ticket(client, M, proj)
+    r = claim(client, W, t2)
+    assert r.status_code == 201, r.text
+    run2 = r.json()["run"]["id"]
+    r = complete(client, W, run2, usage=json.loads(USAGE_81))
+    assert r.status_code == 200, r.text
+    run2b = assert_run(r.json()["run"])
+    assert run2b["verification_state"] == "pending"
+    assert run2b["cost_reported_usd"] == pytest.approx(0.01145, abs=1e-8)
+    got = get_run(client, A["headers"], run2)
+    assert len(got["generations"]) == 4
+    events = events_of(client, A["headers"], t2)
+    kinds = [e["kind"] for e in events]
+    assert kinds == ["created", "claimed", "run_completed"]
+
+
+def test_ac_47_paused_and_archived_projects(client, store, new_user,
+                                            new_project):
+    """4.7 lines 305-307: runs in a paused or archived project can still
+    complete."""
+    from datetime import timedelta
+    clock.set_for_tests(FIXED)
+    A = new_user(role="admin")
+    M = new_user(role="member")
+    W = api_agent(client, A)
+    proj1 = new_project(key="AC47H1", grants={M["id"]: "member"})
+    proj2 = new_project(key="AC47H2", grants={M["id"]: "member"})
+    t1 = policy_ticket(client, M, proj1)
+    t2 = policy_ticket(client, M, proj2)
+    r = claim(client, W, t1)
+    assert r.status_code == 201, r.text
+    run1 = r.json()["run"]["id"]
+    r = claim(client, W, t2)
+    assert r.status_code == 201, r.text
+    run2 = r.json()["run"]["id"]
+    r = client.patch("/api/v1/projects/{}".format(proj1["id"]),
+                     headers=A["headers"], json={"status": "paused"})
+    assert r.status_code == 200, r.text
+    r = client.patch("/api/v1/projects/{}".format(proj2["id"]),
+                     headers=A["headers"], json={"status": "archived"})
+    assert r.status_code == 200, r.text
+    clock.set_for_tests(FIXED + timedelta(hours=1))
+    r = complete(client, W, run1)
+    assert r.status_code == 200, r.text
+    assert r.json()["ticket"]["status"] == "in_review"
+    r = complete(client, W, run2)
+    assert r.status_code == 200, r.text
+    assert r.json()["ticket"]["status"] == "in_review"
+
+
+# --- AC-48: complete on a run that requires neither signal ------------------
+
+
+def test_ac_48_neither_complete_is_done(client, store, new_user, new_project):
+    """4.4: no signal required means complete closes the ticket at once."""
+    from datetime import timedelta
+    clock.set_for_tests(FIXED)
+    A = new_user(role="admin")
+    M = new_user(role="member")
+    W = api_agent(client, A)
+    W2 = api_agent(client, A)
+    proj = new_project(key="AC48A", grants={M["id"]: "member"})
+    t = policy_ticket(client, M, proj, verdict=False)
+    r = claim(client, W, t)
+    assert r.status_code == 201, r.text
+    run_id = r.json()["run"]["id"]
+    clock.set_for_tests(FIXED + timedelta(hours=1))
+    r = complete(client, W, run_id, usage=LOCAL_USAGE)
+    assert r.status_code == 200, r.text
+    ticket = assert_ticket(r.json()["ticket"])
+    run = assert_run(r.json()["run"])
+    assert ticket["status"] == "done"
+    assert ticket["completed_at"] == ts(FIXED + timedelta(hours=1))
+    assert ticket["claimant_run_id"] == run_id
+    assert ticket["attempt_count"] == 0
+    assert run["state"] == "completed"
+    assert run["result"] == "passed"
+    assert run["success_claimed"] is True
+    events = events_of(client, A["headers"], t)
+    kinds = [e["kind"] for e in events]
+    assert kinds == ["created", "claimed", "run_completed"]
+    last = assert_event(events[-1])
+    assert last["detail"] == {"status_from": "in_progress",
+                              "status_to": "done"}
+    # a claim on it: 409
+    r = claim(client, W2, t)
+    body = expect_error(r, 409, "ticket_not_open")
+    assert body["error"]["details"] == {"status": "done"}
+
+
+def test_ac_48_any_signal_keeps_it_in_review(client, store, new_user,
+                                             new_project):
+    """4.4 counter-proof: each of the three policies that require a signal
+    stays in_review after complete."""
+    from datetime import timedelta
+    clock.set_for_tests(FIXED)
+    A = new_user(role="admin")
+    M = new_user(role="member")
+    W = api_agent(client, A)
+    proj = new_project(key="AC48B", grants={M["id"]: "member"})
+    for kwargs in ({"verdict": True},
+                   {"check": True, "verdict": False},
+                   {"check": True, "verdict": True}):
+        t = policy_ticket(client, M, proj, **kwargs)
+        r = claim(client, W, t)
+        assert r.status_code == 201, r.text
+        run_id = r.json()["run"]["id"]
+        clock.set_for_tests(FIXED + timedelta(hours=1))
+        r = complete(client, W, run_id)
+        assert r.status_code == 200, r.text
+        ticket = assert_ticket(r.json()["ticket"])
+        run = assert_run(r.json()["run"])
+        assert ticket["status"] != "done"
+        assert ticket["status"] == "in_review"
+        assert ticket["completed_at"] is None
+        assert run["result"] is None
+
+
+def test_ac_48_the_run_copy_decides(client, store, new_user, new_project):
+    """4.4 lines 67-71: the run judges by its own copy, not the ticket's
+    value today."""
+    from datetime import timedelta
+    clock.set_for_tests(FIXED)
+    A = new_user(role="admin")
+    M = new_user(role="member")
+    W = api_agent(client, A)
+    proj = new_project(key="AC48C", grants={M["id"]: "member"})
+    # verdict-only, then relaxed: the run copied verdict
+    t = policy_ticket(client, M, proj)
+    r = claim(client, W, t)
+    assert r.status_code == 201, r.text
+    run_id = r.json()["run"]["id"]
+    r = client.patch("/api/v1/tickets/{}".format(t["id"]),
+                     headers=M["headers"],
+                     json={"requires_verdict": False})
+    assert r.status_code == 200, r.text
+    clock.set_for_tests(FIXED + timedelta(hours=1))
+    r = complete(client, W, run_id)
+    assert r.status_code == 200, r.text
+    assert r.json()["ticket"]["status"] == "in_review"
+    # neither, then tightened: the run copied neither
+    t2 = policy_ticket(client, M, proj, verdict=False)
+    r = claim(client, W, t2)
+    assert r.status_code == 201, r.text
+    run2 = r.json()["run"]["id"]
+    r = client.patch("/api/v1/tickets/{}".format(t2["id"]),
+                     headers=M["headers"],
+                     json={"requires_verdict": True,
+                           "machine_check_command": "pytest -q"})
+    assert r.status_code == 200, r.text
+    clock.set_for_tests(FIXED + timedelta(hours=2))
+    r = complete(client, W, run2)
+    assert r.status_code == 200, r.text
+    assert r.json()["ticket"]["status"] == "done"
+
+
+def test_ac_48_agent_created_ticket_needs_a_verdict(client, store, new_user,
+                                                    new_project):
+    """4.8 lines 329-332: an agent-created ticket is verdict-required
+    whatever the request says."""
+    from datetime import timedelta
+    clock.set_for_tests(FIXED)
+    A = new_user(role="admin")
+    M = new_user(role="member")
+    W = api_agent(client, A)
+    W2 = api_agent(client, A)
+    proj = new_project(key="AC48D", grants={M["id"]: "member"})
+    r = client.post("/api/v1/projects/{}/tickets".format(proj["id"]),
+                    headers=W["headers"],
+                    json={"title": "Agent work",
+                          "acceptance_criteria": "it works",
+                          "requires_verdict": False,
+                          "min_tier": 2, "max_attempts": 5})
+    assert r.status_code == 201, r.text
+    t = assert_ticket(r.json())
+    assert t["requires_verdict"] is True
+    r = claim(client, W2, t)
+    assert r.status_code == 201, r.text
+    run_id = r.json()["run"]["id"]
+    clock.set_for_tests(FIXED + timedelta(hours=1))
+    r = complete(client, W2, run_id)
+    assert r.status_code == 200, r.text
+    ticket = assert_ticket(r.json()["ticket"])
+    assert ticket["status"] == "in_review"
+    assert ticket["status"] != "done"
+
+
+def test_ac_48_completion_satisfies_a_dependency(client, store, new_user,
+                                                 new_project):
+    """D20: a done dependency makes the dependent ticket ready."""
+    from datetime import timedelta
+    clock.set_for_tests(FIXED)
+    A = new_user(role="admin")
+    M = new_user(role="member")
+    W = api_agent(client, A)
+    W2 = api_agent(client, A)
+    proj = new_project(key="AC48E", grants={M["id"]: "member"})
+    t1 = policy_ticket(client, M, proj, verdict=False)
+    t2 = policy_ticket(client, M, proj, verdict=False,
+                       depends_on=[t1["id"]])
+    r = claim(client, W2, t2)
+    body = expect_error(r, 409, "dependencies_unmet")
+    assert body["error"]["details"] == {"unmet": [t1["ref"]]}
+    r = claim(client, W, t1)
+    assert r.status_code == 201, r.text
+    run_id = r.json()["run"]["id"]
+    clock.set_for_tests(FIXED + timedelta(hours=1))
+    r = complete(client, W, run_id)
+    assert r.status_code == 200, r.text
+    assert r.json()["ticket"]["status"] == "done"
+    got = get_ticket(client, A["headers"], t2)
+    assert got["ready"] is True
+    r = claim(client, W2, t2)
+    assert r.status_code == 201, r.text
+
+
+# --- AC-52: fail ------------------------------------------------------------
+
+
+def test_ac_52_verdict_only_fail(client, store, new_user, new_project):
+    """4.4: a fail on a verdict-only ticket is a counted failure back to
+    open."""
+    from datetime import timedelta
+    clock.set_for_tests(FIXED)
+    A = new_user(role="admin")
+    M = new_user(role="member")
+    W = api_agent(client, A)
+    proj = new_project(key="AC52A", grants={M["id"]: "member"})
+    t = policy_ticket(client, M, proj)
+    r = claim(client, W, t)
+    assert r.status_code == 201, r.text
+    run_id = r.json()["run"]["id"]
+    clock.set_for_tests(FIXED + timedelta(hours=1))
+    r = fail(client, W, run_id, error="tests do not compile",
+             result_summary="half done", usage=LOCAL_USAGE)
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert list(body.keys()) == ["ticket", "run"]
+    run = assert_run(body["run"])
+    assert run["state"] == "failed"
+    assert run["success_claimed"] is False
+    assert run["error"] == "tests do not compile"
+    assert run["result_summary"] == "half done"
+    assert run["result"] is None
+    assert run["finished_at"] == ts(FIXED + timedelta(hours=1))
+    assert run["tokens_input"] == 12500
+    assert run["cost_usd"] == pytest.approx(0.00875, abs=1e-8)
+    ticket = assert_ticket(body["ticket"])
+    assert ticket["status"] == "open"
+    assert ticket["claimant_run_id"] is None
+    assert ticket["attempt_count"] == 1
+    assert ticket["timeout_count"] == 0
+    assert ticket["min_tier"] == 2
+    assert ticket["completed_at"] is None
+    events = events_of(client, A["headers"], t)
+    kinds = [e["kind"] for e in events]
+    assert kinds == ["created", "claimed", "run_failed"]
+    last = assert_event(events[-1])
+    assert last["run_id"] == run_id
+    assert last["created_by"] == W["ref"]
+    assert last["detail"] == {"error": "tests do not compile",
+                              "status_from": "in_progress",
+                              "status_to": "open",
+                              "attempt_count": 1}
+    assert "escalated" not in kinds
+    # a fresh claim gives a new run; the failed one is listed first
+    r = claim(client, W, t)
+    assert r.status_code == 201, r.text
+    new_run = r.json()["run"]["id"]
+    assert new_run != run_id
+    got = get_ticket(client, A["headers"], t)
+    assert len(got["runs"]) == 2
+    assert got["runs"][0]["id"] == run_id
+    assert got["runs"][0]["state"] == "failed"
+
+
+def test_ac_52_fail_counts(client, store, new_user, new_project):
+    """4.4: each counted failure raises attempt_count; a release does not
+    count."""
+    from datetime import timedelta
+    clock.set_for_tests(FIXED)
+    A = new_user(role="admin")
+    M = new_user(role="member")
+    W = api_agent(client, A)
+    proj = new_project(key="AC52B", grants={M["id"]: "member"})
+    t = policy_ticket(client, M, proj)
+    for expected in (1, 2, 3):
+        r = claim(client, W, t)
+        assert r.status_code == 201, r.text
+        run_id = r.json()["run"]["id"]
+        r = fail(client, W, run_id)
+        assert r.status_code == 200, r.text
+        ticket = assert_ticket(r.json()["ticket"])
+        assert ticket["attempt_count"] == expected
+        assert ticket["status"] == "open"
+        assert ticket["min_tier"] == 2
+    events = events_of(client, A["headers"], t)
+    failed = [e for e in events if e["kind"] == "run_failed"]
+    assert [e["detail"]["attempt_count"] for e in failed] == [1, 2, 3]
+    # a release is not a counted failure
+    r = claim(client, W, t)
+    assert r.status_code == 201, r.text
+    run_id = r.json()["run"]["id"]
+    r = run_action(client, W, run_id, "release", {})
+    assert r.status_code == 200, r.text
+    assert r.json()["ticket"]["attempt_count"] == 3
+    # the fourth failure
+    r = claim(client, W, t)
+    assert r.status_code == 201, r.text
+    run_id = r.json()["run"]["id"]
+    r = fail(client, W, run_id)
+    assert r.status_code == 200, r.text
+    assert r.json()["ticket"]["attempt_count"] == 4
+    events = events_of(client, A["headers"], t)
+    failed = [e for e in events if e["kind"] == "run_failed"]
+    assert [e["detail"]["attempt_count"] for e in failed] == [1, 2, 3, 4]
+
+
+def test_ac_52_fail_counts_once(client, store, new_user, new_project):
+    """4.3: a failed run answers 409 to a second fail and to a complete;
+    nothing is changed."""
+    from datetime import timedelta
+    clock.set_for_tests(FIXED)
+    A = new_user(role="admin")
+    M = new_user(role="member")
+    W = api_agent(client, A)
+    proj = new_project(key="AC52C", grants={M["id"]: "member"})
+    t = policy_ticket(client, M, proj)
+    r = claim(client, W, t)
+    assert r.status_code == 201, r.text
+    run_id = r.json()["run"]["id"]
+    r = fail(client, W, run_id, error="tests do not compile",
+             result_summary="half done", usage=LOCAL_USAGE)
+    assert r.status_code == 200, r.text
+    r = fail(client, W, run_id, usage={"tokens": {"input": 99}})
+    body = expect_error(r, 409, "run_not_running")
+    assert body["error"]["details"] == {"state": "failed"}
+    got_t = get_ticket(client, A["headers"], t)
+    assert got_t["attempt_count"] == 1
+    got = get_run(client, A["headers"], run_id)
+    assert got["tokens_input"] == 12500
+    events = events_of(client, A["headers"], t)
+    assert [e["kind"] for e in events].count("run_failed") == 1
+    # complete on the failed run: the same 409
+    r = complete(client, W, run_id)
+    body = expect_error(r, 409, "run_not_running")
+    assert body["error"]["details"] == {"state": "failed"}
+    got = get_run(client, A["headers"], run_id)
+    assert got["success_claimed"] is False
+    assert got_t["status"] == "open"
+
+
+def test_ac_52_fail_without_result_summary(client, store, new_user,
+                                           new_project):
+    """5.5 line 158: result_summary is optional on a fail."""
+    from datetime import timedelta
+    clock.set_for_tests(FIXED)
+    A = new_user(role="admin")
+    M = new_user(role="member")
+    W = api_agent(client, A)
+    proj = new_project(key="AC52D", grants={M["id"]: "member"})
+    t = policy_ticket(client, M, proj)
+    r = claim(client, W, t)
+    assert r.status_code == 201, r.text
+    run_id = r.json()["run"]["id"]
+    r = fail(client, W, run_id)
+    assert r.status_code == 200, r.text
+    assert r.json()["run"]["result_summary"] is None
+    t2 = policy_ticket(client, M, proj)
+    r = claim(client, W, t2)
+    assert r.status_code == 201, r.text
+    run2 = r.json()["run"]["id"]
+    r = fail(client, W, run2, result_summary=None)
+    assert r.status_code == 200, r.text
+    assert r.json()["run"]["result_summary"] is None
+
+
+def test_ac_52_fail_ignores_the_policy(client, store, new_user,
+                                       new_project):
+    """4.4: a fail is a counted failure even on a neither ticket."""
+    from datetime import timedelta
+    clock.set_for_tests(FIXED)
+    A = new_user(role="admin")
+    M = new_user(role="member")
+    W = api_agent(client, A)
+    proj = new_project(key="AC52E", grants={M["id"]: "member"})
+    t = policy_ticket(client, M, proj, verdict=False)
+    r = claim(client, W, t)
+    assert r.status_code == 201, r.text
+    run_id = r.json()["run"]["id"]
+    r = fail(client, W, run_id)
+    assert r.status_code == 200, r.text
+    ticket = assert_ticket(r.json()["ticket"])
+    assert ticket["status"] == "open"
+    assert ticket["attempt_count"] == 1
+    run = assert_run(r.json()["run"])
+    assert run["result"] is None
+
+
+def test_ac_52_fail_who(client, store, new_user, new_project):
+    """5.5, 11-auth: only the run's agent may fail it."""
+    from datetime import timedelta
+    clock.set_for_tests(FIXED)
+    A = new_user(role="admin")
+    M = new_user(role="member")
+    owner = new_user(role="owner")
+    proj = new_project(key="AC52F", grants={M["id"]: "member"})
+    W = api_agent(client, A)
+    other_w = api_agent(client, A)
+    verifier = api_agent(client, A, role="verifier")
+    runner = api_agent(client, A, role="runner")
+    t = policy_ticket(client, M, proj)
+    r = claim(client, W, t)
+    assert r.status_code == 201, r.text
+    run_id = r.json()["run"]["id"]
+    for caller in (other_w, verifier, runner, M, owner):
+        r = fail(client, caller, run_id)
+        expect_error(r, 403, "forbidden")
+        assert get_ticket(client, A["headers"], t)["attempt_count"] == 0
+    none_user = new_user(role="member")
+    with store.transaction("system") as tx:
+        tx.insert("project_permissions",
+                  {"project_id": proj["id"], "user_id": none_user["id"],
+                   "role": "none"})
+    r = fail(client, none_user, run_id)
+    expect_error(r, 404, "not_found")
+    r = fail(client, W, "00000000-0000-0000-0000-000000000000")
+    expect_error(r, 404, "not_found")
+    r = client.post("/api/v1/runs/{}/fail".format(run_id), json={"error": "e"})
+    expect_error(r, 401, "unauthenticated")
+    got = get_run(client, A["headers"], run_id)
+    assert got["state"] == "running"
+    assert get_ticket(client, A["headers"], t)["attempt_count"] == 0
+    # control
+    r = fail(client, W, run_id)
+    assert r.status_code == 200, r.text
+
+
+def test_ac_52_fail_validation(client, store, new_user, new_project):
+    """2.2 line 52, 2.10: the fail body rules, one 422 each."""
+    from datetime import timedelta
+    clock.set_for_tests(FIXED)
+    A = new_user(role="admin")
+    M = new_user(role="member")
+    W = api_agent(client, A)
+    proj = new_project(key="AC52G", grants={M["id"]: "member"})
+    t = policy_ticket(client, M, proj)
+    r = claim(client, W, t)
+    assert r.status_code == 201, r.text
+    run_id = r.json()["run"]["id"]
+    # missing error
+    r = run_action(client, W, run_id, "fail", {})
+    body = expect_error(r, 422, "validation_failed")
+    assert "error" in named_fields(body)
+    # empty and blank
+    for value in ("", "   "):
+        r = run_action(client, W, run_id, "fail", {"error": value})
+        body = expect_error(r, 422, "validation_failed")
+        assert "error" in named_fields(body)
+    # too long
+    r = run_action(client, W, run_id, "fail", {"error": "x" * 4001})
+    body = expect_error(r, 422, "validation_failed")
+    assert "error" in named_fields(body)
+    # result_summary empty
+    r = run_action(client, W, run_id, "fail",
+                   {"error": "boom", "result_summary": ""})
+    body = expect_error(r, 422, "validation_failed")
+    assert "result_summary" in named_fields(body)
+    # result_summary too long
+    r = run_action(client, W, run_id, "fail",
+                   {"error": "boom", "result_summary": "x" * 20001})
+    body = expect_error(r, 422, "validation_failed")
+    assert "result_summary" in named_fields(body)
+    # usage with an unknown field
+    r = run_action(client, W, run_id, "fail",
+                   {"error": "boom", "usage": {"bogus": 1}})
+    body = expect_error(r, 422, "validation_failed")
+    assert "usage" in named_fields(body)
+    # an unknown field
+    r = run_action(client, W, run_id, "fail",
+                   {"error": "boom", "mystery": 1})
+    body = expect_error(r, 422, "validation_failed")
+    assert "mystery" in named_fields(body)
+    assert get_ticket(client, A["headers"], t)["attempt_count"] == 0
+    # control: a 4000 character error is the maximum
+    r = run_action(client, W, run_id, "fail", {"error": "x" * 4000})
+    assert r.status_code == 200, r.text
+
+
+def test_ac_52_openrouter_fail(client, store, new_user, new_project):
+    """8.5: an openrouter run failed with no usage is verification failed."""
+    from datetime import timedelta
+    clock.set_for_tests(FIXED)
+    A = new_user(role="admin")
+    M = new_user(role="member")
+    W = openrouter_worker(client, A)
+    proj = new_project(key="AC52H", grants={M["id"]: "member"})
+    t = policy_ticket(client, M, proj)
+    r = claim(client, W, t)
+    assert r.status_code == 201, r.text
+    run_id = r.json()["run"]["id"]
+    clock.set_for_tests(FIXED + timedelta(hours=1))
+    r = fail(client, W, run_id)
+    assert r.status_code == 200, r.text
+    run = assert_run(r.json()["run"])
+    assert run["verification_state"] == "failed"
+    events = events_of(client, A["headers"], t)
+    kinds = [e["kind"] for e in events]
+    assert kinds == ["created", "claimed", "cost_verified", "run_failed"]
+
+
+def test_ac_52_archived_project_fail(client, store, new_user, new_project):
+    """4.7: a fail in an archived project still counts."""
+    from datetime import timedelta
+    clock.set_for_tests(FIXED)
+    A = new_user(role="admin")
+    M = new_user(role="member")
+    W = api_agent(client, A)
+    proj = new_project(key="AC52I", grants={M["id"]: "member"},
+                       status="archived")
+    t = policy_ticket(client, M, proj)
+    r = claim(client, W, t)
+    assert r.status_code == 201, r.text
+    run_id = r.json()["run"]["id"]
+    r = fail(client, W, run_id)
+    assert r.status_code == 200, r.text
+    ticket = assert_ticket(r.json()["ticket"])
+    assert ticket["attempt_count"] == 1
+    assert ticket["status"] == "open"

@@ -484,7 +484,8 @@ def test_ac_77_no_usage_arguments(client, mcp_port, new_user):
         assert "usage" not in t.name
 
 
-def test_ac_77_usage_cannot_be_smuggled(client, mcp_port, new_user):
+def test_ac_77_usage_cannot_be_smuggled(client, mcp_port, new_user,
+                                             new_project):
     owner = new_user(role="owner")
     project = new_project()
     worker = api_agent(client, owner)
@@ -501,7 +502,8 @@ def test_ac_77_usage_cannot_be_smuggled(client, mcp_port, new_user):
     assert run["cost_reported_usd"] is None
 
 
-def test_ac_77_claim_next_nulls(client, mcp_port, new_user):
+def test_ac_77_claim_next_nulls(client, mcp_port, new_user,
+                                      new_project):
     owner = new_user(role="owner")
     project = new_project()
     worker = api_agent(client, owner)
@@ -670,9 +672,10 @@ def test_ac_76_forbidden_is_an_error_not_a_hidden_tool(client, mcp_port,
     viewer = new_user(role="viewer")
     member = new_user(role="member")
     member_headers = member["headers"]
-    r = client.post("/api/v1/projects/{}/permissions".format(project["id"]),
+    r = client.put("/api/v1/projects/{}/permissions/{}"
+                    .format(project["id"], member["id"]),
                     headers=owner["headers"],
-                    json={"user_id": member["id"], "role": "member"})
+                    json={"role": "member"})
     assert r.status_code in (200, 201), r.text
     mcp_err(mcp_port, bearer(viewer), "add_comment", "forbidden",
             ticket_id=t["ref"], body="x")
@@ -924,14 +927,16 @@ def test_s63_create_ticket(client, mcp_port, new_user, new_project):
     worker = api_agent(client, owner)
     verifier = api_agent(client, owner, role="verifier")
     member = new_user(role="member")
-    r = client.post("/api/v1/projects/{}/permissions".format(project["id"]),
+    r = client.put("/api/v1/projects/{}/permissions/{}"
+                    .format(project["id"], member["id"]),
                     headers=owner["headers"],
-                    json={"user_id": member["id"], "role": "member"})
+                    json={"role": "member"})
     assert r.status_code in (200, 201), r.text
     viewer = new_user(role="viewer")
-    r = client.post("/api/v1/projects/{}/permissions".format(project["id"]),
+    r = client.put("/api/v1/projects/{}/permissions/{}"
+                    .format(project["id"], viewer["id"]),
                     headers=owner["headers"],
-                    json={"user_id": viewer["id"], "role": "viewer"})
+                    json={"role": "viewer"})
     assert r.status_code in (200, 201), r.text
     hid_member = new_user(role="member")
     hid = new_project(key="HIDC", grants={hid_member["id"]: "none"})
@@ -1035,18 +1040,20 @@ def test_s63_release_run(client, mcp_port, new_user, new_project):
     run_id = r.json()["run"]["id"]
     out = mcp_ok(mcp_port, worker, "release_run", run_id=run_id,
                  reason="gpu down")
+    # 5.5 line 159: the response is {"ticket": ticket, "run": run}
+    assert list(out.keys()) == ["ticket", "run"]
+    assert assert_run(out["run"])["state"] == "released"
+    assert out["run"]["release_reason"] == "gpu down"
+    assert out["ticket"]["status"] == "open"
     after = get_run(client, owner["headers"], run_id)
     del after["generations"]
-    assert out == after
-    assert out["state"] == "released"
-    assert out["release_reason"] == "gpu down"
-    assert out["ticket"]["status"] == "open"
+    assert out["run"] == after
     t2 = api_ticket(client, owner, project)
     r = claim(client, worker, t2)
     assert r.status_code == 201, r.text
     run_id2 = r.json()["run"]["id"]
     out = mcp_ok(mcp_port, worker, "release_run", run_id=run_id2)
-    assert out["release_reason"] is None
+    assert out["run"]["release_reason"] is None
 
 
 def test_s63_block_ticket(client, mcp_port, new_user, new_project):
@@ -1178,9 +1185,10 @@ def test_s62_validation_failed_field_rules(client, mcp_port, new_user,
     owner = new_user(role="owner")
     project = new_project()
     member = new_user(role="member")
-    r = client.post("/api/v1/projects/{}/permissions".format(project["id"]),
+    r = client.put("/api/v1/projects/{}/permissions/{}"
+                    .format(project["id"], member["id"]),
                     headers=owner["headers"],
-                    json={"user_id": member["id"], "role": "member"})
+                    json={"role": "member"})
     assert r.status_code in (200, 201), r.text
     worker = api_agent(client, owner)
     verifier = api_agent(client, owner, role="verifier")
@@ -1252,9 +1260,10 @@ def test_s62_strings_are_trimmed(client, mcp_port, new_user, new_project):
     owner = new_user(role="owner")
     project = new_project()
     member = new_user(role="member")
-    r = client.post("/api/v1/projects/{}/permissions".format(project["id"]),
+    r = client.put("/api/v1/projects/{}/permissions/{}"
+                    .format(project["id"], member["id"]),
                     headers=owner["headers"],
-                    json={"user_id": member["id"], "role": "member"})
+                    json={"role": "member"})
     assert r.status_code in (200, 201), r.text
     worker = api_agent(client, owner)
     t = api_ticket(client, owner, project)

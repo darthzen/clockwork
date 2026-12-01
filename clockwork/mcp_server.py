@@ -88,23 +88,76 @@ def list_projects(ctx: Context, status: Literal["active", "paused", "archived"] 
 
 
 @mcp.tool()
+def list_tickets(ctx: Context, project_id: str | None = None, status: str | None = None,
+                 type: str | None = None,
+                 priority: Literal["urgent", "high", "medium", "low"] | None = None,
+                 label: str | None = None, ready: bool | None = None,
+                 limit: Annotated[int | None, Field(ge=1, le=200)] = None,
+                 cursor: str | None = None) -> dict:
+    """List tickets, newest first. Use ready=true to see only tickets that can be claimed."""
+    return call(ctx, _list_tickets, limit, cursor, {"project_id": project_id, "status": status, "type": type, "priority": priority, "label": label, "ready": ready})
+
+
+@mcp.tool()
 def get_ticket(ticket_id: str, ctx: Context) -> dict:
     """Get one ticket with its acceptance criteria and every earlier run, check result and verdict."""
     return call(ctx, ticket_service.get_ticket, ticket_id)
 
 
 @mcp.tool()
+def create_ticket(project_id: str, title: str, acceptance_criteria: str, ctx: Context,
+                  description: str | None = None, type: str | None = None,
+                  priority: str | None = None, parent_id: str | None = None,
+                  labels: list[str] | None = None, depends_on: list[str] | None = None,
+                  machine_check_command: str | None = None) -> dict:
+    """Create a new ticket, for example a follow-up or a sub-task. State how success is judged in acceptance_criteria."""
+    return call(ctx, _create_ticket, project_id, {"title": title, "acceptance_criteria": acceptance_criteria, "description": description, "type": type, "priority": priority, "parent_id": parent_id, "labels": labels, "depends_on": depends_on, "machine_check_command": machine_check_command})
+
+
+@mcp.tool()
 def add_comment(ticket_id: str, body: str, ctx: Context) -> dict:
     """Add a comment to a ticket."""
-    return call(ctx, ticket_service.add_comment, ticket_id, body)
+    return call(ctx, _checked, ticket_service.add_comment, CommentBody, {"body": body}, ticket_id)
 
 
+
+
+@mcp.tool()
+def claim_next(ctx: Context, project_id: str | None = None, type: str | None = None,
+               min_tier_at_least: int | None = None) -> dict:
+    """Claim the most urgent ticket you are allowed to work. Returns the ticket and your run, or nulls when there is nothing to do."""
+    return call(ctx, _claim_next, {"project_id": project_id, "type": type, "min_tier_at_least": min_tier_at_least})
 
 
 @mcp.tool()
 def claim_ticket(ticket_id: str, ctx: Context) -> dict:
     """Claim one specific open ticket."""
     return call(ctx, run_service.claim_ticket, ticket_id)
+
+
+@mcp.tool()
+def complete_run(run_id: str, result_summary: str, ctx: Context,
+                 artifacts: list[dict] | None = None) -> dict:
+    """Report that your work on the run is finished. Describe what you did and where the result is. An independent check decides whether it passes."""
+    return call(ctx, _checked, run_service.complete_run, CompleteBody, {"result_summary": result_summary, "artifacts": artifacts}, run_id)
+
+
+@mcp.tool()
+def fail_run(run_id: str, error: str, ctx: Context, result_summary: str | None = None) -> dict:
+    """Report that you could not do the work, and why."""
+    return call(ctx, _checked, run_service.fail_run, FailBody, {"error": error, "result_summary": result_summary}, run_id)
+
+
+@mcp.tool()
+def release_run(run_id: str, ctx: Context, reason: str | None = None) -> dict:
+    """Give the ticket back without a result, for example when a tool or service is unavailable."""
+    return call(ctx, _checked, run_service.release_run, ReleaseBody, {"reason": reason}, run_id)
+
+
+@mcp.tool()
+def block_ticket(ticket_id: str, reason: str, ctx: Context) -> dict:
+    """Stop work on your ticket because it needs a person or another ticket first. Say exactly what is needed."""
+    return call(ctx, _checked, ticket_service.block_ticket, BlockBody, {"reason": reason}, ticket_id)
 
 
 @mcp.tool()
@@ -121,6 +174,20 @@ def list_runs(ctx: Context, ticket_id: str | None = None, agent_id: str | None =
 def get_run(run_id: str, ctx: Context) -> dict:
     """Get one run with its result summary, artifacts, usage and signals."""
     return call(ctx, run_service.get_run, run_id)
+
+
+@mcp.tool()
+def record_check_result(run_id: str, exit_code: StrictInt, ctx: Context,
+                        output_tail: str | None = None) -> dict:
+    """Record the exit code of the machine check you executed for a run."""
+    return call(ctx, _checked, signal_service.record_check_result, CheckResultBody, {"exit_code": exit_code, "output_tail": output_tail}, run_id)
+
+
+@mcp.tool()
+def record_verdict(run_id: str, passed: StrictBool, score: float, ctx: Context,
+                   notes: str | None = None) -> dict:
+    """Record your independent verdict on a run: whether it meets the ticket's acceptance criteria, and a score from 0 to 100."""
+    return call(ctx, _checked, signal_service.record_verdict, VerdictBody, {"passed": passed, "score": score, "notes": notes}, run_id)
 
 
 @mcp.tool()

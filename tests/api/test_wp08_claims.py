@@ -328,7 +328,7 @@ def test_ac_37_body_filters(client, store, new_user, new_project, new_agent):
 
 
 def test_ac_37_who_and_validation(client, store, new_user, new_project,
-                                  new_agent, api_agent):
+                                  new_agent):
     admin = new_user(role="admin")
     m = new_user(role="member")
     proj = new_project(key="AC37D", grants={m["id"]: "member"})
@@ -423,8 +423,7 @@ def refused(client, headers, ticket, status, runs_count):
     assert len(g["runs"]) == runs_count
 
 
-def test_ac_38_forbidden(client, store, new_user, new_project, new_agent,
-                         api_agent):
+def test_ac_38_forbidden(client, store, new_user, new_project, new_agent):
     admin = new_user(role="admin")
     m = new_user(role="member")
     proj = new_project(key="AC38A", grants={m["id"]: "member"})
@@ -488,8 +487,7 @@ def test_ac_38_not_assignee(client, store, new_user, new_project, new_agent):
     assert r.json()["run"]["agent_id"] == b["id"]
 
 
-def test_ac_38_tier_too_low(client, store, new_user, new_project, new_agent,
-                            api_agent):
+def test_ac_38_tier_too_low(client, store, new_user, new_project, new_agent):
     admin = new_user(role="admin")
     m = new_user(role="member")
     proj = new_project(key="AC38C", grants={m["id"]: "member"})
@@ -507,8 +505,7 @@ def test_ac_38_tier_too_low(client, store, new_user, new_project, new_agent,
     assert r.json()["run"]["tier"] == 3
 
 
-def test_ac_38_agent_inactive(client, store, new_user, new_project, new_agent,
-                              api_agent):
+def test_ac_38_agent_inactive(client, store, new_user, new_project, new_agent):
     admin = new_user(role="admin")
     m = new_user(role="member")
     proj = new_project(key="AC38D", grants={m["id"]: "member"})
@@ -564,7 +561,7 @@ def test_ac_38_project_not_active(client, store, new_user, new_project,
 
 
 def test_ac_38_ticket_not_open(client, store, new_user, new_project,
-                               new_agent):
+                               new_agent, new_ticket):
     admin = new_user(role="admin")
     m = new_user(role="member")
     proj = new_project(key="AC38F", grants={m["id"]: "member"})
@@ -586,7 +583,7 @@ def test_ac_38_ticket_not_open(client, store, new_user, new_project,
 
 
 def test_ac_38_dependencies_unmet(client, store, new_user, new_project,
-                                  new_agent):
+                                  new_agent, new_ticket):
     admin = new_user(role="admin")
     m = new_user(role="member")
     proj = new_project(key="AC38G", grants={m["id"]: "member"})
@@ -635,7 +632,7 @@ def test_ac_38_dependencies_unmet(client, store, new_user, new_project,
 
 
 def test_ac_38_earlier_guard_wins(client, store, new_user, new_project,
-                                  new_agent, api_agent):
+                                  new_agent, new_ticket):
     admin = new_user(role="admin")
     m = new_user(role="member")
     proj = new_project(key="AC38H", grants={m["id"]: "member"})

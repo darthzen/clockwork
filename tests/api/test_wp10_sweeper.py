@@ -541,13 +541,13 @@ def test_ac_59_l_two_sweepers_at_once(client, store, new_user, new_project):
     barrier = threading.Barrier(2)
 
     def worker_sweep():
-        barrier.wait()
+        barrier.wait(timeout=10)
         return sweep(store)
 
     with ThreadPoolExecutor(max_workers=2) as ex:
         f1 = ex.submit(worker_sweep)
         f2 = ex.submit(worker_sweep)
-        results = [f1.result(), f2.result()]
+        results = [f1.result(timeout=30), f2.result(timeout=30)]
     assert sorted(results) == [0, 1]
     assert kinds(client, M["headers"], ticket).count("run_abandoned") == 1
     assert get_ticket(client, M["headers"], ticket)["timeout_count"] == 1
@@ -641,8 +641,10 @@ def test_ac_60_b_count_decides(client, store, new_user, new_project):
     # open with no running run when it happens.
     tx, r_x, w_x = hold(client, A, M, P)
     ty, r_y, w_y = hold(client, A, M, P)
-    run_action(client, w_x, r_x["id"], "release", {})
-    run_action(client, w_y, r_y["id"], "release", {})
+    r = run_action(client, w_x, r_x["id"], "release", {})
+    assert r.status_code == 200, r.text
+    r = run_action(client, w_y, r_y["id"], "release", {})
+    assert r.status_code == 200, r.text
     store_update(store, "tickets", tx["id"], timeout_count=3)
     store_update(store, "tickets", ty["id"], timeout_count=4)
     t_x, r_x, w_x = hold(client, A, M, P, ticket=tx)
@@ -671,7 +673,8 @@ def test_ac_60_c_min_tier_and_attempts_alone(client, store, new_user,
     ticket = api_ticket(client, M, P, min_tier=3)
     W3 = api_agent(client, A, tier=3)
     t, r, w = hold(client, A, M, P, worker=W3, ticket=ticket)
-    run_action(client, w, r["id"], "release", {})
+    r = run_action(client, w, r["id"], "release", {})
+    assert r.status_code == 200, r.text
     store_update(store, "tickets", ticket["id"], timeout_count=4,
                  attempt_count=3)
     W3 = api_agent(client, A, tier=3)

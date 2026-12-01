@@ -370,3 +370,14 @@ def release_run(store, principal, run_id: str, reason: str | None,
                                 "status_to": "open"})
         return {"ticket": tickets.ticket_object(tx, updated),
                 "run": tickets.run_objects(tx, [run])[0]}
+
+
+def verify_run(store, principal, run_id: str) -> dict:
+    """POST /runs/{id}/verify (5.5 line 199, 11.4 line 163). Admin of the
+    run's project; every state; re-queues failed generations and rolls the
+    verification up again. No event of its own; no call to the provider."""
+    with store.transaction(principal.ref) as tx:
+        ticket, run = _load_run_locked(tx, run_id, principal, "admin")
+        tx.requeue_failed_generations(run["id"])
+        run = rollup_verification(tx, ticket, run)
+        return tickets.run_objects(tx, [run])[0]

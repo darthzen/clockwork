@@ -106,3 +106,9 @@ def verdict(run_id: str, body: VerdictBody,
             principal: Principal = Depends(get_principal)) -> dict:
     return signal_service.record_verdict(runtime.get_store(), principal, run_id,
                                   body.passed, body.score, body.notes)
+
+
+@router.post("/runs/{run_id}/verify")
+def verify_run(run_id: str, body: EmptyBody,
+               principal: Principal = Depends(get_principal)) -> dict:
+    return service.verify_run(runtime.get_store(), principal, run_id)

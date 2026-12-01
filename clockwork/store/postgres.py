@@ -267,6 +267,7 @@ ON CONFLICT (run_id, provider_generation_id) DO NOTHING;""",
             total += cur.rowcount
         return total
 
+
 class PostgresStore:
     def __init__(self, database_url: str, min_size: int = 2, max_size: int = 10):
         self.pool = ConnectionPool(database_url, min_size=min_size, max_size=max_size,

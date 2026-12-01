@@ -33,9 +33,7 @@ def apply_usage(tx, run: dict, usage: dict) -> dict:
         changes["parameters_hash"] = canonical.parameters_hash(usage["parameters"])
 
     # rule 2: new generation ids are inserted as pending; existing ones ignored.
-    # Sort the ids so the rows come back in report order: ids.new_id() mints
-    # ULIDs with ~1 ms resolution, so ids from the same millisecond do not
-    # sort in insertion order, and find() returns rows ORDER BY id ASC.
+    # The ids are added in the order the caller sent them.
     generation_ids = usage.get("generation_ids")
     if generation_ids:
         tx.add_generations(run["id"], generation_ids)

@@ -680,3 +680,112 @@ def test_ac_71_order_of_checks(client, store, new_user):
     r = client.get(URL, headers={"Authorization": "Bearer cwk_nope"},
                    params={"group_by": "model", **RANGE})
     expect_error(r, 401, "unauthenticated")
+
+
+# ---------------------------------------------------------------------------
+# AC-72: hidden projects, agents and owners
+# ---------------------------------------------------------------------------
+
+def test_ac_72_user_leaves_out_hidden(client, store, new_user):
+    member = new_user(role="member")
+    prj, oth, hid = three_projects(store, member)
+    r = client.get(URL, headers=member["headers"],
+                   params={"group_by": "project", **RANGE})
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert len(body["rows"]) == 2
+    values = sorted(row["group"]["project"] for row in body["rows"])
+    assert values == sorted([prj["project"]["id"], oth["project"]["id"]])
+    assert body["totals"]["runs"] == 12
+    assert body["totals"]["cost_usd"] == pytest.approx(2.12175, abs=1e-8)
+    assert hid["project"]["id"] not in r.text
+    assert "HID" not in r.text
+    body = report(client, member, group_by="model", **RANGE)
+    assert row_for(body, model="vendor/model-x")["metrics"]["runs"] == 7
+
+
+def test_ac_72_agent_covers_all(client, store, new_user, new_agent):
+    member = new_user(role="member")
+    three_projects(store, member)
+    agent = new_agent()
+    body = report(client, agent, group_by="project", **RANGE)
+    assert len(body["rows"]) == 3
+    assert body["totals"]["runs"] == 14
+    assert body["totals"]["cost_usd"] == pytest.approx(4.12175, abs=1e-8)
+
+
+def test_ac_72_owner_covers_all(client, store, new_user):
+    owner = new_user(role="owner")
+    prj, oth, hid = three_projects(store, owner)
+    hide(store, hid["project"]["id"], owner)
+    body = report(client, owner, group_by="project", **RANGE)
+    assert len(body["rows"]) == 3
+    assert body["totals"]["runs"] == 14
+
+
+def test_ac_72_project_filter_hidden(client, store, new_user, new_agent):
+    member = new_user(role="member")
+    prj, oth, hid = three_projects(store, member)
+    # the member, by key
+    body = report(client, member, group_by="project", project_id="HID", **RANGE)
+    assert body["rows"] == []
+    same_metrics(body["totals"], EMPTY_TOTALS)
+    # the member, by id
+    body = report(client, member, group_by="project",
+                  project_id=hid["project"]["id"], **RANGE)
+    assert body["rows"] == []
+    same_metrics(body["totals"], EMPTY_TOTALS)
+    # the agent sees the hidden project
+    agent = new_agent()
+    body = report(client, agent, group_by="project", project_id="HID", **RANGE)
+    assert body["totals"]["runs"] == 2
+    # no such project: the empty report for both callers
+    body = report(client, member, group_by="project", project_id="NOPE", **RANGE)
+    assert body["rows"] == []
+    same_metrics(body["totals"], EMPTY_TOTALS)
+    body = report(client, agent, group_by="project", project_id="NOPE", **RANGE)
+    assert body["rows"] == []
+    same_metrics(body["totals"], EMPTY_TOTALS)
+
+
+def test_ac_72_global_none_user(client, store, new_user):
+    outsider = new_user(role="none")
+    prj, oth, hid = three_projects(store, outsider)
+    body = report(client, outsider, group_by="project", **RANGE)
+    assert body["rows"] == []
+    same_metrics(body["totals"], EMPTY_TOTALS)
+    # a viewer grant on OTH: exactly that project
+    with store.transaction("system") as tx:
+        tx.insert("project_permissions", {
+            "project_id": oth["project"]["id"],
+            "user_id": outsider["id"], "role": "viewer"})
+    body = report(client, outsider, group_by="project", **RANGE)
+    assert body["totals"]["runs"] == 2
+    assert len(body["rows"]) == 1
+    assert body["rows"][0]["group"]["project"] == oth["project"]["id"]
+
+
+def test_ac_72_other_filters_do_not_widen(client, store, new_user, new_agent):
+    member = new_user(role="member")
+    prj, oth, hid = three_projects(store, member)
+    agent = new_agent()
+    # member: the HID agent by id, by name, and the HID endpoint by name
+    for params in [{"agent_id": hid["agent"]["id"]},
+                   {"agent_id": "ag-hid"},
+                   {"endpoint_id": "ep-hid"}]:
+        body = report(client, member, group_by="model", **params, **RANGE)
+        assert body["rows"] == [], params
+        same_metrics(body["totals"], EMPTY_TOTALS)
+    # member: the model filter still sees the visible runs
+    body = report(client, member, group_by="model",
+                  model="vendor/model-x", **RANGE)
+    assert body["totals"]["runs"] == 7
+    # the same four requests by the agent: 2, 2, 2 and 9 runs
+    runs = []
+    for params in [{"agent_id": hid["agent"]["id"]},
+                   {"agent_id": "ag-hid"},
+                   {"endpoint_id": "ep-hid"},
+                   {"model": "vendor/model-x"}]:
+        body = report(client, agent, group_by="model", **params, **RANGE)
+        runs.append(body["totals"]["runs"])
+    assert runs == [2, 2, 2, 9]

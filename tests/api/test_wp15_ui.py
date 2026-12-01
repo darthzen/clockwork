@@ -193,3 +193,184 @@ def story(client, store, new_user, new_agent, new_project, new_ticket):
             "outsider": outsider, "projects": projects,
             "ticket": t1, "run_a": run_a["id"], "run_b": run_b["id"],
             "agent_a": agent_a, "agent_b": agent_b}
+
+
+def test_ac_82_header(client, store, new_user, new_agent, new_project,
+                      new_ticket):
+    s = story(client, store, new_user, new_agent, new_project, new_ticket)
+    t = page(client, s["member"], "/ui/tickets/VIS-001")
+    h = block(t, "header")
+    for needle in ("VIS-001", "Fix &lt;em&gt;login&lt;/em&gt;", "in_review",
+                   "task", "urgent", "1 of 3"):
+        assert needle in h, (needle, h[:400])
+    assert "<em>login</em>" not in h
+    d = block(t, "description")
+    assert "desc &amp; more" in d
+    assert "users can &lt;log&gt; in" in d
+    c = block(t, "check")
+    assert "pytest -q" in c
+    assert "verdict required: yes" in c
+
+
+def test_ac_82_runs_with_cost_and_source(client, store, new_user, new_agent,
+                                         new_project, new_ticket):
+    s = story(client, store, new_user, new_agent, new_project, new_ticket)
+    t = page(client, s["member"], "/ui/tickets/VIS-001")
+    r = block(t, "runs")
+    assert r.count('<article class="run"') == 2
+    a_start = r.find('id="run-{}"'.format(s["run_a"]))
+    b_start = r.find('id="run-{}"'.format(s["run_b"]))
+    assert 0 <= a_start < b_start, (a_start, b_start)
+    parts = r.split('<article class="run"')
+    a = parts[1]
+    b = parts[2]
+    assert agent_name(client, s["member"], s["agent_a"]) in a
+    for needle in ("failed", "$0.5000 (verified)",
+                   "mismatch: yes (model, cost)", "boom &lt;x&gt;",
+                   "verified"):
+        assert needle in a, (needle, a[:400])
+    assert agent_name(client, s["member"], s["agent_b"]) in b
+    for needle in ("completed", "qwen3.8:27b", "1000", "200", "50",
+                   "$0.0014 (computed)", "mismatch: no", "12000", "3",
+                   "all &lt;green&gt;", "not_applicable"):
+        assert needle in b, (needle, b[:400])
+    t2 = new_ticket(s["projects"]["VIS"], title="reported cost")
+    agent_c = new_agent()
+    run_c = claim(client, agent_c, t2)
+    r = client.post("/api/v1/runs/{}/usage".format(run_c["id"]),
+                    headers=agent_c["headers"],
+                    json={"usage": {"cost_reported_usd": 0.25}})
+    assert r.status_code == 200, r.text[:300]
+    r = client.get("/api/v1/runs/{}".format(run_c["id"]),
+                   headers=s["member"]["headers"])
+    assert r.status_code == 200, r.text[:300]
+    body = r.json()
+    assert body["cost_verified_usd"] is None
+    assert body["cost_reported_usd"] == 0.25
+    assert body["cost_usd"] == 0.25
+    p = page(client, s["member"], "/ui/tickets/{}".format(t2["ref"]))
+    assert "$0.2500 (reported)" in p
+
+
+def test_ac_82_artifacts(client, store, new_user, new_agent, new_project,
+                         new_ticket):
+    s = story(client, store, new_user, new_agent, new_project, new_ticket)
+    t = page(client, s["member"], "/ui/tickets/VIS-001")
+    assert '<a href="https://example.com/pr/1">PR</a>' in t
+    assert "javascript:alert(1)" in t
+    assert 'href="javascript:' not in t
+
+
+def test_ac_82_check_result_and_verdict(client, store, new_user, new_agent,
+                                        new_project, new_ticket):
+    s = story(client, store, new_user, new_agent, new_project, new_ticket)
+    t = page(client, s["member"], "/ui/tickets/VIS-001")
+    b = block(t, "runs")
+    b = b[b.find('id="run-{}"'.format(s["run_b"])):]
+    for needle in ("exit code 0", "passed: yes", "3 passed"):
+        assert needle in b, (needle, b[:400])
+    r = api(client, s["owner"], "POST",
+            "/runs/{}/verdict".format(s["run_b"]),
+            {"passed": True, "score": 85, "notes": "looks <fine>"})
+    assert r.status_code == 201, r.text[:300]
+    assert r.json()["ticket"]["status"] == "done"
+    t = page(client, s["member"], "/ui/tickets/VIS-001")
+    b = block(t, "runs")
+    b = b[b.find('id="run-{}"'.format(s["run_b"])):]
+    for needle in ("score: 85", "looks &lt;fine&gt;",
+                   "user:" + s["owner"]["id"], "passed"):
+        assert needle in b, (needle, b[:400])
+    assert "done" in block(t, "header")
+
+
+def test_ac_82_comments_and_events(client, store, new_user, new_agent,
+                                   new_project, new_ticket):
+    s = story(client, store, new_user, new_agent, new_project, new_ticket)
+    t = page(client, s["member"], "/ui/tickets/VIS-001")
+    c = block(t, "comments")
+    assert c.count('<div class="comment"') == 2
+    first = c.find("first &lt;b&gt;comment&lt;/b&gt;")
+    second = c.find("second comment")
+    assert 0 <= first < second, (first, second)
+    assert "<b>comment</b>" not in c
+    assert "user:" + s["member"]["id"] in c
+    assert "2026-12-01 12:00" in c
+    r = client.get("/api/v1/tickets/VIS-001/events?limit=200",
+                   headers=s["member"]["headers"])
+    assert r.status_code == 200, r.text[:300]
+    events = r.json()["items"]
+    e = block(t, "history")
+    assert e.count('<tr class="event"') == len(events)
+    rows = [row for row in e.split('<tr class="event"')[1:]]
+    kinds = [ev["kind"] for ev in events]
+    for kind, row in zip(kinds, rows):
+        assert kind in row, (kind, row[:200])
+    assert kinds[0] == "commented"
+    assert kinds[-1] == "claimed"
+
+
+def test_ac_82_fragment_is_the_page_markup(client, store, new_user, new_agent,
+                                           new_project, new_ticket):
+    s = story(client, store, new_user, new_agent, new_project, new_ticket)
+    t = page(client, s["member"], "/ui/tickets/VIS-001")
+    frag = page(client, s["member"], "/ui/fragments/tickets/VIS-001")
+    assert frag.strip() in t
+    for sid in ("header", "description", "check", "runs", "comments",
+                "history"):
+        assert '<section id="{}"'.format(sid) in frag, sid
+    assert "<form" not in frag
+    assert "<nav" not in frag
+    assert "<html" not in frag
+    assert 'id="actions"' not in frag
+    assert ('<div id="ticket" hx-get="/ui/fragments/tickets/VIS-001"'
+            ' hx-trigger="every 10s" hx-swap="innerHTML">') in t
+
+
+def test_ac_82_ref_forms(client, store, new_user, new_agent, new_project,
+                         new_ticket):
+    s = story(client, store, new_user, new_agent, new_project, new_ticket)
+    for url in ("/ui/tickets/VIS-1", "/ui/tickets/VIS-001",
+                "/ui/tickets/{}".format(s["ticket"]["id"])):
+        t = page(client, s["member"], url)
+        assert "VIS-001" in t
+
+
+def test_ac_82_hidden_and_unknown_are_404(client, store, new_user, new_agent,
+                                          new_project, new_ticket):
+    s = story(client, store, new_user, new_agent, new_project, new_ticket)
+    for url in ("/ui/tickets/VIS-001", "/ui/tickets/HID-001",
+                "/ui/fragments/tickets/VIS-001",
+                "/ui/tickets/VIS-001/edit"):
+        r = client.get(url, headers=ui(s["outsider"]),
+                       follow_redirects=False)
+        assert r.status_code == 404, (url, r.status_code, r.text[:300])
+        assert r.json()["error"]["code"] == "not_found", r.text[:300]
+        assert "Fix" not in r.text
+    r = client.get("/ui/tickets/NOPE-9", headers=ui(s["member"]),
+                   follow_redirects=False)
+    assert r.status_code == 404, r.text[:300]
+    r = client.get("/ui/tickets/OTH-001", headers=ui(s["outsider"]),
+                   follow_redirects=False)
+    assert r.status_code == 200, r.text[:300]
+    r = client.get("/ui/tickets/VIS-001", follow_redirects=False)
+    to_login(r)
+    r = client.get("/ui/fragments/tickets/VIS-001", follow_redirects=False)
+    to_login(r)
+
+
+def test_ac_82_dependencies_and_parent(client, store, new_user, new_agent,
+                                       new_project, new_ticket):
+    s = story(client, store, new_user, new_agent, new_project, new_ticket)
+    t2 = new_ticket(s["projects"]["VIS"], status="done", title="dep done")
+    t3 = new_ticket(s["projects"]["VIS"], status="open", title="dep open")
+    r = api(client, s["member"], "PATCH",
+            "/tickets/VIS-001",
+            {"depends_on": [t2["ref"], t3["ref"]],
+             "parent_id": t3["ref"], "labels": ["alpha"]})
+    assert r.status_code == 200, r.text[:300]
+    t = page(client, s["member"], "/ui/tickets/VIS-001")
+    h = block(t, "header")
+    for needle in (t2["ref"], "done", t3["ref"], "alpha"):
+        assert needle in h, (needle, h[:400])
+    for ref in (t2["ref"], t3["ref"]):
+        assert 'href="/ui/tickets/{}">'.format(ref) in h, ref

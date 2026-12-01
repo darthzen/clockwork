@@ -2904,8 +2904,8 @@ def test_ac_58_a_the_two_sets(client, store, new_user, new_project):
     prj = new_project(key="PRJ", grants={M["id"]: "member", H["id"]: "member"})
     oth = new_project(key="OTH", grants={M["id"]: "member", H["id"]: "none"})
 
-    def done_ticket(policy, **fields):
-        t = policy_ticket(client, M, prj, policy, **fields)
+    def done_ticket(**fields):
+        t = policy_ticket(client, M, prj, **fields)
         r = claim(client, W, t)
         assert r.status_code == 201, r.text
         run_id = r.json()["run"]["id"]

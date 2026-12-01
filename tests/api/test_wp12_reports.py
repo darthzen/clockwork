@@ -643,7 +643,7 @@ def test_ac_71_timestamps(client, store, new_user):
     seed_96(store)
     # relative timestamp
     r = client.get(URL, headers=owner["headers"],
-                   params={"group_by": "model", "from": "yesterday", **RANGE})
+                   params={"group_by": "model", "from": "yesterday"})
     body = expect_error(r, 422, "validation_failed")
     assert "from" in named_fields(body)
     # bad calendar values

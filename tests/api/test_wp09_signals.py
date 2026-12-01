@@ -2886,3 +2886,168 @@ def test_ac_54_g_a_person_takes_it_back(client, store, new_user, new_project):
     ticket = assert_ticket(r.json()["ticket"])
     assert ticket["attempt_count"] == 1
     assert ticket["status"] == "open"
+
+
+# --- AC-58: GET /runs?awaiting= ----------------------------------------------
+
+
+def test_ac_58_a_the_two_sets(client, store, new_user, new_project):
+    """5.5: awaiting=check and awaiting=verdict list exactly the runs the
+    definitions name, for every caller and project filter."""
+    clock.set_for_tests(FIXED)
+    A = new_user(role="admin")
+    M = new_user(role="member")
+    W = api_agent(client, A)
+    V = api_agent(client, A, role="verifier")
+    R = api_agent(client, A, role="runner")
+    H = new_user(role="member")
+    prj = new_project(key="PRJ", grants={M["id"]: "member", H["id"]: "member"})
+    oth = new_project(key="OTH", grants={M["id"]: "member", H["id"]: "none"})
+
+    def done_ticket(policy, **fields):
+        t = policy_ticket(client, M, prj, policy, **fields)
+        r = claim(client, W, t)
+        assert r.status_code == 201, r.text
+        run_id = r.json()["run"]["id"]
+        r = complete(client, W, run_id)
+        assert r.status_code == 200, r.text
+        return t, run_id
+
+    # R1: both, completed, check still open
+    t1, r1 = done_ticket(check=True)
+    # R2: both, completed, check passed
+    t2, r2 = done_ticket(check=True)
+    assert check(client, R, r2, exit_code=0).status_code == 201
+    # R3: both, completed, verdict passed, check open
+    t3, r3 = done_ticket(check=True)
+    assert verdict(client, V, r3, passed=True).status_code == 201
+    # R4: verdict-only, completed
+    t4, r4 = done_ticket()
+    # R5: check-only, completed
+    t5, r5 = done_ticket(check=True, verdict=False)
+    # R6: both, still running
+    t6 = policy_ticket(client, M, prj, check=True)
+    r = claim(client, W, t6)
+    assert r.status_code == 201, r.text
+    r6 = r.json()["run"]["id"]
+    # R7: both, completed, check FAILED (ticket open)
+    t7, r7 = done_ticket(check=True)
+    assert check(client, R, r7, exit_code=1).status_code == 201
+    # R8: verdict-only, completed, verdict passed (done)
+    t8, r8 = done_ticket()
+    assert verdict(client, V, r8, passed=True).status_code == 201
+    # R9: both, completed, then M cancelled the ticket
+    t9, r9 = done_ticket(check=True)
+    assert ticket_action(client, M, t9, "cancel").status_code == 200
+    # R10: both, failed with fail
+    t10 = policy_ticket(client, M, prj, check=True)
+    r = claim(client, W, t10)
+    assert r.status_code == 201, r.text
+    r10 = r.json()["run"]["id"]
+    assert fail(client, W, r10).status_code == 200
+    # the second project: two waiting runs
+    tx1 = policy_ticket(client, M, oth, check=True, verdict=False)
+    r = claim(client, W, tx1)
+    assert r.status_code == 201, r.text
+    x1 = r.json()["run"]["id"]
+    assert complete(client, W, x1).status_code == 200
+    tx2 = policy_ticket(client, M, oth)
+    r = claim(client, W, tx2)
+    assert r.status_code == 201, r.text
+    x2 = r.json()["run"]["id"]
+    assert complete(client, W, x2).status_code == 200
+
+    check_set = {r1, r3, r5, x1}
+    verdict_set = {r2, r4, x2}
+    # asked by V, R and A: both sets include the OTH runs
+    for caller in (V, R, A):
+        assert awaiting(client, caller["headers"], "check") == check_set
+        assert awaiting(client, caller["headers"], "verdict") == verdict_set
+    # asked by H: the OTH runs are absent
+    assert awaiting(client, H["headers"], "check") == {r1, r3, r5}
+    assert awaiting(client, H["headers"], "verdict") == {r2, r4}
+    # project_id=PRJ asked by A: without the OTH runs
+    assert awaiting(client, A["headers"], "check",
+                    project_id=prj["key"]) == {r1, r3, r5}
+    assert awaiting(client, A["headers"], "verdict",
+                    project_id=prj["key"]) == {r2, r4}
+    # project_id=OTH: only the OTH runs
+    assert awaiting(client, A["headers"], "check",
+                    project_id=oth["key"]) == {x1}
+    assert awaiting(client, A["headers"], "verdict",
+                    project_id=oth["key"]) == {x2}
+    # project_id=OTH asked by H: empty
+    assert awaiting(client, H["headers"], "check",
+                    project_id=oth["key"]) == set()
+    assert awaiting(client, H["headers"], "verdict",
+                    project_id=oth["key"]) == set()
+    # every item has RUN_KEYS and no generations
+    r = client.get("/api/v1/runs", headers=A["headers"],
+                   params={"awaiting": "check", "limit": 200})
+    assert r.status_code == 200, r.text
+    for item in r.json()["items"]:
+        assert list(item.keys()) == RUN_KEYS
+
+
+def test_ac_58_b_a_run_moves_through_the_lists(client, store, new_user,
+                                               new_project):
+    """5.5: a run appears in exactly one list at a time, and in none once
+    it is judged."""
+    clock.set_for_tests(FIXED)
+    A = new_user(role="admin")
+    M = new_user(role="member")
+    W = api_agent(client, A)
+    V = api_agent(client, A, role="verifier")
+    R = api_agent(client, A, role="runner")
+    proj = new_project(key="AC58B", grants={M["id"]: "member"})
+    t = policy_ticket(client, M, proj, check=True)
+    # before complete (running): in neither
+    r = claim(client, W, t)
+    assert r.status_code == 201, r.text
+    run_id = r.json()["run"]["id"]
+    assert awaiting(client, A["headers"], "check") == set()
+    assert awaiting(client, A["headers"], "verdict") == set()
+    # after complete: in check only
+    assert complete(client, W, run_id).status_code == 200
+    assert awaiting(client, A["headers"], "check") == {run_id}
+    assert awaiting(client, A["headers"], "verdict") == set()
+    # after the passing check: in verdict only
+    assert check(client, R, run_id, exit_code=0).status_code == 201
+    assert awaiting(client, A["headers"], "check") == set()
+    assert awaiting(client, A["headers"], "verdict") == {run_id}
+    # after the passing verdict: in neither
+    assert verdict(client, V, run_id, passed=True).status_code == 201
+    assert awaiting(client, A["headers"], "check") == set()
+    assert awaiting(client, A["headers"], "verdict") == set()
+
+
+def test_ac_58_c_only_the_claimant_run(client, store, new_user, new_project):
+    """5.5: only the claimant run of an in_review ticket is listed; a
+    completed run of a cancelled or reopened ticket is not."""
+    clock.set_for_tests(FIXED)
+    A = new_user(role="admin")
+    M = new_user(role="member")
+    W = api_agent(client, A)
+    proj = new_project(key="AC58C", grants={M["id"]: "member"})
+    t = policy_ticket(client, M, proj, check=True)
+    r = claim(client, W, t)
+    assert r.status_code == 201, r.text
+    r1 = r.json()["run"]["id"]
+    assert complete(client, W, r1).status_code == 200
+    # M cancels and reopens: r1 is completed with result null and no signal
+    assert ticket_action(client, M, t, "cancel").status_code == 200
+    assert ticket_action(client, M, t, "reopen").status_code == 200
+    got = get_run(client, A["headers"], r1)
+    assert got["state"] == "completed"
+    assert got["result"] is None
+    assert got["check_result"] is None
+    assert awaiting(client, A["headers"], "check") == set()
+    # W claims again and completes: r2 is the claimant run
+    r = claim(client, W, t)
+    assert r.status_code == 201, r.text
+    r2 = r.json()["run"]["id"]
+    assert complete(client, W, r2).status_code == 200
+    assert awaiting(client, A["headers"], "check") == {r2}
+    # M cancels again: empty
+    assert ticket_action(client, M, t, "cancel").status_code == 200
+    assert awaiting(client, A["headers"], "check") == set()

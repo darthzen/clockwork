@@ -1852,3 +1852,247 @@ def to_in_review(store, ticket_id, run_id):
                   {"state": "completed", "success_claimed": True,
                    "finished_at": tx.now})
         tx.update("tickets", {"id": ticket_id}, {"status": "in_review"})
+
+
+# --- AC-43: block -------------------------------------------------------------
+
+
+def test_ac_43_block_by_agent_releases_and_merges(client, store, new_user,
+                                                  new_project, new_ticket):
+    """4.2, 5.4: the run's agent blocks; the run is released and usage merged."""
+    from datetime import timedelta
+    clock.set_for_tests(FIXED)
+    admin = new_user(role="admin")
+    proj = new_project(key="AC43A")
+    w = api_agent(client, admin)
+    t = new_ticket(proj, attempt_count=2)
+    r = claim(client, w, t)
+    assert r.status_code == 201, r.text
+    run_id = r.json()["run"]["id"]
+    clock.set_for_tests(FIXED + timedelta(hours=1))
+    r = ticket_action(client, w, t, "block",
+                      {"reason": "needs PRJ-002 first", "usage": LOCAL_USAGE})
+    assert r.status_code == 200, r.text
+    ticket = assert_ticket(r.json())
+    assert ticket["status"] == "blocked"
+    assert ticket["blocked_reason"] == "needs PRJ-002 first"
+    assert ticket["claimant_run_id"] is None
+    assert ticket["attempt_count"] == 2
+    got = get_run(client, admin["headers"], run_id)
+    assert got["state"] == "released"
+    assert got["release_reason"] == "blocked: needs PRJ-002 first"
+    assert got["finished_at"] == ts(FIXED + timedelta(hours=1))
+    assert got["result"] is None
+    assert got["tokens_input"] == 12500
+    assert got["cost_computed_usd"] == pytest.approx(0.00875, abs=1e-8)
+    events = events_of(client, admin["headers"], t)
+    assert [e["kind"] for e in events] == ["created", "claimed", "blocked"]
+    last = events[-1]
+    assert_event(last)
+    assert last["run_id"] == run_id
+    assert last["created_by"] == w["ref"]
+    assert last["detail"] == {"reason": "needs PRJ-002 first",
+                              "status_from": "in_progress",
+                              "status_to": "blocked"}
+    r = run_action(client, w, run_id, "heartbeat", {})
+    body = expect_error(r, 409, "run_not_running")
+    assert body["error"]["details"] == {"state": "released"}
+
+
+def test_ac_43_block_by_member_on_in_progress(client, store, new_user,
+                                              new_project, new_ticket):
+    """4.2, 5.4: a member blocks an in_progress ticket; the run is released."""
+    from datetime import timedelta
+    clock.set_for_tests(FIXED)
+    admin = new_user(role="admin")
+    m = new_user(role="member")
+    proj = new_project(key="AC43B", grants={m["id"]: "member"})
+    w = api_agent(client, admin)
+    t = new_ticket(proj)
+    r = claim(client, w, t)
+    assert r.status_code == 201, r.text
+    run_id = r.json()["run"]["id"]
+    r = ticket_action(client, m, t, "block",
+                      {"reason": "wait", "usage": LOCAL_USAGE})
+    assert r.status_code == 200, r.text
+    ticket = assert_ticket(r.json())
+    assert ticket["status"] == "blocked"
+    got = get_run(client, admin["headers"], run_id)
+    assert got["state"] == "released"
+    assert got["release_reason"] == "blocked: wait"
+    assert got["tokens_input"] == 12500
+    events = events_of(client, admin["headers"], t)
+    blocked = [e for e in events if e["kind"] == "blocked"][-1]
+    assert blocked["run_id"] == run_id
+    assert blocked["created_by"] == m["ref"]
+
+
+def test_ac_43_block_open_ticket(client, store, new_user, new_project,
+                                 new_ticket):
+    """4.2, 5.4: a member blocks an open ticket; usage in the body is ignored."""
+    admin = new_user(role="admin")
+    m = new_user(role="member")
+    n = new_user(role="member")
+    proj = new_project(key="AC43C", grants={m["id"]: "member",
+                                            n["id"]: "member"})
+    w = api_agent(client, admin)
+    t = new_ticket(proj)
+    r = ticket_action(client, m, t, "block",
+                      {"reason": "waiting on infra", "usage": LOCAL_USAGE})
+    assert r.status_code == 200, r.text
+    ticket = assert_ticket(r.json())
+    assert ticket["status"] == "blocked"
+    assert ticket["blocked_reason"] == "waiting on infra"
+    assert ticket["updated_by"] == m["ref"]
+    events = events_of(client, admin["headers"], t)
+    blocked = [e for e in events if e["kind"] == "blocked"][-1]
+    assert blocked["run_id"] is None
+    assert blocked["detail"] == {"reason": "waiting on infra",
+                                 "status_from": "open",
+                                 "status_to": "blocked"}
+    got = get_ticket(client, admin["headers"], t)
+    assert got["runs"] == []
+    r = claim(client, w, t)
+    body = expect_error(r, 409, "ticket_not_open")
+    assert body["error"]["details"] == {"status": "blocked"}
+
+
+def test_ac_43_agent_cannot_block_ticket_it_does_not_hold(client, store,
+                                                          new_user,
+                                                          new_project,
+                                                          new_ticket):
+    """4.2, 11.4: an agent blocks only the ticket its run holds."""
+    admin = new_user(role="admin")
+    m = new_user(role="member")
+    proj = new_project(key="AC43D", grants={m["id"]: "member"})
+    w = api_agent(client, admin)
+    other = api_agent(client, admin)
+    verifier = api_agent(client, admin, role="verifier")
+    t1 = new_ticket(proj)
+    r = claim(client, w, t1)
+    assert r.status_code == 201, r.text
+    run_id = r.json()["run"]["id"]
+    t2 = new_ticket(proj)
+    t3 = new_ticket(proj, status="done")
+    # control: W blocks another ticket it holds
+    t4 = new_ticket(proj)
+    r = claim(client, w, t4)
+    assert r.status_code == 201, r.text
+    run4 = r.json()["run"]["id"]
+    r = ticket_action(client, w, t4, "block", {"reason": "x"})
+    assert r.status_code == 200, r.text
+    # each of these is 403 forbidden
+    r = ticket_action(client, other, t1, "block", {"reason": "x"})
+    expect_error(r, 403, "forbidden")
+    r = ticket_action(client, verifier, t1, "block", {"reason": "x"})
+    expect_error(r, 403, "forbidden")
+    r = ticket_action(client, w, t2, "block", {"reason": "x"})
+    expect_error(r, 403, "forbidden")
+    r = ticket_action(client, w, t3, "block", {"reason": "x"})
+    expect_error(r, 403, "forbidden")
+    # W releases t4, then tries it again: 403
+    r = run_action(client, w, run4, "release", {})
+    assert r.status_code == 200, r.text
+    r = ticket_action(client, w, t4, "block", {"reason": "x"})
+    expect_error(r, 403, "forbidden")
+    # t1 unchanged, its run still running
+    got = get_ticket(client, admin["headers"], t1)
+    assert got["status"] == "in_progress"
+    got_run = get_run(client, admin["headers"], run_id)
+    assert got_run["state"] == "running"
+
+
+def test_ac_43_block_from_status_that_does_not_allow(client, store, new_user,
+                                                     new_project, new_ticket):
+    """4.2: block from a status that does not allow it is 409, one per status."""
+    admin = new_user(role="admin")
+    m = new_user(role="member")
+    proj = new_project(key="AC43E", grants={m["id"]: "member"})
+    w = api_agent(client, admin)
+    t1 = new_ticket(proj)
+    r = claim(client, w, t1)
+    assert r.status_code == 201, r.text
+    run1 = r.json()["run"]["id"]
+    to_in_review(store, t1["id"], run1)
+    t2 = new_ticket(proj)
+    r = ticket_action(client, m, t2, "block", {"reason": "x"})
+    assert r.status_code == 200, r.text
+    t3 = new_ticket(proj, status="done")
+    t4 = new_ticket(proj, status="needs_human")
+    t5 = new_ticket(proj, status="cancelled")
+    for t, status in ((t1, "in_review"), (t2, "blocked"), (t3, "done"),
+                      (t4, "needs_human"), (t5, "cancelled")):
+        r = ticket_action(client, m, t, "block", {"reason": "x"})
+        body = expect_error(r, 409, "invalid_transition")
+        assert body["error"]["details"] == {"status": status}
+        got = get_ticket(client, admin["headers"], t)
+        assert got["blocked_reason"] is None
+
+
+def test_ac_43_block_who_and_validation(client, store, new_user, new_project,
+                                        new_ticket):
+    """5.4, 11.4, 2.10: who may block, and what the body must hold."""
+    admin = new_user(role="admin")
+    m = new_user(role="member")
+    proj = new_project(key="AC43F", grants={m["id"]: "member"})
+    viewer = new_user(role="member")
+    new_project(key="AC43F2", grants={viewer["id"]: "viewer"})
+    none_user = new_user(role="member")
+    new_project(key="AC43F3", grants={none_user["id"]: "none"})
+    t = new_ticket(proj)
+    # a project viewer: 403
+    r = ticket_action(client, viewer, t, "block", {"reason": "x"})
+    expect_error(r, 403, "forbidden")
+    # a user with a none grant: 404
+    r = ticket_action(client, none_user, t, "block", {"reason": "x"})
+    expect_error(r, 404, "not_found")
+    # an unknown ref: 404
+    r = ticket_action(client, m, {"id": "00000000-0000-0000-0000-000000000000"},
+                      "block", {"reason": "x"})
+    expect_error(r, 404, "not_found")
+    # no token: 401
+    r = client.post("/api/v1/tickets/{}/block".format(t["id"]),
+                    json={"reason": "x"})
+    expect_error(r, 401, "unauthenticated")
+    # 422, sent by M
+    r = ticket_action(client, m, t, "block", {})
+    body = expect_error(r, 422, "unprocessable")
+    assert "reason" in named_fields(body)
+    r = ticket_action(client, m, t, "block", {"reason": ""})
+    expect_error(r, 422, "unprocessable")
+    r = ticket_action(client, m, t, "block", {"reason": "   "})
+    expect_error(r, 422, "unprocessable")
+    r = ticket_action(client, m, t, "block", {"reason": "x" * 4001})
+    expect_error(r, 422, "unprocessable")
+    r = ticket_action(client, m, t, "block",
+                      {"reason": "x", "usage": {"bogus": 1}})
+    body = expect_error(r, 422, "unprocessable")
+    assert "usage" in named_fields(body)
+    r = ticket_action(client, m, t, "block",
+                      {"reason": "x", "bogus": 1})
+    expect_error(r, 422, "unprocessable")
+    # the ticket is still open
+    got = get_ticket(client, admin["headers"], t)
+    assert got["status"] == "open"
+    # control
+    r = ticket_action(client, m, t, "block", {"reason": "wait"})
+    assert r.status_code == 200, r.text
+
+
+def test_ac_43_block_openrouter_run(client, store, new_user, new_project):
+    """8.5: blocking an openrouter run without usage fails verification."""
+    admin = new_user(role="admin")
+    m = new_user(role="member")
+    proj = new_project(key="AC43G", grants={m["id"]: "member"})
+    w = openrouter_worker(client, admin)
+    t = api_ticket(client, m, proj)
+    r = claim(client, w, t)
+    assert r.status_code == 201, r.text
+    run_id = r.json()["run"]["id"]
+    r = ticket_action(client, w, t, "block", {"reason": "no ids"})
+    assert r.status_code == 200, r.text
+    got = get_run(client, admin["headers"], run_id)
+    assert got["verification_state"] == "failed"
+    events = events_of(client, admin["headers"], t)
+    assert [e["kind"] for e in events] == ["created", "claimed",
+                                           "cost_verified", "blocked"]

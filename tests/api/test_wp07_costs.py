@@ -155,7 +155,8 @@ def run_row(store, seeded):
 
 def gens(store, seeded):
     with store.transaction("system") as tx:
-        return tx.find("run_generations", {"run_id": seeded["run"]["id"]})
+        return tx.find("run_generations", {"run_id": seeded["run"]["id"]},
+                       descending=False)
 
 
 def events(store, seeded):

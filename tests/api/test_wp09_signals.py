@@ -567,7 +567,7 @@ def test_ac_47_complete_validation(client, store, new_user, new_project):
     r = run_action(client, W, run_id, "complete",
                    {"result_summary": "did it", "usage": {"bogus": 1}})
     body = expect_error(r, 422, "validation_failed")
-    assert "usage" in named_fields(body)
+    assert "usage.bogus" in named_fields(body)
     # the run kept nothing
     got = get_run(client, A["headers"], run_id)
     assert got["state"] == "running"

@@ -5,8 +5,9 @@ from fastapi import APIRouter, Depends, Query, Response
 from clockwork import runtime
 from clockwork.api.deps import get_principal
 from clockwork.auth import Principal
-from clockwork.schemas import (ClaimNextBody, EmptyBody, HeartbeatBody,
-                               ReleaseBody, RunUsageBody)
+from clockwork.schemas import (ClaimNextBody, CompleteBody, EmptyBody,
+                               FailBody, HeartbeatBody, ReleaseBody,
+                               RunUsageBody)
 from clockwork.services import runs as service
 
 router = APIRouter(prefix="/api/v1", tags=["runs"])
@@ -65,6 +66,22 @@ def report_usage(run_id: str, body: RunUsageBody,
                  principal: Principal = Depends(get_principal)) -> dict:
     return service.report_usage(runtime.get_store(), principal, run_id,
                                 body.model_dump()["usage"])
+
+
+@router.post("/runs/{run_id}/complete")
+def complete_run(run_id: str, body: CompleteBody,
+                 principal: Principal = Depends(get_principal)) -> dict:
+    d = body.model_dump()
+    return service.complete_run(runtime.get_store(), principal, run_id,
+                                d["result_summary"], d["artifacts"], d["usage"])
+
+
+@router.post("/runs/{run_id}/fail")
+def fail_run(run_id: str, body: FailBody,
+             principal: Principal = Depends(get_principal)) -> dict:
+    d = body.model_dump()
+    return service.fail_run(runtime.get_store(), principal, run_id,
+                            d["error"], d["result_summary"], d["usage"])
 
 
 @router.post("/runs/{run_id}/release")

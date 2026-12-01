@@ -276,6 +276,72 @@ def report_usage(store, principal, run_id: str, usage: dict) -> dict:
         return tickets.run_objects(tx, [run])[0]
 
 
+def complete_run(store, principal, run_id: str, result_summary: str,
+                 artifacts: list | None, usage: dict | None) -> dict:
+    """POST /runs/{id}/complete (5.5 line 157, 4.2, 4.3, 4.4). Only the run's
+    agent; a running run; the done rule lives in signals."""
+    from clockwork.services import signals as signal_service
+    with store.transaction(principal.ref) as tx:
+        ticket, run = _load_run_locked(tx, run_id, principal, "viewer")
+        if not _is_run_agent(principal, run):
+            raise ApiError("forbidden", "The caller may not do this.")
+        if run["state"] != "running":
+            raise ApiError("run_not_running", "The run is not running.",
+                           {"state": run["state"]})
+        if usage is not None:
+            run = apply_usage(tx, run, usage)
+        values = {"state": "completed", "finished_at": tx.now,
+                  "success_claimed": True, "result_summary": result_summary}
+        if artifacts is not None:
+            values["artifacts"] = artifacts
+        run = tx.update("runs", {"id": run["id"]}, values)
+        ticket = tx.update("tickets", {"id": ticket["id"]},
+                           {"status": "in_review"})
+        run = rollup_verification(tx, ticket, run)
+        outcome, ticket, escalated_to = signal_service.evaluate_signals(tx, ticket, run)
+        tx.append_event(ticket, "run_completed", run_id=run["id"],
+                        detail={"status_from": "in_progress",
+                                "status_to": ticket["status"]})
+        run = tx.get("runs", {"id": run["id"]})
+        return {"ticket": tickets.ticket_object(tx, ticket),
+                "run": tickets.run_objects(tx, [run])[0]}
+
+
+def fail_run(store, principal, run_id: str, error: str,
+             result_summary: str | None, usage: dict | None) -> dict:
+    """POST /runs/{id}/fail (5.5 line 158, 4.4). Only the run's agent; a
+    running run; the counting and escalation live in signals."""
+    from clockwork.services import signals as signal_service
+    with store.transaction(principal.ref) as tx:
+        ticket, run = _load_run_locked(tx, run_id, principal, "viewer")
+        if not _is_run_agent(principal, run):
+            raise ApiError("forbidden", "The caller may not do this.")
+        if run["state"] != "running":
+            raise ApiError("run_not_running", "The run is not running.",
+                           {"state": run["state"]})
+        min_tier_before = ticket["min_tier"]
+        if usage is not None:
+            run = apply_usage(tx, run, usage)
+        values = {"state": "failed", "finished_at": tx.now,
+                  "success_claimed": False, "error": error}
+        if result_summary is not None:
+            values["result_summary"] = result_summary
+        run = tx.update("runs", {"id": run["id"]}, values)
+        updated, escalated_to = signal_service.count_failure(tx, ticket)
+        run = rollup_verification(tx, updated, run)
+        tx.append_event(updated, "run_failed", run_id=run["id"],
+                        detail={"error": error,
+                                "status_from": "in_progress",
+                                "status_to": updated["status"],
+                                "attempt_count": updated["attempt_count"]})
+        if escalated_to is not None:
+            tx.append_event(updated, "escalated", run_id=run["id"],
+                            detail={"min_tier_from": min_tier_before,
+                                    "min_tier_to": escalated_to})
+        return {"ticket": tickets.ticket_object(tx, updated),
+                "run": tickets.run_objects(tx, [run])[0]}
+
+
 def release_run(store, principal, run_id: str, reason: str | None,
                 usage: dict | None) -> dict:
     """POST /runs/{id}/release (5.5 line 157, 4.3, 4.7). The run's agent or a

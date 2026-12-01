@@ -248,11 +248,14 @@ def patch_ticket(store, principal, ticket, changes: dict) -> dict:
 
 
 def list_tickets(store, principal, filters: dict, limit: int, cursor: str | None,
-                 project: str | None = None) -> dict:
+                 project: str | None = None,
+                 project_ids: list[str] | None = None) -> dict:
     with store.transaction(principal.ref) as tx:
         if project is not None:
             p = require_project(tx, principal, project, "viewer")
             filters["project_id"] = p["id"]
+        elif project_ids is not None:
+            filters["project_ids"] = project_ids
         else:
             filters["project_ids"] = (tx.visible_project_ids(principal.row)
                                       if principal.kind == "user" else None)

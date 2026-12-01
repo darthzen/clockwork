@@ -1,0 +1,44 @@
+{% extends "base.html" %}
+{% block body %}
+<form method="get" action="/ui/tickets" id="filters">
+  <select name="project">
+    <option value="">All projects</option>
+    {% for p in projects %}
+    <option value="{{ p.key }}"{% if params.project == p.key %} selected{% endif %}>{{ p.name }}</option>
+    {% endfor %}
+  </select>
+  <select name="status">
+    <option value="">All statuses</option>
+    {% for s in statuses %}
+    <option value="{{ s }}"{% if params.status == s %} selected{% endif %}>{{ s }}</option>
+    {% endfor %}
+  </select>
+  <input name="type" value="{{ params.type }}">
+  <select name="priority">
+    <option value="">All priorities</option>
+    {% for p in priorities %}
+    <option value="{{ p }}"{% if params.priority == p %} selected{% endif %}>{{ p }}</option>
+    {% endfor %}
+  </select>
+  <input name="label" value="{{ params.label }}">
+  <select name="assignee">
+    <option value="">All assignees</option>
+    {% for a in agents %}
+    <option value="{{ a.id }}"{% if params.assignee == a.id %} selected{% endif %}>{{ a.name }}</option>
+    {% endfor %}
+  </select>
+  <select name="ready">
+    <option value="">Any</option>
+    <option value="true"{% if params.ready == "true" %} selected{% endif %}>ready</option>
+    <option value="false"{% if params.ready == "false" %} selected{% endif %}>not ready</option>
+  </select>
+  <select name="layout">
+    <option value="table"{% if params.layout != "board" %} selected{% endif %}>table</option>
+    <option value="board"{% if params.layout == "board" %} selected{% endif %}>board</option>
+  </select>
+  <button>Filter</button>
+</form>
+<div id="tickets" hx-get="/ui/fragments/tickets?{{ query }}" hx-trigger="every 30s" hx-swap="innerHTML">
+  {% include "fragments/tickets.html" %}
+</div>
+{% endblock %}

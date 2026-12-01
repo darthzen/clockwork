@@ -223,6 +223,7 @@ def test_ac_78_login_sets_cookie(client, new_user):
 def test_ac_78_cookie_follows_settings(client, new_user, monkeypatch):
     monkeypatch.setattr(runtime.get_settings(), "cookie_secure", True)
     monkeypatch.setattr(runtime.get_settings(), "session_ttl_hours", 1)
+    clock.set_for_tests(T0)
     user = new_user()
     r = client.post("/ui/login",
                     data={"email": user["email"], "password": user["password"]},
@@ -545,7 +546,7 @@ def test_ac_80_filters(client, store, new_user, new_agent, new_project,
         ({"label": "alpha"}, {"VIS-005"}),
         ({"assignee": s["agents"]["VIS-001"]["id"]}, {"VIS-005"}),
         ({"ready": "true"}, {"VIS-005", "OTH-005"}),
-        ({"ready": "false"}, vis | oth - {"VIS-005", "OTH-005"}),
+        ({"ready": "false"}, (vis | oth) - {"VIS-005", "OTH-005"}),
         ({"project": "OTH", "status": "in_review"}, {"OTH-002"}),
         ({"project": "VIS", "status": ""}, vis),
         ({"status": "bogus"}, set()),

@@ -19,12 +19,13 @@ def _present_events(tx, rows: list[dict]) -> list[dict]:
 
 
 def list_events(store, principal, after: str, project_id: str | None,
-                limit: int) -> dict:
+                limit: int, project_ids: list[str] | None = None) -> dict:
     with store.transaction(principal.ref) as tx:
+        if project_ids is None:
+            project_ids = (tx.visible_project_ids(principal.row)
+                           if principal.kind == "user" else None)
         if after == "latest":
             return {"items": [], "next_after": tx.max_event_seq()}
-        project_ids = (tx.visible_project_ids(principal.row)
-                       if principal.kind == "user" else None)
         if project_id is not None:
             project = find_project(tx, project_id)
             if project is None or (project_ids is not None

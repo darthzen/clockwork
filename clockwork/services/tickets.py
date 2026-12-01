@@ -56,7 +56,6 @@ def load_ticket(tx, principal, value: str, minimum: str,
 
 def _present_tickets(tx, rows: list[dict]) -> list[dict]:
     extras = tx.ticket_extras([r["id"] for r in rows])
-    keys = {r["id"]: r["project_id"] for r in rows}
     key_names = {p["id"]: p["key"] for p in tx.find("projects")}
     return [present_ticket(r, key_names[r["project_id"]], extras[r["id"]])
             for r in rows]
@@ -98,12 +97,6 @@ def create_ticket(store, principal, project, body: dict) -> dict:
                      if body["parent_id"] is not None else None)
         depends_on = sorted({find_ticket(tx, entry)["id"]
                              for entry in body["depends_on"]})
-        # 4.6: a dependency set or a parent that closes a cycle is 409
-        edges = tx.dependency_edges(p["id"], None)
-        if (creates_cycle(edges, "new", depends_on)
-                or (parent_id is not None
-                    and creates_cycle(edges + [("new", parent_id)], "new", []))):
-            raise ApiError("dependency_cycle", "The dependencies form a cycle.")
         if p["status"] == "archived":
             raise ApiError("project_not_active", "The project is archived.",
                            {"status": "archived"})
@@ -243,8 +236,9 @@ def list_tickets(store, principal, filters: dict, limit: int, cursor: str | None
                 return {"items": [], "next_cursor": None}
             filters["parent_id"] = t["id"]
         rows = tx.find_tickets(filters, limit + 1, cursor)
+        shown = _present_tickets(tx, rows[:limit])
         return page(rows[:limit + 1], limit,
-                    lambda r: _present_tickets(tx, [r])[0])
+                    lambda r: next(o for o in shown if o["id"] == r["id"]))
 
 
 def add_comment(store, principal, ticket, body: str) -> dict:

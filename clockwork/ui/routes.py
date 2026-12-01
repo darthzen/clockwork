@@ -4,6 +4,7 @@ from pathlib import Path
 
 from fastapi import APIRouter, Form, Request
 from fastapi.responses import RedirectResponse
+from urllib.parse import urlencode
 from starlette.templating import Jinja2Templates
 
 from clockwork import clock, runtime
@@ -14,6 +15,8 @@ from clockwork.services import events as event_service
 from clockwork.services import runs as run_service
 from clockwork.services import tickets as ticket_service
 from clockwork.services import users as user_service
+from clockwork.services import agents as agent_service
+from clockwork.services import projects as project_service
 
 router = APIRouter(prefix="/ui", include_in_schema=False)
 templates = Jinja2Templates(directory=str(Path(__file__).parent / "templates"))
@@ -200,3 +203,95 @@ def activity_fragment(request: Request):
         return _to_login()
     return _render(request, principal, "fragments/activity.html",
                    **_activity(principal))
+
+
+STATUSES = ("open", "in_progress", "in_review", "blocked", "done",
+            "needs_human", "cancelled")
+
+PRIORITIES = ("urgent", "high", "medium", "low")
+
+TICKET_PARAMS = ("project", "status", "type", "priority", "label",
+                 "assignee", "ready", "layout", "cursor")
+
+
+def _tickets(principal: Principal, params: dict) -> dict:
+    store = runtime.get_store()
+    layout = "board" if params["layout"] == "board" else "table"
+    limit = 200 if layout == "board" else 50
+    filters: dict = {"statuses": [params["status"]] if params["status"] else None}
+    if params["project"]:
+        filters["project_id"] = params["project"]
+    if params["type"]:
+        filters["type"] = params["type"]
+    if params["priority"]:
+        filters["priority"] = params["priority"]
+    if params["label"]:
+        filters["label"] = params["label"]
+    if params["assignee"]:
+        filters["assignee_agent_id"] = params["assignee"]
+    if params["ready"] == "true":
+        filters["ready"] = True
+    elif params["ready"] == "false":
+        filters["ready"] = False
+    cursor = None if layout == "board" else (params["cursor"] or None)
+    result = ticket_service.list_tickets(store, principal, filters, limit,
+                                         cursor)
+    agents = agent_service.list_agents(store, principal, None, None, 200,
+                                       None)["items"]
+    projects = project_service.list_projects(store, principal, None, 200,
+                                             None)["items"]
+    agent_names = {a["id"]: a["name"] for a in agents}
+    tickets = []
+    for t in result["items"]:
+        t = dict(t)
+        t["assignee"] = agent_names.get(t["assignee_agent_id"] or "", "")
+        tickets.append(t)
+    context = {
+        "layout": layout,
+        "tickets": tickets,
+        "params": params,
+        "projects": projects,
+        "agents": agents,
+        "statuses": list(STATUSES),
+        "priorities": list(PRIORITIES),
+    }
+    if layout == "board":
+        columns = []
+        for status in STATUSES:
+            columns.append((status, [t for t in tickets
+                                     if t["status"] == status]))
+        context["columns"] = columns
+        context["more"] = result["next_cursor"] is not None
+    else:
+        if result["next_cursor"] is not None:
+            paged = dict(params)
+            paged["cursor"] = result["next_cursor"]
+            context["next_url"] = "/ui/tickets?" + urlencode(
+                [(k, v) for k, v in paged.items() if v])
+        else:
+            context["next_url"] = None
+    query_pairs = [(k, params[k]) for k in TICKET_PARAMS if params[k]]
+    context["query"] = urlencode(query_pairs)
+    return context
+
+
+def _ticket_params(request: Request) -> dict:
+    return {name: request.query_params.get(name, "") for name in TICKET_PARAMS}
+
+
+@router.get("/fragments/tickets")
+def tickets_fragment(request: Request):
+    principal = _session(request)
+    if principal is None:
+        return _to_login()
+    return _render(request, principal, "fragments/tickets.html",
+                   **_tickets(principal, _ticket_params(request)))
+
+
+@router.get("/tickets")
+def tickets(request: Request):
+    principal = _session(request)
+    if principal is None:
+        return _to_login()
+    return _render(request, principal, "tickets.html",
+                   **_tickets(principal, _ticket_params(request)))

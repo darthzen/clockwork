@@ -456,6 +456,11 @@ def run_action(client, caller, run_id, action, body):
     return client.post("/api/v1/runs/{}/{}".format(run_id, action),
                        headers=caller["headers"], json=body)
 
+def assert_generation(obj):
+    assert list(obj.keys()) == GEN_KEYS
+    return obj
+
+
 T = datetime(2026, 11, 30, 12, 0, 0, tzinfo=timezone.utc)
 
 U81 = json.loads(USAGE_81)
@@ -563,3 +568,199 @@ def plain_cloud_worker(client, admin):
             "headers": {"Authorization": "Bearer " + token},
             "endpoint_id": endpoint_id, "tier": 2,
             "model": agent.get("model")}
+
+
+# --- AC-63: the 8.3 example ---------------------------------------------------
+
+
+def test_ac_63_a_the_83_example(client, store, new_user, new_project):
+    at(0)
+    A = new_user(role="admin")
+    M = new_user(role="member")
+    proj = new_project(key="PRJ", grants={M["id"]: "member"})
+    t, run_id, w = finished(client, A, M, proj, usage=U81)
+    E = w["endpoint_id"]
+    got = get_run(client, M["headers"], run_id)
+    assert got["verification_state"] == "pending"
+    gens = got["generations"]
+    assert [g["provider_generation_id"] for g in gens] == \
+        ["gen-aaa", "gen-bbb", "gen-ccc", "gen-ddd"]
+    for g in gens:
+        assert_generation(g)
+        assert g["state"] == "pending"
+        assert g["attempts"] == 0
+        assert g["next_attempt_at"] == ts(T)
+    at(60)
+    R = Recorder(fake(records_83()))
+    assert step(store, R) is True
+    assert get_run(client, M["headers"], run_id)["verification_state"] == "pending"
+    assert cost_events(client, M["headers"], t) == []
+    assert step(store, R) is True
+    assert get_run(client, M["headers"], run_id)["verification_state"] == "pending"
+    assert cost_events(client, M["headers"], t) == []
+    assert step(store, R) is True
+    assert get_run(client, M["headers"], run_id)["verification_state"] == "pending"
+    assert cost_events(client, M["headers"], t) == []
+    assert step(store, R) is True
+    assert step(store, R) is False
+    assert R.calls == [(E, "gen-aaa"), (E, "gen-bbb"), (E, "gen-ccc"),
+                       (E, "gen-ddd")]
+    got = get_run(client, M["headers"], run_id)
+    assert got["verification_state"] == "verified"
+    assert got["cost_verified_usd"] == pytest.approx(0.01161, abs=1e-8)
+    assert got["cost_usd"] == pytest.approx(0.01161, abs=1e-8)
+    assert got["cost_reported_usd"] == pytest.approx(0.01145, abs=1e-8)
+    assert got["cost_computed_usd"] == pytest.approx(0.01145, abs=1e-8)
+    assert got["mismatch"] is False
+    assert got["mismatch_reasons"] == []
+    assert got["model_used_verified"] == "vendor/model-x"
+    assert got["model_used"] == "vendor/model-x"
+    assert got["models_verified"] == ["vendor/model-x"]
+    assert got["tokens_input_verified"] == 12500
+    assert got["tokens_output_verified"] == 3200
+    assert got["tokens_cache_read_verified"] == 8000
+    assert got["verified_at"] == ts(T + timedelta(seconds=60))
+    assert got["verification_error"] is None
+    assert got["state"] == "released"
+    assert got["updated_by"] == "system"
+    expected_costs = {"gen-aaa": 0.00310, "gen-bbb": 0.00295,
+                      "gen-ccc": 0.00286, "gen-ddd": 0.00270}
+    for g in got["generations"]:
+        assert_generation(g)
+        assert g["state"] == "verified"
+        assert g["attempts"] == 1
+        assert g["model"] == "vendor/model-x"
+        assert g["cost_usd"] == pytest.approx(
+            expected_costs[g["provider_generation_id"]], abs=1e-8)
+        assert g["tokens_input"] == 3125
+        assert g["tokens_output"] == 800
+        assert g["tokens_cache_read"] == 2000
+        assert g["error"] is None
+        assert g["verified_at"] == ts(T + timedelta(seconds=60))
+    events = events_of(client, M["headers"], t)
+    assert [e["kind"] for e in events] == \
+        ["created", "claimed", "released", "cost_verified"]
+    cv = cost_events(client, M["headers"], t)
+    assert len(cv) == 1
+    assert cv[0]["run_id"] == run_id
+    assert cv[0]["created_by"] == "system"
+    assert cv[0]["detail"] == {"verification_state": "verified",
+                               "mismatch": False, "mismatch_reasons": []}
+
+
+def test_ac_63_b_a_completed_run(client, store, new_user, new_project):
+    at(0)
+    A = new_user(role="admin")
+    M = new_user(role="member")
+    proj = new_project(key="PRJ", grants={M["id"]: "member"})
+    w = openrouter_worker(client, A)
+    t = api_ticket(client, M, proj, requires_verdict=True)
+    r = claim(client, w, t)
+    assert r.status_code == 201, r.text
+    run_id = r.json()["run"]["id"]
+    r = run_action(client, w, run_id, "complete",
+                   {"result_summary": "did it", "usage": U81})
+    assert r.status_code == 200, r.text
+    assert r.json()["ticket"]["status"] == "in_review"
+    R = Recorder(fake(records_83()))
+    assert drain(store, R) == 4
+    got = get_run(client, M["headers"], run_id)
+    assert got["verification_state"] == "verified"
+    assert got["cost_usd"] == pytest.approx(0.01161, abs=1e-8)
+    assert got["state"] == "completed"
+    ticket = get_ticket(client, M["headers"], t)
+    assert ticket["status"] == "in_review"
+    assert ticket["claimant_run_id"] == run_id
+    events = events_of(client, M["headers"], t)
+    assert [e["kind"] for e in events] == \
+        ["created", "claimed", "run_completed", "cost_verified"]
+
+
+def test_ac_63_c_records_fetched_while_running(client, store, new_user,
+                                               new_project):
+    at(0)
+    A = new_user(role="admin")
+    M = new_user(role="member")
+    proj = new_project(key="PRJ", grants={M["id"]: "member"})
+    w = openrouter_worker(client, A)
+    t = api_ticket(client, M, proj)
+    r = claim(client, w, t)
+    assert r.status_code == 201, r.text
+    run_id = r.json()["run"]["id"]
+    r = run_action(client, w, run_id, "heartbeat", {"usage": U81})
+    assert r.status_code == 200, r.text
+    R = Recorder(fake(records_83()))
+    assert drain(store, R) == 4
+    got = get_run(client, M["headers"], run_id)
+    for g in got["generations"]:
+        assert_generation(g)
+        assert g["state"] == "verified"
+    assert got["verification_state"] == "pending"
+    assert got["cost_verified_usd"] is None
+    assert cost_events(client, M["headers"], t) == []
+    r = run_action(client, w, run_id, "release", {})
+    assert r.status_code == 200, r.text
+    assert r.json()["run"]["verification_state"] == "verified"
+    assert r.json()["run"]["cost_verified_usd"] == pytest.approx(
+        0.01161, abs=1e-8)
+    events = events_of(client, M["headers"], t)
+    assert [e["kind"] for e in events] == \
+        ["created", "claimed", "cost_verified", "released"]
+
+
+def test_ac_63_d_a_generation_reported_later(client, store, new_user,
+                                             new_project):
+    at(0)
+    A = new_user(role="admin")
+    M = new_user(role="member")
+    proj = new_project(key="PRJ", grants={M["id"]: "member"})
+    t, run_id, w = finished(client, A, M, proj, usage=U81)
+    E = w["endpoint_id"]
+    R = Recorder(fake(records_83()))
+    assert drain(store, R) == 4
+    r = run_action(client, w, run_id, "usage",
+                   {"usage": {"generation_ids": ["gen-eee"]}})
+    assert r.status_code == 200, r.text
+    assert r.json()["verification_state"] == "pending"
+    assert r.json()["cost_verified_usd"] is None
+    assert r.json()["cost_usd"] == pytest.approx(0.01145, abs=1e-8)
+    assert len(cost_events(client, M["headers"], t)) == 1
+    mapping = records_83()
+    mapping["gen-eee"] = rec(0.001)
+    R2 = Recorder(fake(mapping))
+    assert drain(store, R2) == 1
+    assert R2.calls == [(E, "gen-eee")]
+    got = get_run(client, M["headers"], run_id)
+    assert got["verification_state"] == "verified"
+    assert got["cost_verified_usd"] == pytest.approx(0.01261, abs=1e-8)
+    assert got["mismatch"] is True
+    assert got["mismatch_reasons"] == ["cost"]
+    cv = cost_events(client, M["headers"], t)
+    assert len(cv) == 2
+    assert cv[1]["detail"] == {"verification_state": "verified",
+                               "mismatch": True, "mismatch_reasons": ["cost"]}
+
+
+def test_ac_63_e_two_jobs_at_once(client, store, new_user, new_project):
+    at(0)
+    A = new_user(role="admin")
+    M = new_user(role="member")
+    proj = new_project(key="PRJ", grants={M["id"]: "member"})
+    t, run_id, w = finished(client, A, M, proj,
+                            usage={"generation_ids": ["gen-x"]})
+    R = Recorder(fake({"gen-x": rec(0.002)}))
+    barrier = threading.Barrier(2)
+
+    def one():
+        barrier.wait(timeout=10)
+        return step(store, R)
+
+    with ThreadPoolExecutor(2) as pool:
+        f1 = pool.submit(one)
+        f2 = pool.submit(one)
+        results = [f1.result(timeout=30), f2.result(timeout=30)]
+    assert sorted(results) == [False, True]
+    assert len(R.calls) == 1
+    got = get_run(client, M["headers"], run_id)
+    assert got["verification_state"] == "verified"
+    assert got["cost_verified_usd"] == pytest.approx(0.002, abs=1e-8)

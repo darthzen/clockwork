@@ -560,3 +560,123 @@ def three_projects(store, user):
     hid = seed_other(store, "HID")
     hide(store, hid["project"]["id"], user)
     return prj, oth, hid
+
+
+# ---------------------------------------------------------------------------
+# AC-71: 422 cases and the order of checks
+# ---------------------------------------------------------------------------
+
+def test_ac_71_unknown_dimension(client, store, new_user):
+    owner = new_user(role="owner")
+    seed_96(store)
+    for group_by in ["bogus", "model,bogus", "Model", " model", "model,", ",", ""]:
+        r = client.get(URL, headers=owner["headers"],
+                       params={"group_by": group_by, **RANGE})
+        body = expect_error(r, 422, "validation_failed")
+        assert "group_by" in named_fields(body), group_by
+
+
+def test_ac_71_repeated_dimension(client, store, new_user):
+    owner = new_user(role="owner")
+    seed_96(store)
+    for group_by in ["model,model", "day,model,day"]:
+        r = client.get(URL, headers=owner["headers"],
+                       params={"group_by": group_by, **RANGE})
+        body = expect_error(r, 422, "validation_failed")
+        assert "group_by" in named_fields(body), group_by
+
+
+def test_ac_71_four_dimensions(client, store, new_user):
+    owner = new_user(role="owner")
+    seed_96(store)
+    r = client.get(URL, headers=owner["headers"],
+                   params={"group_by": "model,agent,project,day", **RANGE})
+    body = expect_error(r, 422, "validation_failed")
+    assert "group_by" in named_fields(body)
+    # control: three dimensions are accepted
+    body = report(client, owner, group_by="model,agent,project", **RANGE)
+    assert body["group_by"] == ["model", "agent", "project"]
+
+
+def test_ac_71_missing_group_by(client, store, new_user):
+    owner = new_user(role="owner")
+    seed_96(store)
+    r = client.get(URL, headers=owner["headers"], params={**RANGE})
+    body = expect_error(r, 422, "validation_failed")
+    assert "group_by" in named_fields(body)
+
+
+def test_ac_71_to_not_later_than_from(client, store, new_user):
+    owner = new_user(role="owner")
+    seed_96(store)
+    # from and to equal
+    r = client.get(URL, headers=owner["headers"],
+                   params={"group_by": "model",
+                           "from": "2026-11-28T00:00:00Z",
+                           "to": "2026-11-28T00:00:00Z"})
+    body = expect_error(r, 422, "validation_failed")
+    assert "to" in named_fields(body)
+    # to one second before from
+    r = client.get(URL, headers=owner["headers"],
+                   params={"group_by": "model",
+                           "from": "2026-11-28T00:00:00Z",
+                           "to": "2026-11-27T23:59:59Z"})
+    body = expect_error(r, 422, "validation_failed")
+    assert "to" in named_fields(body)
+    # only from in the future, clock at T0: default to is the clock, earlier
+    r = client.get(URL, headers=owner["headers"],
+                   params={"group_by": "model",
+                           "from": "2026-12-25T00:00:00Z"})
+    body = expect_error(r, 422, "validation_failed")
+    assert "to" in named_fields(body)
+    # the same instant written with two offsets is equal
+    r = client.get(URL, headers=owner["headers"],
+                   params={"group_by": "model",
+                           "from": "2026-11-28T01:00:00+01:00",
+                           "to": "2026-11-28T00:00:00Z"})
+    body = expect_error(r, 422, "validation_failed")
+    assert "to" in named_fields(body)
+
+
+def test_ac_71_timestamps(client, store, new_user):
+    owner = new_user(role="owner")
+    seed_96(store)
+    # relative timestamp
+    r = client.get(URL, headers=owner["headers"],
+                   params={"group_by": "model", "from": "yesterday", **RANGE})
+    body = expect_error(r, 422, "validation_failed")
+    assert "from" in named_fields(body)
+    # bad calendar values
+    r = client.get(URL, headers=owner["headers"],
+                   params={"group_by": "model", "to": "2026-13-45",
+                           "from": "2026-11-28T00:00:00Z"})
+    body = expect_error(r, 422, "validation_failed")
+    assert "to" in named_fields(body)
+    # timestamp without an offset
+    r = client.get(URL, headers=owner["headers"],
+                   params={"group_by": "model",
+                           "from": "2026-11-28T00:00:00",
+                           "to": "2026-11-30T00:00:00Z"})
+    body = expect_error(r, 422, "validation_failed")
+    assert "from" in named_fields(body)
+    # control: an offset written as +01:00 is accepted and converted
+    body = report(client, owner, group_by="model",
+                  **{"from": "2026-11-28T01:00:00+01:00",
+                     "to": "2026-11-30T00:00:00Z"})
+    assert body["from"] == "2026-11-28T00:00:00.000Z"
+    assert body["totals"]["runs"] == 10
+
+
+def test_ac_71_order_of_checks(client, store, new_user):
+    owner = new_user(role="owner")
+    seed_96(store)
+    # no Authorization header: 401 before any 422, valid group_by
+    r = client.get(URL, params={"group_by": "model", **RANGE})
+    expect_error(r, 401, "unauthenticated")
+    # no Authorization header and a bad group_by: still 401
+    r = client.get(URL, params={"group_by": "bogus", **RANGE})
+    expect_error(r, 401, "unauthenticated")
+    # a wrong token: 401
+    r = client.get(URL, headers={"Authorization": "Bearer cwk_nope"},
+                   params={"group_by": "model", **RANGE})
+    expect_error(r, 401, "unauthenticated")

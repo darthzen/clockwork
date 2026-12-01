@@ -103,8 +103,8 @@ def run(row: dict, ticket_ref: str, agent_name: str, extras: dict) -> dict:
     out["agent_name"] = agent_name
     check = extras.get("check_result")
     out["check_result"] = check_result(check) if check is not None else None
-    verdict = extras.get("verdict")
-    out["verdict"] = verdict(verdict) if verdict is not None else None
+    v = extras.get("verdict")
+    out["verdict"] = verdict(v) if v is not None else None
     return out
 
 

@@ -2818,7 +2818,12 @@ def test_ac_54_e_no_tier_above_four_fail_only(client, store, new_user, new_proje
     proj = new_project(key="AC54E", grants={M["id"]: "member"})
     t = policy_ticket(client, M, proj, min_tier=4)
     bodies = fail_times(client, W4, t, 4)
-    assert assert_ticket(bodies[0]["ticket"])["attempt_count"] == 4
+    # A3 pushed bodies[0] here: the 4.4 reference code (04-state-machines.md
+    # line 117, count_failure) sets attempt_count to 0 only when the failure
+    # escalates, which this ticket never does (no worker above tier 4). After
+    # the fourth failure the count is 4, so the LAST body holds it
+    # (15-acceptance.md line 90).
+    assert assert_ticket(bodies[-1]["ticket"])["attempt_count"] == 4
     r = claim(client, W4, t)
     assert r.status_code == 201, r.text
     run5 = r.json()["run"]["id"]

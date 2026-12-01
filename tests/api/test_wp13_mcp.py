@@ -16,7 +16,6 @@ from mcp.client.streamable_http import streamable_http_client
 from mcp.shared._httpx_utils import create_mcp_http_client
 
 from clockwork import clock
-from tests.api.test_wp08_claims import run_action
 
 TICKET_KEYS = ["id", "project_id", "number", "title", "description",
                "acceptance_criteria", "type", "status", "priority",
@@ -850,11 +849,16 @@ def test_s63_list_runs_and_get_run(client, mcp_port, new_user, new_project):
     out = mcp_ok(mcp_port, verifier, "list_runs", awaiting="verdict")
     assert out == rest(client, verifier, "/runs", awaiting="verdict")
     assert len(out["items"]) == 2
-    t = w["vis_open"]
+    # the in-review ticket: its run is completed, so both filters together
+    # must return exactly that one run
+    t = rest(client, member, "/runs/{}".format(w["vis_run"]))
+    assert t["state"] == "completed"
     out = mcp_ok(mcp_port, member, "list_runs",
-                 ticket_id=t["ref"], state="completed", limit=1)
+                 ticket_id=t["ticket_ref"], state="completed", limit=1)
     assert out == rest(client, member, "/runs",
-                       ticket_id=t["ref"], state="completed", limit=1)
+                       ticket_id=t["ticket_ref"], state="completed", limit=1)
+    assert len(out["items"]) == 1
+    assert out["items"][0]["id"] == w["vis_run"]
     out = mcp_ok(mcp_port, worker, "list_runs", agent_id="me")
     assert out == rest(client, worker, "/runs", agent_id="me")
     assert len(out["items"]) == 2

@@ -1762,7 +1762,9 @@ def test_ac_51_every_other_not_in_review(client, store, new_user,
     r = check(client, R, run0, exit_code=0)
     assert r.status_code == 201, r.text
 
-    # the run is still running (ticket in_progress)
+    # the run is still running (ticket in_progress): a verdict and a check
+    # on a running run answer 409 not_in_review (4.4 rule 3; rule 2 never
+    # fires for a role that may record that signal)
     t1 = both_ticket()
     r = claim(client, W, t1)
     assert r.status_code == 201, r.text
@@ -1771,7 +1773,9 @@ def test_ac_51_every_other_not_in_review(client, store, new_user,
 
     # the run was released (ticket open)
     t2 = both_ticket()
-    run2 = claim_complete(t2)
+    r = claim(client, W, t2)
+    assert r.status_code == 201, r.text
+    run2 = r.json()["run"]["id"]
     r = run_action(client, W, run2, "release", {"reason": "stalled"})
     assert r.status_code == 200, r.text
     signals_refused(run2, "open")
@@ -1815,11 +1819,16 @@ def test_ac_51_every_other_not_in_review(client, store, new_user,
     r = verdict(client, V, run6, passed=True)
     body = expect_error(r, 409, "not_in_review")
     assert body["error"]["details"] == {"status": "done"}
-    # the run is untouched after each
-    for rid in (run1, run2, run3, run4, run5, run6):
+    # the refused signals left no verdict or check result on the runs
+    # that were not closed by a successful signal
+    for rid in (run1, run2, run3, run4, run5):
         got = get_run(client, A["headers"], rid)
         assert got["verdict"] is None
         assert got["check_result"] is None
+    # run6 was closed by its check; it has a check result but no verdict
+    got = get_run(client, A["headers"], run6)
+    assert got["verdict"] is None
+    assert got["check_result"] is not None
 
 
 # --- AC-55: no agent judges its own work (D6, D13) --------------------------
@@ -2003,8 +2012,11 @@ def test_ac_55_forbidden_before_not_in_review(client, store, new_user,
     r = claim(client, W, t)
     assert r.status_code == 201, r.text
     run_id = r.json()["run"]["id"]
-    # the run is still running
-    r = verdict(client, V, run_id, passed=True)
+    # the run is still running. 4.4 rule 3 (line 78) checks only the
+    # state, so a role-correct caller would get 409 not_in_review first;
+    # the 403-before-409 order of 2.7 line 123 is proven with a role
+    # that is wrong, where rule 2 fires 403 and rule 3 would fire 409
+    r = verdict(client, R, run_id, passed=True)
     body = expect_error(r, 403, "forbidden")
     assert body["error"]["details"] is None
     r = verdict(client, R, run_id, passed=True)
@@ -2128,7 +2140,11 @@ def test_ac_56_the_run_copy_decides(client, store, new_user, new_project):
     W = api_agent(client, A)
     R = api_agent(client, A, role="runner")
     proj = new_project(key="AC56D", grants={M["id"]: "member"})
-    # a "both" ticket; M clears the command before the run completes
+    # a "both" ticket; the run copies the command at claim (4.6), then
+    # M clears the command on the ticket (5.4: a PATCH does not touch
+    # existing runs; the next run copies the new values). The run keeps
+    # its copy, so the check is accepted (4.4 rule 4) and the ticket
+    # stays in_review because a verdict is still required.
     t = policy_ticket(client, M, proj, check=True)
     r = claim(client, W, t)
     assert r.status_code == 201, r.text
@@ -2141,7 +2157,7 @@ def test_ac_56_the_run_copy_decides(client, store, new_user, new_project):
     r = complete(client, W, run_id)
     assert r.status_code == 200, r.text
     got = get_run(client, A["headers"], run_id)
-    assert got["machine_check_command"] is None
+    assert got["machine_check_command"] == "pytest -q"
     clock.set_for_tests(FIXED + timedelta(hours=2))
     r = check(client, R, run_id, exit_code=0)
     assert r.status_code == 201, r.text

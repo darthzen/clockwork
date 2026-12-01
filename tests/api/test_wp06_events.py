@@ -167,7 +167,9 @@ def test_ac_31_hidden_project(client, new_user, new_project):
     assert th.status_code == 201, th.text
     tv = create_ticket(client, o["headers"], vis["id"])
     assert tv.status_code == 201, tv.text
+    th = th.json()
     assert comment(client, o["headers"], th["id"], "in hid").status_code == 201
+    tv = tv.json()
     assert comment(client, o["headers"], tv["id"], "in vis").status_code == 201
 
     # control: O's feed holds events of both projects
@@ -280,12 +282,13 @@ def test_ac_31_ticket_events(client, new_user, new_project):
 
     # a none grant: 404, compared with a truly missing ticket
     other2 = new_project(key="T2")
-    to = create_ticket(client, o["headers"], other2["id"])
-    assert to.status_code == 201, to.text
+    to_r = create_ticket(client, o["headers"], other2["id"])
+    assert to_r.status_code == 201, to_r.text
+    to = to_r.json()
     r = client.get("/api/v1/tickets/{}/events".format(t["id"]),
                    headers=none_user["headers"])
     r404 = expect_error(r, 404, "not_found")
     r_missing = client.get("/api/v1/tickets/{}/events".format(to["id"]),
                            headers=none_user["headers"])
     expect_error(r_missing, 404, "not_found")
-    assert r404.json() == r_missing.json()
+    assert r404 == r_missing.json()

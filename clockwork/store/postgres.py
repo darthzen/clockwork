@@ -254,7 +254,8 @@ WHERE t.id = ANY(%(ticket_ids)s)
 class PostgresStore:
     def __init__(self, database_url: str, min_size: int = 2, max_size: int = 10):
         self.pool = ConnectionPool(database_url, min_size=min_size, max_size=max_size,
-                                   kwargs={"row_factory": dict_row}, open=True)
+                                   kwargs={"row_factory": dict_row, "connect_timeout": 15},
+                                   open=True)
 
     @contextmanager
     def transaction(self, actor: str):

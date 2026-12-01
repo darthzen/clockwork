@@ -350,7 +350,7 @@ def lifespan_env(monkeypatch, jobs):
     monkeypatch.delenv("CLOCKWORK_HEARTBEAT_TIMEOUT_SECONDS", raising=False)
 
 
-def spy_start_jobs(monkeypatch):
+def record_jobs_calls(monkeypatch):
     import clockwork.main
     import clockwork.jobs
     real = clockwork.jobs.start_jobs
@@ -520,7 +520,7 @@ def test_ac_87_e_jobs_disabled_no_job_thread(store, new_user, new_project, monke
     from clockwork.main import create_app
 
     lifespan_env(monkeypatch, "false")
-    calls = spy_start_jobs(monkeypatch)
+    calls = record_jobs_calls(monkeypatch)
     try:
         with TestClient(create_app()) as c:
             assert c.get("/healthz").status_code == 200
@@ -537,7 +537,7 @@ def test_ac_87_f_jobs_enabled_starts_and_stops(store, new_user, new_project, mon
     from clockwork.main import create_app
 
     lifespan_env(monkeypatch, "true")
-    calls = spy_start_jobs(monkeypatch)
+    calls = record_jobs_calls(monkeypatch)
     try:
         with TestClient(create_app()) as c:
             assert wait_until(lambda: len(calls) == 1)
@@ -568,7 +568,7 @@ def test_ac_87_g_enabled_is_the_default(store, new_user, new_project, monkeypatc
     from clockwork.main import create_app
 
     lifespan_env(monkeypatch, None)
-    calls = spy_start_jobs(monkeypatch)
+    calls = record_jobs_calls(monkeypatch)
     try:
         with TestClient(create_app()) as c:
             assert wait_until(lambda: len(calls) == 1)
@@ -616,7 +616,7 @@ def test_s138_a_jobs_stop_before_the_store_closes(store, new_user, new_project, 
     from clockwork.main import create_app
 
     lifespan_env(monkeypatch, "true")
-    calls = spy_start_jobs(monkeypatch)
+    calls = record_jobs_calls(monkeypatch)
     seen = []
     try:
         with TestClient(create_app()) as c:

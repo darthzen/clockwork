@@ -89,7 +89,8 @@ def element(text, element_id):
 
 
 def post(client, user, url, **fields):
-    return client.post(url, headers=ui(user), data=fields,
+    headers = ui(user) if user is not None else None
+    return client.post(url, headers=headers, data=fields,
                        follow_redirects=False)
 
 
@@ -906,3 +907,195 @@ def test_ac_83_new_errors(client, store, new_user, new_agent, new_project,
              title="x", acceptance_criteria="y")
     refused(r, "/ui/tickets/new")
     assert count() == c0
+
+def refused(r, url):
+    assert r.status_code == 303, (r.status_code, r.text[:300])
+    path, _, query = r.headers["location"].partition("?")
+    assert path == url, (path, url)
+    error = urllib.parse.parse_qs(query).get("error")
+    assert error, "no error query in " + r.headers["location"]
+    return error[0]
+
+
+
+
+def make_ten(client, new_agent, new_ticket, vis):
+    """The five tickets and the two runs of the ten posts, made in VIS."""
+    o = new_ticket(vis, title="ten open")
+    b = new_ticket(vis, status="blocked", title="ten blocked")
+    d = new_ticket(vis, status="done", title="ten done")
+    p = new_ticket(vis, title="ten claimed")
+    rp = claim(client, new_agent(), p)
+    t2, r2 = in_review(client, new_agent, new_ticket, vis,
+                       machine_check_command="make test",
+                       title="ten check")
+    return o, b, d, p, rp, r2
+
+
+def posts_for(client, who, s, ten):
+    """The ten posts of 7.4, as (post, rest) pairs, in order."""
+    o, b, d, p, rp, r2 = ten
+    vis = s["projects"]["VIS"]
+    return [
+        (lambda: post(client, who, N + "/comments", body="x", next=N),
+         lambda: rest_error(client, who, "POST",
+                            "/tickets/VIS-001/comments", {"body": "x"})),
+        (lambda: post(client, who,
+                      "/ui/tickets/{}/block".format(o["ref"]),
+                      reason="x", next=N),
+         lambda: rest_error(client, who, "POST",
+                            "/tickets/{}/block".format(o["id"]),
+                            {"reason": "x"})),
+        (lambda: post(client, who,
+                      "/ui/tickets/{}/cancel".format(o["ref"]), next=N),
+         lambda: rest_error(client, who, "POST",
+                            "/tickets/{}/cancel".format(o["id"]), {})),
+        (lambda: post(client, who,
+                      "/ui/tickets/{}/unblock".format(b["ref"]), next=N),
+         lambda: rest_error(client, who, "POST",
+                            "/tickets/{}/unblock".format(b["id"]), {})),
+        (lambda: post(client, who,
+                      "/ui/tickets/{}/reopen".format(d["ref"]), next=N),
+         lambda: rest_error(client, who, "POST",
+                            "/tickets/{}/reopen".format(d["id"]), {})),
+        (lambda: post(client, who, N + "/edit",
+                      title="hacked", acceptance_criteria="x", next=N),
+         lambda: rest_error(client, who, "PATCH", "/tickets/VIS-001",
+                            {"title": "hacked",
+                             "acceptance_criteria": "x"})),
+        (lambda: post(client, who, "/ui/tickets/new", project="VIS",
+                      title="hacked", acceptance_criteria="x"),
+         lambda: rest_error(client, who, "POST",
+                            "/projects/{}/tickets".format(vis["id"]),
+                            {"title": "hacked",
+                             "acceptance_criteria": "x"})),
+        (lambda: post(client, who,
+                      "/ui/runs/{}/release".format(rp["id"]),
+                      reason="x", next=N),
+         lambda: rest_error(client, who,
+                            "POST", "/runs/{}/release".format(rp["id"]),
+                            {"reason": "x"})),
+        (lambda: post(client, who,
+                      "/ui/runs/{}/verdict".format(s["run_b"]),
+                      passed="yes", score="100", next=N),
+         lambda: rest_error(client, who,
+                            "POST", "/runs/{}/verdict".format(s["run_b"]),
+                            {"passed": True, "score": 100})),
+        (lambda: post(client, who,
+                      "/ui/runs/{}/check-result".format(r2["id"]),
+                      exit_code="0", next=N),
+         lambda: rest_error(client, who,
+                            "POST",
+                            "/runs/{}/check-result".format(r2["id"]),
+                            {"exit_code": 0})),
+    ]
+
+
+def test_ac_84_viewer_posts_are_refused(client, store, new_user, new_agent,
+                                        new_project, new_ticket):
+    s = story(client, store, new_user, new_agent, new_project, new_ticket)
+    vis = s["projects"]["VIS"]
+    viewer = s["viewer"]
+    ten = make_ten(client, new_agent, new_ticket, vis)
+    o, b, d, p, rp, r2 = ten
+    refs = ["VIS-001", o["ref"], b["ref"], d["ref"], p["ref"]]
+    before = [ticket_json(client, viewer, ref) for ref in refs]
+    n = seq(client, viewer)
+    r = api(client, viewer, "GET",
+            "/projects/{}/tickets?limit=200".format(vis["id"]))
+    assert r.status_code == 200, r.text[:300]
+    c0 = len(r.json()["items"])
+    pairs = posts_for(client, viewer, s, ten)
+    for i, (do, rest) in enumerate(pairs):
+        e = refused(do(), N)
+        assert e != "No such resource."
+        if i == 0:
+            assert e == rest()
+    for i, ref in enumerate(refs):
+        assert ticket_json(client, viewer, ref) == before[i]
+    assert seq(client, viewer) == n
+    r = api(client, viewer, "GET",
+            "/projects/{}/tickets?limit=200".format(vis["id"]))
+    assert r.status_code == 200, r.text[:300]
+    assert len(r.json()["items"]) == c0
+    r = api(client, viewer, "GET", "/runs/{}".format(rp["id"]))
+    assert r.status_code == 200, r.text[:300]
+    assert r.json()["state"] == "running"
+
+
+def test_ac_84_hidden_project_posts_are_404_first(client, store, new_user,
+                                                  new_agent, new_project,
+                                                  new_ticket):
+    s = story(client, store, new_user, new_agent, new_project, new_ticket)
+    vis = s["projects"]["VIS"]
+    outsider, member = s["outsider"], s["member"]
+    ten = make_ten(client, new_agent, new_ticket, vis)
+    o, b, d, p, rp, r2 = ten
+    refs = ["VIS-001", o["ref"], b["ref"], d["ref"], p["ref"]]
+    before = [ticket_json(client, member, ref) for ref in refs]
+    n = seq(client, member)
+    r = api(client, member, "GET",
+            "/projects/{}/tickets?limit=200".format(vis["id"]))
+    assert r.status_code == 200, r.text[:300]
+    c0 = len(r.json()["items"])
+    pairs = posts_for(client, outsider, s, ten)
+    for do, rest in pairs:
+        e = refused(do(), N)
+        assert e == "No such resource."
+    for i, ref in enumerate(refs):
+        assert ticket_json(client, member, ref) == before[i]
+    assert seq(client, member) == n
+    r = api(client, member, "GET",
+            "/projects/{}/tickets?limit=200".format(vis["id"]))
+    assert r.status_code == 200, r.text[:300]
+    assert len(r.json()["items"]) == c0
+    r = api(client, member, "GET", "/runs/{}".format(rp["id"]))
+    assert r.status_code == 200, r.text[:300]
+    assert r.json()["state"] == "running"
+    pairs = posts_for(client, member, s, ten)
+    r = pairs[0][0]()
+    went(r, N)
+    r = pairs[1][0]()
+    went(r, N)
+    assert ticket_json(client, member, o["ref"])["status"] == "blocked"
+
+
+def test_ac_84_no_session_posts_do_nothing(client, store, new_user,
+                                           new_agent, new_project,
+                                           new_ticket):
+    s = story(client, store, new_user, new_agent, new_project, new_ticket)
+    vis = s["projects"]["VIS"]
+    ten = make_ten(client, new_agent, new_ticket, vis)
+    o, b, d, p, rp, r2 = ten
+    member = s["member"]
+    refs = ["VIS-001", o["ref"], b["ref"], d["ref"], p["ref"]]
+    before = [ticket_json(client, member, ref) for ref in refs]
+    n = seq(client, member)
+    r = api(client, member, "GET",
+            "/projects/{}/tickets?limit=200".format(vis["id"]))
+    assert r.status_code == 200, r.text[:300]
+    c0 = len(r.json()["items"])
+    for headers in (None, {"Cookie": "cwk_session=" + s["agent_b"]["token"]}):
+        for do, rest in posts_for(client, None, s, ten):
+            to_login(do())
+    for i, ref in enumerate(refs):
+        assert ticket_json(client, member, ref) == before[i]
+    assert seq(client, member) == n
+    r = api(client, member, "GET",
+            "/projects/{}/tickets?limit=200".format(vis["id"]))
+    assert r.status_code == 200, r.text[:300]
+    assert len(r.json()["items"]) == c0
+    r = api(client, member, "GET", "/runs/{}".format(rp["id"]))
+    assert r.status_code == 200, r.text[:300]
+    assert r.json()["state"] == "running"
+
+
+def test_ac_84_form_routes_are_post_only(client, store, new_user, new_agent,
+                                         new_project, new_ticket):
+    s = story(client, store, new_user, new_agent, new_project, new_ticket)
+    member = s["member"]
+    for url in (N + "/block", N + "/comments",
+                "/ui/runs/{}/verdict".format(s["run_b"])):
+        r = client.get(url, headers=ui(member), follow_redirects=False)
+        assert r.status_code == 404, (url, r.status_code, r.text[:300])
+        assert r.json()["error"]["code"] == "not_found", r.text[:300]

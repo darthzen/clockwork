@@ -474,3 +474,26 @@ def test_ac_84_no_form_works_a_ticket(client, store, new_user, new_agent,
             for word in ("claim", "complete", "fail", "heartbeat", "usage"):
                 assert word not in action, (status, action)
         assert "hx-post" not in p
+
+
+def seq(client, user):
+    r = api(client, user, "GET", "/events?after=latest")
+    assert r.status_code == 200, r.text[:300]
+    return r.json()["next_after"]
+
+
+def in_review(client, new_agent, new_ticket, project, **columns):
+    t = new_ticket(project, requires_verdict=True, **columns)
+    agent = new_agent()
+    run = claim(client, agent, t)
+    complete(client, agent, run)
+    return t, run
+
+
+def rest_error(client, who, method, path, body=None):
+    r = api(client, who, method, path, body)
+    assert r.status_code >= 400, (r.status_code, r.text[:300])
+    return r.json()["error"]["message"]
+
+
+N = "/ui/tickets/VIS-001"

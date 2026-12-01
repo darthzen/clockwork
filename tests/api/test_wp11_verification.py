@@ -1304,3 +1304,103 @@ def test_ac_67_f_other_runs(client, store, new_user, new_project):
     r = verify(client, A, run_id2)
     assert r.status_code == 200, r.text
     assert r.json()["verification_state"] == "not_applicable"
+
+CLOUD_USAGE_68 = {"model_used": "vendor/model-x",
+                  "tokens": {"input": 12500, "output": 3200,
+                             "cache_read": 8000},
+                  "cost_reported_usd": 0.01145}
+
+
+def test_ac_68_a_local_endpoint(client, store, new_user, new_project):
+    at(0)
+    A = new_user(role="admin")
+    M = new_user(role="member")
+    proj = new_project(key="PRJ", grants={M["id"]: "member"})
+    w = api_agent(client, A)
+    t = api_ticket(client, M, proj)
+    r = claim(client, w, t)
+    assert r.status_code == 201, r.text
+    run_id = r.json()["run"]["id"]
+    got = get_run(client, M["headers"], run_id)
+    assert got["verification_state"] == "not_applicable"
+    r = run_action(client, w, run_id, "release", {"usage": LOCAL_USAGE})
+    assert r.status_code == 200, r.text
+    got = get_run(client, M["headers"], run_id)
+    assert got["verification_state"] == "not_applicable"
+    assert got["cost_usd"] == pytest.approx(0.00875, abs=1e-8)
+    R = Recorder(fake({}))
+    assert step(store, R) is False
+    assert R.calls == []
+    assert cost_events(client, M["headers"], t) == []
+    assert got["generations"] == []
+
+
+def test_ac_68_b_cloud_without_provider_api(client, store, new_user,
+                                            new_project):
+    at(0)
+    A = new_user(role="admin")
+    M = new_user(role="member")
+    proj = new_project(key="PRJ", grants={M["id"]: "member"})
+    w = plain_cloud_worker(client, A)
+    t = api_ticket(client, M, proj)
+    r = claim(client, w, t)
+    assert r.status_code == 201, r.text
+    run_id = r.json()["run"]["id"]
+    r = run_action(client, w, run_id, "release",
+                   {"usage": CLOUD_USAGE_68})
+    assert r.status_code == 200, r.text
+    got = get_run(client, M["headers"], run_id)
+    assert got["verification_state"] == "not_applicable"
+    assert got["cost_usd"] == pytest.approx(0.01145, abs=1e-8)
+    assert got["cost_verified_usd"] is None
+    R = Recorder(fake({}))
+    assert step(store, R) is False
+    assert R.calls == []
+    assert cost_events(client, M["headers"], t) == []
+
+
+def test_ac_68_c_beside_an_openrouter_run(client, store, new_user,
+                                          new_project):
+    at(0)
+    A = new_user(role="admin")
+    M = new_user(role="member")
+    proj = new_project(key="PRJ", grants={M["id"]: "member"})
+    lw = api_agent(client, A)
+    t = api_ticket(client, M, proj)
+    r = claim(client, lw, t)
+    assert r.status_code == 201, r.text
+    local_run_id = r.json()["run"]["id"]
+    r = run_action(client, lw, local_run_id, "release",
+                   {"usage": LOCAL_USAGE})
+    assert r.status_code == 200, r.text
+    t2, run_id, w = finished(client, A, M, proj, usage=U81)
+    E = w["endpoint_id"]
+    R = Recorder(fake(records_83()))
+    at(0)
+    assert drain(store, R) == 4
+    assert R.calls and all(c[0] == E for c in R.calls)
+    got = get_run(client, M["headers"], local_run_id)
+    assert got["verification_state"] == "not_applicable"
+    got = get_run(client, M["headers"], run_id)
+    assert got["verification_state"] == "verified"
+
+
+def test_ac_68_d_verify_does_not_start_it(client, store, new_user,
+                                          new_project):
+    at(0)
+    A = new_user(role="admin")
+    M = new_user(role="member")
+    proj = new_project(key="PRJ", grants={M["id"]: "member"})
+    w = api_agent(client, A)
+    t = api_ticket(client, M, proj)
+    r = claim(client, w, t)
+    assert r.status_code == 201, r.text
+    run_id = r.json()["run"]["id"]
+    r = run_action(client, w, run_id, "release", {"usage": LOCAL_USAGE})
+    assert r.status_code == 200, r.text
+    r = verify(client, A, run_id)
+    assert r.status_code == 200, r.text
+    assert r.json()["verification_state"] == "not_applicable"
+    R = Recorder(fake({}))
+    assert step(store, R) is False
+    assert R.calls == []

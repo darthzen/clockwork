@@ -509,3 +509,129 @@ def test_s137_b_verify_thread_verifies_the_83_run(client, store, new_user, new_p
         assert gen["state"] == "verified"
     ev = [e for e in events_of(client, A["headers"], t) if e["kind"] == "cost_verified"]
     assert len(ev) == 1
+
+
+# --- group B: the lifespan starts (and stops) the jobs -----------------------
+
+
+def test_ac_87_e_jobs_disabled_no_job_thread(store, new_user, new_project, monkeypatch):
+    from clockwork.jobs import start_jobs
+    from clockwork import runtime
+    from clockwork.main import create_app
+
+    lifespan_env(monkeypatch, "false")
+    calls = spy_start_jobs(monkeypatch)
+    try:
+        with TestClient(create_app()) as c:
+            assert c.get("/healthz").status_code == 200
+            assert c.get("/readyz").status_code == 200
+    finally:
+        runtime.configure(None, None, None)
+        clock.set_for_tests(None)
+    assert calls == []
+
+
+def test_ac_87_f_jobs_enabled_starts_and_stops(store, new_user, new_project, monkeypatch):
+    from clockwork.jobs import start_jobs
+    from clockwork import runtime
+    from clockwork.main import create_app
+
+    lifespan_env(monkeypatch, "true")
+    calls = spy_start_jobs(monkeypatch)
+    try:
+        with TestClient(create_app()) as c:
+            assert wait_until(lambda: len(calls) == 1)
+            k = calls[0]
+            assert k["store"] is runtime.get_store()
+            assert k["provider"] is runtime.get_provider()
+            assert k["settings"] is runtime.get_settings()
+            assert k["settings"].jobs_enabled is True
+            assert isinstance(k["stop"], threading.Event)
+            assert not k["stop"].is_set()
+            assert isinstance(k["threads"], list) and len(k["threads"]) == 2
+            for thread in k["threads"]:
+                assert isinstance(thread, threading.Thread)
+                assert thread.daemon is True
+                assert thread.is_alive()
+            assert c.get("/healthz").status_code == 200
+    finally:
+        runtime.configure(None, None, None)
+        clock.set_for_tests(None)
+    assert calls[0]["stop"].is_set()
+    assert not any(t.is_alive() for t in calls[0]["threads"])
+    assert len(calls) == 1
+
+
+def test_ac_87_g_enabled_is_the_default(store, new_user, new_project, monkeypatch):
+    from clockwork.jobs import start_jobs
+    from clockwork import runtime
+    from clockwork.main import create_app
+
+    lifespan_env(monkeypatch, None)
+    calls = spy_start_jobs(monkeypatch)
+    try:
+        with TestClient(create_app()) as c:
+            assert wait_until(lambda: len(calls) == 1)
+    finally:
+        runtime.configure(None, None, None)
+        clock.set_for_tests(None)
+    assert len(calls) == 1
+
+
+def test_ac_87_h_lifespan_abandons_a_stale_run(store, new_user, new_project, monkeypatch):
+    from clockwork.jobs import start_jobs
+    from clockwork import runtime
+    from clockwork.main import create_app
+
+    lifespan_env(monkeypatch, "true")
+    try:
+        with TestClient(create_app()) as c:
+            at(0)
+            A = new_user(role="admin")
+            M = new_user(role="member")
+            P = new_project(grants={M["id"]: "member"})
+            t, run, w = hold(c, A, M, P)
+            run_id = run["id"]
+            at(121)
+            assert wait_until(
+                lambda: get_run(c, A["headers"], run_id)["state"] == "abandoned",
+                timeout=5)
+            r = get_run(c, A["headers"], run_id)
+            assert r["finished_at"] == ts(T + timedelta(seconds=121))
+            tk = get_ticket(c, A["headers"], t)
+            assert tk["status"] == "open"
+            assert tk["timeout_count"] == 1
+            ev = [e for e in events_of(c, A["headers"], t)
+                  if e["kind"] == "run_abandoned"]
+            assert len(ev) == 1
+            assert ev[0]["created_by"] == "system"
+    finally:
+        runtime.configure(None, None, None)
+        clock.set_for_tests(None)
+
+
+def test_s138_a_jobs_stop_before_the_store_closes(store, new_user, new_project, monkeypatch):
+    from clockwork.jobs import start_jobs
+    from clockwork import runtime
+    from clockwork.main import create_app
+
+    lifespan_env(monkeypatch, "true")
+    calls = spy_start_jobs(monkeypatch)
+    seen = []
+    try:
+        with TestClient(create_app()) as c:
+            assert wait_until(lambda: len(calls) == 1)
+            k = calls[0]
+            s = runtime.get_store()
+            real_close = s.close
+
+            def close():
+                seen.append((k["stop"].is_set(),
+                             [t.is_alive() for t in k["threads"]]))
+                return real_close()
+
+            s.close = close
+    finally:
+        runtime.configure(None, None, None)
+        clock.set_for_tests(None)
+    assert seen == [(True, [False, False])]

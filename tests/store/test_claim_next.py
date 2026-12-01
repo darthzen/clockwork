@@ -36,12 +36,12 @@ def test_contract_07a_priority_then_oldest(store):
                          if p == "urgent"), key=lambda t: t["id"])
         expected = [urgent[0]["id"], urgent[1]["id"],
                     tickets[3]["id"], tickets[2]["id"], tickets[0]["id"]]
-        for expected_id in expected:
-            with store.transaction("system") as tx2:
-                row = tx2.select_next_ticket(agent, None, None, None)
-                assert row["id"] == expected_id
-                tx2.update("tickets", {"id": row["id"]}, {"status": "blocked"})
-        with store.transaction("system") as tx3:
+    for expected_id in expected:
+        with store.transaction("system") as tx2:
+            row = tx2.select_next_ticket(agent, None, None, None)
+            assert row["id"] == expected_id
+            tx2.update("tickets", {"id": row["id"]}, {"status": "blocked"})
+    with store.transaction("system") as tx3:
             assert tx3.select_next_ticket(agent, None, None, None) is None
 
 
@@ -60,6 +60,7 @@ def test_contract_07b_min_tier(store):
         row = tx.select_next_ticket(equal, None, None, None)
         assert row["id"] == ticket["id"]
         tx.update("tickets", {"id": row["id"]}, {"status": "blocked"})
+        tx.update("tickets", {"id": row["id"]}, {"status": "open"})
     with store.transaction("system") as tx:
         row = tx.select_next_ticket(high, None, None, None)
         assert row["id"] == ticket["id"]
@@ -77,11 +78,14 @@ def test_contract_07c_assignee(store):
                   {"assignee_agent_id": b["id"]})
         unassigned = make_ticket(tx, project, number=2)
     with store.transaction("system") as tx:
-        assert tx.select_next_ticket(a, None, None, None)["id"] == unassigned["id"]
+        row = tx.select_next_ticket(a, None, None, None)
+        assert row["id"] == unassigned["id"]
+        tx.update("tickets", {"id": row["id"]}, {"status": "blocked"})
     with store.transaction("system") as tx:
         row = tx.select_next_ticket(b, None, None, None)
         assert row["id"] == assigned["id"]
         tx.update("tickets", {"id": row["id"]}, {"status": "blocked"})
+        tx.update("tickets", {"id": row["id"]}, {"status": "open"})
     with store.transaction("system") as tx:
         assert tx.select_next_ticket(a, None, None, None) is None
 

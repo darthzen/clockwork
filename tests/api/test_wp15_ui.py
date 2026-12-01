@@ -1237,3 +1237,123 @@ def admin_scene(client, store, new_user, new_agent, new_project, new_ticket):
     return {"owner": owner, "admin": admin, "member": member,
             "viewer": viewer, "projects": {"VIS": vis, "OTH": oth, "HID": hid},
             "agent": agent, "agent2": agent2}
+
+
+def ac85_scene(client, store, new_user):
+    clock.set_for_tests(T0_96)
+    member = new_user(role="member")
+    seed_96(store)
+    hid = seed_other(store, "HID")
+    hide(store, hid["project"], member)
+    return member, hid
+
+
+def test_ac_85_models_and_totals(client, store, new_user):
+    member, hid = ac85_scene(client, store, new_user)
+    t = page(client, member, "/ui/costs", group_by="model", **RANGE)
+    assert t.count('<tr class="group"') == 2
+    first = t.find("vendor/model-x")
+    second = t.find("qwen3.8-27b")
+    assert 0 <= first < second, (first, second)
+    row_x = row_of(t, "group", "vendor/model-x")
+    row_q = row_of(t, "group", "qwen3.8-27b")
+    assert "$0.1000" in row_x
+    assert "width: 100.0%" in row_x
+    assert re.search(r"width: 21\.[78]%", row_q), row_q[:400]
+    totals = t[t.find('<tr id="totals"'):]
+    assert ">10<" in totals
+    assert re.search(r"\$0\.121[78]", totals), totals[:400]
+    header = t[:t.find('<tr class="group"')]
+    for key in METRIC_KEYS:
+        assert key in header, key
+    r = client.get("/api/v1/reports/cost", headers=member["headers"],
+                   params={"group_by": "model", **RANGE})
+    assert r.status_code == 200, r.text[:300]
+    for row in r.json()["rows"]:
+        model = row["group"]["model"]
+        assert ">{}<".format(row["metrics"]["runs"]) in t, model
+    assert ">5<" in row_x
+    assert "$0.1000" in row_x
+    assert ">7<" not in row_x
+    assert "$2.1000" not in row_x
+
+
+def test_ac_85_seven_presets(client, store, new_user):
+    member, hid = ac85_scene(client, store, new_user)
+    t = page(client, member, "/ui/costs", group_by="model", **RANGE)
+    entries = re.findall(r'<a class="preset" href="([^"]+)">([^<]+)</a>', t)
+    assert len(entries) == 7, entries
+    questions = [
+        "Which model gives the best result for the money?",
+        "Which parameter settings pay off?",
+        "Which agent burns the most per accepted result?",
+        "Where does each project's money go?",
+        "Which kinds of work are expensive?",
+        "Local or cloud for the same kind of work?",
+        "How is it trending?",
+    ]
+    group_bys = ["model", "model,parameters", "agent", "project,agent",
+                 "ticket_type,model", "endpoint_kind,ticket_type", "day,model"]
+    for i, (href, text) in enumerate(entries):
+        assert html.unescape(text) == questions[i], (i, text)
+        query = urllib.parse.parse_qs(urllib.parse.urlsplit(html.unescape(href)).query)
+        assert query["group_by"] == [group_bys[i]], (i, href)
+        r = client.get(href, headers=ui(member), follow_redirects=False)
+        assert r.status_code == 200, (i, r.status_code, r.text[:300])
+
+
+def test_ac_85_default_range_filters_and_labels(client, store, new_user):
+    member, hid = ac85_scene(client, store, new_user)
+    t = page(client, member, "/ui/costs")
+    assert t.count('<tr class="group"') == 2
+    totals = t[t.find('<tr id="totals"'):]
+    assert ">10<" in totals
+    t = page(client, member, "/ui/costs", group_by="model", type="bug", **RANGE)
+    totals = t[t.find('<tr id="totals"'):]
+    assert ">4<" in totals
+    t = page(client, member, "/ui/costs", group_by="model",
+             project_id="PRJ", **RANGE)
+    totals = t[t.find('<tr id="totals"'):]
+    assert ">10<" in totals
+    t = page(client, member, "/ui/costs",
+             params=[("group_by", "ticket_type"), ("group_by", "model"),
+                     ("from", RANGE["from"]), ("to", RANGE["to"])])
+    assert t.count('<tr class="group"') == 4
+    t = page(client, member, "/ui/costs", group_by="agent", **RANGE)
+    assert "agent-x" in t
+    assert "agent-q" in t
+    assert 'value="bug"' in t
+
+
+def test_ac_85_bad_report_request(client, store, new_user):
+    member, hid = ac85_scene(client, store, new_user)
+    cases = [
+        {"group_by": "model", "from": "2026-11-30T00:00:00Z",
+         "to": "2026-11-28T00:00:00Z"},
+        {"group_by": ["model", "agent", "project", "tier"], **RANGE},
+        {"group_by": "bogus", **RANGE},
+        {"group_by": ["model", "model"], **RANGE},
+    ]
+    for params in cases:
+        r = client.get("/ui/costs", headers=ui(member), params=params,
+                       follow_redirects=False)
+        assert r.status_code == 200, (params, r.status_code, r.text[:300])
+        assert 'id="error-banner"' in r.text, params
+        assert '<tr class="group"' not in r.text, params
+        assert len(re.findall(r'<a class="preset"', r.text)) == 7, params
+
+
+def test_ac_85_empty_and_hidden(client, store, new_user):
+    clock.set_for_tests(T0_96)
+    seed_96(store)
+    hid = seed_other(store, "HID")
+    nobody = new_user(role="none")
+    t = page(client, nobody, "/ui/costs")
+    assert '<tr class="group"' not in t
+    totals = t[t.find('<tr id="totals"'):]
+    assert ">0<" in totals
+    assert "model-x" not in t
+    owner = new_user(role="owner")
+    t = page(client, owner, "/ui/costs", group_by="model", **RANGE)
+    totals = t[t.find('<tr id="totals"'):]
+    assert ">12<" in totals

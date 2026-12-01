@@ -100,9 +100,14 @@ def test_contract_12_d_order(store):
         tx.add_generations(run["id"], ["g-d3", "g-d4"])
         all_rows = gens_of(tx, run)
         for g in all_rows:
-            if g["provider_generation_id"] != "g-d3":
+            if g["provider_generation_id"] not in ("g-d3", "g-d4"):
                 tx.update("run_generations", {"id": g["id"]},
                           {"next_attempt_at": T + timedelta(seconds=1)})
+        rows = gens_of(tx, run)
+        d3 = [g for g in rows if g["provider_generation_id"] == "g-d3"][0]
+        d4 = [g for g in rows if g["provider_generation_id"] == "g-d4"][0]
+        assert d3["next_attempt_at"] == d4["next_attempt_at"] == T
+        assert d3["id"] < d4["id"]
     third = lease_at(store, T)
     assert third["provider_generation_id"] == "g-d3"
 

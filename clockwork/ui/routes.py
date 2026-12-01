@@ -427,6 +427,7 @@ def ticket_new_form(request: Request, project: str = Query("")):
         return _to_login()
     return _render(request, principal, "ticket_form.html",
                    action="/ui/tickets/new", form={},
+                   priorities=list(PRIORITIES),
                    project_key=project,
                    projects=project_service.list_projects(
                        runtime.get_store(), principal, None, 200,
@@ -507,6 +508,9 @@ def ticket_edit_form(request: Request, ref: str):
         return _to_login()
     store = runtime.get_store()
     ticket = ticket_service.get_ticket(store, principal, ref)
+    role = project_service.my_role(store, principal, ticket["project_key"])
+    if RANK[role] < RANK["member"]:
+        raise ApiError("forbidden", "This needs the role member in the project.")
     form = {"title": ticket["title"],
             "acceptance_criteria": ticket["acceptance_criteria"],
             "description": ticket["description"],
@@ -529,6 +533,7 @@ def ticket_edit_form(request: Request, ref: str):
             "metadata": json.dumps(ticket["metadata"])}
     return _render(request, principal, "ticket_form.html",
                    action="/ui/tickets/{}/edit".format(ref), form=form,
+                   priorities=list(PRIORITIES),
                    project_key=ticket["project_key"],
                    projects=project_service.list_projects(
                        store, principal, None, 200, None)["items"],
@@ -968,7 +973,8 @@ def endpoint_detail_page(request: Request, name: str):
     endpoint = agent_service.get_endpoint(runtime.get_store(), principal, name)
     prices = agent_service.list_prices(runtime.get_store(), principal, name)["items"]
     return _render(request, principal, "endpoint_detail.html", e=endpoint,
-                   prices=prices)
+                   prices=prices,
+                   is_admin=principal.row["role"] in ("admin", "owner"))
 
 
 @router.post("/endpoints/{name}/edit")

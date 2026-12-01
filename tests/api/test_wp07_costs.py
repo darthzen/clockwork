@@ -312,3 +312,156 @@ def test_ac_33_price_look_up_uses_model_used(store):
     assert returned["cost_computed_usd"] == pytest.approx(0.01145, abs=1e-8)
     assert row["cost_computed_usd"] == pytest.approx(0.01145, abs=1e-8)
     assert row["model_used"] == "vendor/model-x"
+
+
+def test_ac_34_usage_object_8_1(store):
+    clock.set_for_tests(T)
+    seeded = seed(store, price=PRICE_83)
+    usage = json.loads(USAGE_81)
+    returned = call_usage(store, seeded, usage)
+    row = run_row(store, seeded)
+    for value in (returned, row):
+        assert value["model_requested"] == "openrouter/auto"
+        assert value["model_used_reported"] == "vendor/model-x"
+        assert value["parameters"] == {"temperature": 0.8, "top_k": 40, "min_p": 0.05}
+        assert value["parameters_hash"] == PARAM_HASH_81
+        assert value["tokens_input"] == 12500
+        assert value["tokens_output"] == 3200
+        assert value["tokens_cache_read"] == 8000
+        assert value["latency_ms"] == 184000
+        assert value["inference_time_s"] is None
+        assert value["rounds"] == 4
+        assert value["cost_reported_usd"] == pytest.approx(0.01145, abs=1e-8)
+        assert value["cost_computed_usd"] == pytest.approx(0.01145, abs=1e-8)
+        assert value["cost_usd"] == pytest.approx(0.01145, abs=1e-8)
+        assert value["model_used"] == "vendor/model-x"
+        assert value["state"] == "running"
+    rows = gens(store, seeded)
+    assert [g["provider_generation_id"] for g in rows] == [
+        "gen-aaa", "gen-bbb", "gen-ccc", "gen-ddd"]
+    for g in rows:
+        assert g["state"] == "pending"
+        assert g["attempts"] == 0
+        assert g["next_attempt_at"] == T
+        assert g["model"] is None
+        assert g["created_by"] == "system"
+    assert events(store, seeded) == []
+
+
+def test_ac_34_present_replaces_absent_stays(store):
+    clock.set_for_tests(T)
+    seeded = seed(store, price=PRICE_83)
+    call_usage(store, seeded, json.loads(USAGE_81))
+    before = run_row(store, seeded)
+    returned = call_usage(store, seeded, {"tokens": {"output": 4000}, "rounds": 5})
+    row = run_row(store, seeded)
+    # totals, not increments; only the present members change.
+    assert returned["tokens_output"] == 4000
+    assert row["tokens_output"] == 4000
+    assert returned["rounds"] == 5
+    assert row["rounds"] == 5
+    assert row["tokens_input"] == 12500
+    assert row["tokens_cache_read"] == 8000
+    for column in ("model_requested", "model_used_reported", "parameters",
+                   "parameters_hash", "latency_ms", "cost_reported_usd"):
+        assert row[column] == before[column]
+    # rule 4: the cost columns are recomputed on the new tokens.
+    assert returned["cost_computed_usd"] == pytest.approx(0.01265, abs=1e-8)
+    assert row["cost_computed_usd"] == pytest.approx(0.01265, abs=1e-8)
+    assert len(gens(store, seeded)) == 4
+
+
+def test_ac_34_empty_and_none_members_change_nothing(store):
+    clock.set_for_tests(T)
+    seeded = seed(store, price=PRICE_83)
+    call_usage(store, seeded, json.loads(USAGE_81))
+    before = run_row(store, seeded)
+    call_usage(store, seeded, {})
+    row = run_row(store, seeded)
+    for column in before:
+        assert row[column] == before[column]
+    # a member whose value is None counts as absent.
+    call_usage(store, seeded, {
+        "rounds": None, "cost_reported_usd": None, "model_used": None,
+        "parameters": None, "tokens": {"input": None}, "generation_ids": None,
+    })
+    row = run_row(store, seeded)
+    for column in before:
+        assert row[column] == before[column]
+    assert len(gens(store, seeded)) == 4
+
+
+def test_ac_34_generation_ids_accumulate(store):
+    clock.set_for_tests(T)
+    seeded = seed(store, price=PRICE_83)
+    call_usage(store, seeded, {"generation_ids": ["gen-aaa", "gen-bbb"]})
+    rows = gens(store, seeded)
+    assert len(rows) == 2
+    with store.transaction("system") as tx:
+        aaa = [g for g in rows if g["provider_generation_id"] == "gen-aaa"][0]
+        tx.update("run_generations", {"id": aaa["id"]}, {"state": "verified"})
+    before = [g["id"] for g in rows]
+    call_usage(store, seeded, {"generation_ids": ["gen-bbb", "gen-ccc", "gen-ccc"]})
+    rows = gens(store, seeded)
+    # bbb and the duplicated ccc are ignored; only ccc is new.
+    assert len(rows) == 3
+    aaa = [g for g in rows if g["provider_generation_id"] == "gen-aaa"][0]
+    assert aaa["state"] == "verified"
+    assert [g["id"] for g in rows[:2]] == before
+    call_usage(store, seeded, {"rounds": 1})
+    assert len(gens(store, seeded)) == 3
+
+
+def test_ac_34_add_generations_counts_new_ids(store):
+    seeded = seed(store, price=PRICE_83)
+    with store.transaction("system") as tx:
+        run = tx.get("runs", {"id": seeded["run"]["id"]}, for_update=True)
+        assert tx.add_generations(run["id"], ["gen-aaa", "gen-bbb"]) == 2
+        assert tx.add_generations(run["id"], ["gen-bbb", "gen-ccc"]) == 1
+        assert tx.add_generations(run["id"], []) == 0
+
+
+def test_ac_34_parameters_hash_follows_parameters(store):
+    clock.set_for_tests(T)
+    seeded = seed(store, price=PRICE_83)
+    row = run_row(store, seeded)
+    assert row["parameters_hash"] == "abc123"
+    # a usage without parameters leaves the hash alone.
+    call_usage(store, seeded, {"tokens": {"input": 12500, "output": 3200}})
+    row = run_row(store, seeded)
+    assert row["parameters_hash"] == "abc123"
+    # changed parameters: normalized, nulls dropped, ints stay ints.
+    returned = call_usage(store, seeded, {
+        "parameters": {"top_k": 40.0, "min_p": 0.05, "temperature": 0.8,
+                       "top_p": None}})
+    row = run_row(store, seeded)
+    assert returned["parameters_hash"] == PARAM_HASH_81
+    assert row["parameters_hash"] == PARAM_HASH_81
+    assert "top_p" not in row["parameters"]
+    assert type(row["parameters"]["top_k"]) is int
+    assert row["parameters"] == {"temperature": 0.8, "top_k": 40, "min_p": 0.05}
+    # the hash follows the stored parameters, not other fields.
+    returned = call_usage(store, seeded, {"parameters": {}})
+    row = run_row(store, seeded)
+    assert returned["parameters_hash"] == PARAM_HASH_EMPTY
+    assert row["parameters"] == {}
+    returned = call_usage(store, seeded, {"rounds": 1})
+    row = run_row(store, seeded)
+    assert returned["parameters_hash"] == PARAM_HASH_EMPTY
+    assert row["parameters_hash"] == PARAM_HASH_EMPTY
+
+
+def test_ac_34_local_run_costs(store):
+    clock.set_for_tests(T)
+    seeded = seed(store, kind="local", provider_api="none",
+                  per_gpu_hour_usd=0.35)
+    returned = call_usage(store, seeded, {
+        "tokens": {"input": 12500, "output": 3200}, "inference_time_s": 90})
+    row = run_row(store, seeded)
+    for value in (returned, row):
+        assert value["cost_computed_usd"] == pytest.approx(0.00875, abs=1e-8)
+        assert value["throughput_tps"] == pytest.approx(174.4444, abs=1e-8)
+        assert value["shadow_cost_per_mtok"] == pytest.approx(0.55732484, abs=1e-8)
+        assert value["cost_usd"] == pytest.approx(0.00875, abs=1e-8)
+        assert value["cost_reported_usd"] is None
+        assert value["verification_state"] == "not_applicable"

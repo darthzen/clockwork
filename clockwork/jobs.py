@@ -1,3 +1,5 @@
+import logging
+import threading
 from datetime import timedelta
 
 from clockwork.provider import ProviderError
@@ -82,3 +84,26 @@ def verify_once(store, provider) -> bool:
                       {"state": "failed", "error": message})
         rollup_verification(tx, ticket, run)
     return True
+
+
+def start_jobs(store, provider, settings, stop: threading.Event) -> list[threading.Thread]:
+    def loop(work, interval):
+        while not stop.wait(interval):
+            try:
+                work()
+            except Exception:
+                logging.getLogger("clockwork.jobs").exception("job pass failed")
+
+    def verify_pass():
+        while verify_once(store, provider):
+            pass
+
+    threads = [
+        threading.Thread(target=loop, daemon=True,
+                         args=(lambda: sweep_once(store, settings), settings.sweep_interval_seconds)),
+        threading.Thread(target=loop, daemon=True,
+                         args=(verify_pass, settings.verify_interval_seconds)),
+    ]
+    for thread in threads:
+        thread.start()
+    return threads

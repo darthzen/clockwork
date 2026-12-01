@@ -309,8 +309,11 @@ ROOT = Path(__file__).resolve().parents[2]
 
 def job_settings(**over):
     from clockwork.config import Settings
-    return Settings(database_url="unused", sweep_interval_seconds=0.05,
-                    verify_interval_seconds=0.05, **over)
+    kw = {"database_url": "unused",
+          "sweep_interval_seconds": 0.05,
+          "verify_interval_seconds": 0.05}
+    kw.update(over)
+    return Settings(**kw)
 
 
 def wait_until(check, timeout=10):
@@ -470,9 +473,11 @@ def test_s137_a_failed_pass_is_logged_and_the_next_pass_runs(client, store, new_
     from clockwork.jobs import start_jobs
     at(0)
     second = threading.Event()
+    failed_once = threading.Event()
 
     def fake_sweep(s, st):
-        if not second.is_set():
+        if not failed_once.is_set():
+            failed_once.set()
             raise RuntimeError("boom")
         second.set()
 

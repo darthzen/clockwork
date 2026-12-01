@@ -1,0 +1,28 @@
+{% extends "base.html" %}
+{% block body %}
+<h1>Agents</h1>
+<table id="agents">
+  <tr>
+    <th>name</th>
+    <th>role</th>
+    <th>tier</th>
+    <th>endpoint</th>
+    <th>model</th>
+    <th>active</th>
+    <th>30-day cost</th>
+    <th>30-day pass rate</th>
+  </tr>
+  {% for a in agents %}
+  <tr class="agent">
+    <td><a href="/ui/agents/{{ a.name }}">{{ a.name }}</a></td>
+    <td>{{ a.role }}</td>
+    <td>{{ a.tier }}</td>
+    <td>{{ a.endpoint_name }}</td>
+    <td>{{ a.model }}</td>
+    <td>{{ "yes" if a.is_active else "no" }}</td>
+    <td>{{ a.cost30 }}</td>
+    <td>{{ a.pass30 }}</td>
+  </tr>
+  {% endfor %}
+</table>
+{% endblock %}

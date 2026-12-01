@@ -839,3 +839,29 @@ def users_edit(request: Request, user_id: str, role: str = Form(""),
         return user_service.patch_user(store, principal, user_id,
                                        body.model_dump(exclude_unset=True))
     return _act(request, _next(next), _next(next), fn)
+
+
+@router.get("/agents")
+def agents_page(request: Request):
+    principal = _session(request)
+    if principal is None:
+        return _to_login()
+    store = runtime.get_store()
+    items = agent_service.list_agents(store, principal, None, None, 200,
+                                      None)["items"]
+    report = report_service.cost_report(store, principal, "agent", None,
+                                        None, None, None, None, None, None)
+    metrics = {row["group"]["agent"]: row["metrics"] for row in report["rows"]}
+    agents = []
+    for a in items:
+        a = dict(a)
+        m = metrics.get(a["id"])
+        if m is None:
+            a["cost30"] = "${:.4f}".format(0)
+            a["pass30"] = "-"
+        else:
+            a["cost30"] = "${:.4f}".format(m["cost_usd"])
+            a["pass30"] = "{:.1%}".format(m["pass_rate"]) \
+                if m["pass_rate"] is not None else "-"
+        agents.append(a)
+    return _render(request, principal, "agents.html", agents=agents)

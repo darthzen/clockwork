@@ -3209,3 +3209,111 @@ def test_ac_58_g_the_verifiers_loop(client, store, new_user, new_project):
     assert get_ticket(client, A["headers"], tickets[0][0])["status"] == "done"
     assert get_ticket(client, A["headers"], tickets[1][0])["status"] == "done"
     assert get_ticket(client, A["headers"], tickets[2][0])["status"] == "open"
+
+
+# --- 4.4 whole-life tests ----------------------------------------------------
+
+
+def test_s44_a_retry_until_it_passes(client, store, new_user, new_project):
+    """4.4: a ticket that fails, is rejected, then passes both signals:
+    done with attempt_count 2."""
+    clock.set_for_tests(FIXED)
+    A = new_user(role="admin")
+    M = new_user(role="member")
+    W2 = api_agent(client, A, tier=2)
+    V = api_agent(client, A, role="verifier")
+    R = api_agent(client, A, role="runner")
+    proj = new_project(key="S44A", grants={M["id"]: "member"})
+    t = policy_ticket(client, M, proj, check=True)
+    # attempt 1: fails by fail
+    r = claim(client, W2, t)
+    assert r.status_code == 201, r.text
+    run1 = r.json()["run"]["id"]
+    r = fail(client, W2, run1)
+    assert r.status_code == 200, r.text
+    assert assert_ticket(r.json()["ticket"])["attempt_count"] == 1
+    # attempt 2: rejected by the check
+    r = claim(client, W2, t)
+    assert r.status_code == 201, r.text
+    run2 = r.json()["run"]["id"]
+    r = complete(client, W2, run2)
+    assert r.status_code == 200, r.text
+    r = check(client, R, run2, exit_code=1)
+    assert r.status_code == 201, r.text
+    assert assert_ticket(r.json()["ticket"])["attempt_count"] == 2
+    # attempt 3: passes both
+    r = claim(client, W2, t)
+    assert r.status_code == 201, r.text
+    run3 = r.json()["run"]["id"]
+    r = complete(client, W2, run3)
+    assert r.status_code == 200, r.text
+    r = check(client, R, run3, exit_code=0)
+    assert r.status_code == 201, r.text
+    r = verdict(client, V, run3, passed=True)
+    assert r.status_code == 201, r.text
+    ticket = assert_ticket(r.json()["ticket"])
+    assert ticket["status"] == "done"
+    assert ticket["attempt_count"] == 2
+    assert ticket["claimant_run_id"] == run3
+    assert ticket["min_tier"] == 2
+    got = get_ticket(client, A["headers"], t)
+    runs = got["runs"]
+    assert [run["id"] for run in runs] == [run1, run2, run3]
+    assert [(run["state"], run["result"]) for run in runs] == [
+        ("failed", None), ("completed", "rejected"), ("completed", "passed")]
+    events = events_of(client, A["headers"], t)
+    assert [e["kind"] for e in events] == [
+        "created", "claimed", "run_failed", "claimed", "run_completed",
+        "check_recorded", "claimed", "run_completed", "check_recorded",
+        "verdict_recorded"]
+
+
+def test_s44_b_reopen_after_a_real_done(client, store, new_user,
+                                        new_project):
+    """4.4: a done ticket can be reopened; the old run is listed but can
+    no longer be judged; the new run takes over."""
+    clock.set_for_tests(FIXED)
+    A = new_user(role="admin")
+    M = new_user(role="member")
+    W = api_agent(client, A)
+    V = api_agent(client, A, role="verifier")
+    proj = new_project(key="S44B", grants={M["id"]: "member"})
+    t = policy_ticket(client, M, proj)
+    r = claim(client, W, t)
+    assert r.status_code == 201, r.text
+    r1 = r.json()["run"]["id"]
+    r = complete(client, W, r1)
+    assert r.status_code == 200, r.text
+    r = verdict(client, V, r1, passed=True)
+    assert r.status_code == 201, r.text
+    assert assert_ticket(r.json()["ticket"])["status"] == "done"
+    # M reopens: open, no claimant, no completed_at
+    r = ticket_action(client, M, t, "reopen")
+    assert r.status_code == 200, r.text
+    ticket = assert_ticket(r.json())
+    assert ticket["status"] == "open"
+    assert ticket["claimant_run_id"] is None
+    assert ticket["completed_at"] is None
+    # r1 is still listed with result passed
+    got = get_ticket(client, A["headers"], t)
+    assert [run["result"] for run in got["runs"]] == ["passed"]
+    # V's verdict on r1 again: not_in_review with the current status
+    r = verdict(client, V, r1, passed=True)
+    body = expect_error(r, 409, "not_in_review")
+    assert body["error"]["details"] == {"status": "open"}
+    # W claims and completes r2: r2 is the only waiting verdict
+    r = claim(client, W, t)
+    assert r.status_code == 201, r.text
+    r2 = r.json()["run"]["id"]
+    assert complete(client, W, r2).status_code == 200
+    assert awaiting(client, A["headers"], "verdict") == {r2}
+    # V's verdict on r1 once more: not_in_review, now in_review
+    r = verdict(client, V, r1, passed=True)
+    body = expect_error(r, 409, "not_in_review")
+    assert body["error"]["details"] == {"status": "in_review"}
+    # V passes r2: done, claimant r2
+    r = verdict(client, V, r2, passed=True)
+    assert r.status_code == 201, r.text
+    ticket = assert_ticket(r.json()["ticket"])
+    assert ticket["status"] == "done"
+    assert ticket["claimant_run_id"] == r2

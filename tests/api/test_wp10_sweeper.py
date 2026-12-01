@@ -634,13 +634,17 @@ def test_ac_60_b_count_decides(client, store, new_user, new_project):
     A = new_user(role="admin")
     M = new_user(role="member")
     P = new_project(key="PRJ", grants={M["id"]: "member"})
-    tx, _, _ = hold(client, A, M, P)
-    ty, _, _ = hold(client, A, M, P)
-    # no endpoint can make a ticket in_progress with a timeout count
-    store_update(store, "tickets", tx["id"], status="open",
-                 claimant_run_id=None, timeout_count=3)
-    store_update(store, "tickets", ty["id"], status="open",
-                 claimant_run_id=None, timeout_count=4)
+    # AC-60(b) says to preset the counts "while open", but a claim puts the
+    # ticket in_progress and the DB holds at most one running run per ticket
+    # (runs_one_running_per_ticket_idx), so the first run must be released
+    # before the second claim: the preset is the same, only the ticket is
+    # open with no running run when it happens.
+    tx, r_x, w_x = hold(client, A, M, P)
+    ty, r_y, w_y = hold(client, A, M, P)
+    run_action(client, w_x, r_x["id"], "release", {})
+    run_action(client, w_y, r_y["id"], "release", {})
+    store_update(store, "tickets", tx["id"], timeout_count=3)
+    store_update(store, "tickets", ty["id"], timeout_count=4)
     t_x, r_x, w_x = hold(client, A, M, P, ticket=tx)
     t_y, r_y, w_y = hold(client, A, M, P, ticket=ty)
     at(121)
@@ -660,10 +664,16 @@ def test_ac_60_c_min_tier_and_attempts_alone(client, store, new_user,
     A = new_user(role="admin")
     M = new_user(role="member")
     P = new_project(key="PRJ", grants={M["id"]: "member"})
-    ticket, _, _ = hold(client, A, M, P, min_tier=3)
-    # no endpoint can make a ticket in_progress with these counts
-    store_update(store, "tickets", ticket["id"], status="open",
-                 claimant_run_id=None, timeout_count=4, attempt_count=3)
+    # AC-60(c) presets the counts "through store_update"; the brief's hold()
+    # makes no ticket, so the ticket is created here (min_tier 3), then its
+    # run released before the preset, since the DB holds at most one running
+    # run per ticket (runs_one_running_per_ticket_idx).
+    ticket = api_ticket(client, M, P, min_tier=3)
+    W3 = api_agent(client, A, tier=3)
+    t, r, w = hold(client, A, M, P, worker=W3, ticket=ticket)
+    run_action(client, w, r["id"], "release", {})
+    store_update(store, "tickets", ticket["id"], timeout_count=4,
+                 attempt_count=3)
     W3 = api_agent(client, A, tier=3)
     t, r, _ = hold(client, A, M, P, worker=W3, ticket=ticket)
     at(121)

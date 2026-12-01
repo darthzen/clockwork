@@ -764,3 +764,151 @@ def test_ac_63_e_two_jobs_at_once(client, store, new_user, new_project):
     got = get_run(client, M["headers"], run_id)
     assert got["verification_state"] == "verified"
     assert got["cost_verified_usd"] == pytest.approx(0.002, abs=1e-8)
+
+
+# --- AC-64: the retry schedule ------------------------------------------------
+
+
+def _ac64_setup(client, store, new_user, new_project):
+    at(0)
+    A = new_user(role="admin")
+    M = new_user(role="member")
+    proj = new_project(key="PRJ", grants={M["id"]: "member"})
+    usage = {"cost_reported_usd": 0.5, "generation_ids": ["gen-x"]}
+    t, run_id, w = finished(client, A, M, proj, usage=usage)
+    return t, run_id, w, M
+
+
+def test_ac_64_a_never_available(client, store, new_user, new_project):
+    t, run_id, w, M = _ac64_setup(client, store, new_user, new_project)
+    R = Recorder(fake({}))
+    at(0)
+    assert step(store, R) is True
+    assert step(store, R) is False
+    got = get_run(client, M["headers"], run_id)
+    g = got["generations"][0]
+    assert g["attempts"] == 1
+    assert g["state"] == "pending"
+    assert g["error"] is None
+    assert g["next_attempt_at"] == ts(T + timedelta(seconds=30))
+    assert got["verification_state"] == "pending"
+    assert cost_events(client, M["headers"], t) == []
+    at(29)
+    assert step(store, R) is False
+    at(30)
+    assert step(store, R) is True
+    got = get_run(client, M["headers"], run_id)
+    assert got["generations"][0]["attempts"] == 2
+    assert got["generations"][0]["state"] == "pending"
+    assert got["generations"][0]["error"] is None
+    assert got["generations"][0]["next_attempt_at"] == ts(T + timedelta(seconds=90))
+    assert got["verification_state"] == "pending"
+    assert cost_events(client, M["headers"], t) == []
+    at(89)
+    assert step(store, R) is False
+    at(90)
+    assert step(store, R) is True
+    got = get_run(client, M["headers"], run_id)
+    assert got["generations"][0]["attempts"] == 3
+    assert got["generations"][0]["state"] == "pending"
+    assert got["generations"][0]["error"] is None
+    assert got["generations"][0]["next_attempt_at"] == ts(T + timedelta(seconds=210))
+    assert got["verification_state"] == "pending"
+    assert cost_events(client, M["headers"], t) == []
+    at(209)
+    assert step(store, R) is False
+    at(210)
+    assert step(store, R) is True
+    got = get_run(client, M["headers"], run_id)
+    assert got["generations"][0]["attempts"] == 4
+    assert got["generations"][0]["state"] == "pending"
+    assert got["generations"][0]["error"] is None
+    assert got["generations"][0]["next_attempt_at"] == ts(T + timedelta(seconds=510))
+    assert got["verification_state"] == "pending"
+    assert cost_events(client, M["headers"], t) == []
+    at(509)
+    assert step(store, R) is False
+    at(510)
+    assert step(store, R) is True
+    got = get_run(client, M["headers"], run_id)
+    g = got["generations"][0]
+    assert g["attempts"] == 5
+    assert g["state"] == "failed"
+    assert g["error"] == "provider record not found"
+    assert got["verification_state"] == "failed"
+    assert got["verification_error"] == "1 of 1 generation records unavailable"
+    assert got["cost_verified_usd"] is None
+    assert got["verified_at"] is None
+    assert got["cost_reported_usd"] == pytest.approx(0.5, abs=1e-8)
+    assert got["cost_usd"] == pytest.approx(0.5, abs=1e-8)
+    assert got["mismatch"] is False
+    cv = cost_events(client, M["headers"], t)
+    assert len(cv) == 1
+    assert cv[0]["detail"] == {"verification_state": "failed",
+                               "mismatch": False, "mismatch_reasons": []}
+    assert len(R.calls) == 5
+    at(100000)
+    assert step(store, R) is False
+    assert len(R.calls) == 5
+
+
+def test_ac_64_b_a_temporary_error_the_provider_names(client, store, new_user,
+                                                      new_project):
+    t, run_id, w, M = _ac64_setup(client, store, new_user, new_project)
+    R = Recorder(fake({"gen-x": perr("500", True)}))
+    for second in (0, 30, 90, 210, 510):
+        at(second)
+        assert step(store, R) is True
+    got = get_run(client, M["headers"], run_id)
+    g = got["generations"][0]
+    assert g["state"] == "failed"
+    assert g["error"] == "provider record not found"
+
+
+def test_ac_64_c_the_record_turns_up(client, store, new_user, new_project):
+    t, run_id, w, M = _ac64_setup(client, store, new_user, new_project)
+    R1 = Recorder(fake({}))
+    at(0)
+    assert step(store, R1) is True
+    at(30)
+    assert step(store, R1) is True
+    at(90)
+    R2 = Recorder(fake({"gen-x": rec(0.5)}))
+    assert step(store, R2) is True
+    got = get_run(client, M["headers"], run_id)
+    g = got["generations"][0]
+    assert g["state"] == "verified"
+    assert g["attempts"] == 3
+    assert g["error"] is None
+    assert got["verification_state"] == "verified"
+    assert got["cost_verified_usd"] == pytest.approx(0.5, abs=1e-8)
+    assert got["mismatch"] is False
+
+
+def test_ac_64_d_one_of_two(client, store, new_user, new_project):
+    at(0)
+    A = new_user(role="admin")
+    M = new_user(role="member")
+    proj = new_project(key="PRJ", grants={M["id"]: "member"})
+    usage = {"cost_reported_usd": 0.5,
+             "generation_ids": ["gen-a", "gen-x"]}
+    t, run_id, w = finished(client, A, M, proj, usage=usage)
+    R = Recorder(fake({"gen-a": rec(0.2)}))
+    at(0)
+    assert drain(store, R) == 2
+    got = get_run(client, M["headers"], run_id)
+    by_id = {g["provider_generation_id"]: g for g in got["generations"]}
+    assert by_id["gen-a"]["state"] == "verified"
+    assert by_id["gen-x"]["state"] == "pending"
+    assert got["verification_state"] == "pending"
+    for second in (30, 90, 210, 510):
+        at(second)
+        assert step(store, R) is True
+    got = get_run(client, M["headers"], run_id)
+    assert got["verification_state"] == "failed"
+    assert got["verification_error"] == \
+        "1 of 2 generation records unavailable"
+    assert got["cost_verified_usd"] is None
+    by_id = {g["provider_generation_id"]: g for g in got["generations"]}
+    assert by_id["gen-a"]["state"] == "verified"
+    assert by_id["gen-a"]["attempts"] == 1

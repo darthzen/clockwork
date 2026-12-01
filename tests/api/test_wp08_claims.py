@@ -1248,21 +1248,32 @@ def test_ac_42_member_releases_others_run(client, store, new_user,
     other_w = api_agent(client, admin)
     verifier = api_agent(client, admin, role="verifier")
     viewer = new_user(role="member")
-    new_project(key="AC42C2", grants={viewer["id"]: "viewer"})
+    new_project(key="AC42C2", grants={viewer["id"]: "none"})
     none_user = new_user(role="member")
     new_project(key="AC42C3", grants={none_user["id"]: "none"})
     t = new_ticket(proj)
+    # D16: viewer and none_user need grants on the run's project; the none
+    # grant hides the project (404), the viewer grant keeps it visible (403).
+    with store.transaction("system") as tx:
+        tx.insert("project_permissions",
+                  {"project_id": proj["id"], "user_id": viewer["id"],
+                   "role": "viewer"})
+        tx.insert("project_permissions",
+                  {"project_id": proj["id"], "user_id": none_user["id"],
+                   "role": "none"})
     r = claim(client, w, t)
     assert r.status_code == 201, r.text
     run_id = r.json()["run"]["id"]
-    # before M releases: viewer 403, other worker 403, verifier 403, none 404
-    for caller in (viewer, other_w, verifier):
+    # before M releases: other worker 403, verifier 403, none 404, viewer 403
+    for caller in (other_w, verifier):
         r = run_action(client, caller, run_id, "release", {})
         expect_error(r, 403, "forbidden")
         got = get_run(client, admin["headers"], run_id)
         assert got["state"] == "running"
     r = run_action(client, none_user, run_id, "release", {})
     expect_error(r, 404, "not_found")
+    r = run_action(client, viewer, run_id, "release", {})
+    expect_error(r, 403, "forbidden")
     got = get_run(client, admin["headers"], run_id)
     assert got["state"] == "running"
     # M releases: 200
@@ -1349,7 +1360,8 @@ def test_ac_42_openrouter_with_gen_ids(client, store, new_user, new_project,
     assert len(got["generations"]) == 4
     for g in got["generations"]:
         assert_generation(g)
-    assert got["state"] == "pending"
+    assert got["state"] == "released"
+    assert got["verification_state"] == "pending"
     gen_ids = [g["provider_generation_id"] for g in got["generations"]]
     assert gen_ids == ["gen-aaa", "gen-bbb", "gen-ccc", "gen-ddd"]
     events = events_of(client, admin["headers"], t)
@@ -1508,7 +1520,11 @@ def test_ac_45_usage_who(client, store, new_user, new_project, new_ticket):
                        {"usage": LOCAL_USAGE})
         expect_error(r, 403, "forbidden")
     none_user = new_user(role="member")
-    new_project(key="AC45D2", grants={none_user["id"]: "none"})
+    # D16: the none grant must be on the run's project to hide it (404).
+    with store.transaction("system") as tx:
+        tx.insert("project_permissions",
+                  {"project_id": proj["id"], "user_id": none_user["id"],
+                   "role": "none"})
     r = run_action(client, none_user, run_id, "usage",
                    {"usage": LOCAL_USAGE})
     expect_error(r, 404, "not_found")
@@ -1599,12 +1615,12 @@ def _setup_s55(client, store, new_user, new_project, new_ticket):
     r = claim(client, w1, t1)
     assert r.status_code == 201, r.text
     r2 = r.json()["run"]["id"]
-    # R3: W2 on PRJ-2, running
+    # R3: W2 on PRJ-1, running
     r = claim(client, w2, t2)
     assert r.status_code == 201, r.text
     r3 = r.json()["run"]["id"]
     # R4: W2 on OTH-1, released with {} (failed)
-    r = claim(client, w2, t3)
+    r = claim(client, w2, t4)
     assert r.status_code == 201, r.text
     r4 = r.json()["run"]["id"]
     r = run_action(client, w2, r4, "release", {})
@@ -1656,9 +1672,12 @@ def test_s55_get_run_detail(client, store, new_user, new_project, new_ticket):
     r = client.get("/api/v1/runs/{}".format(run_id),
                    headers=s["w1"]["headers"])
     assert r.status_code == 200, r.text
-    # none grant: 404
+    # none grant: 404 (D16: the grant must be on the run's project)
     none_user = new_user(role="member")
-    new_project(key="S55A2", grants={none_user["id"]: "none"})
+    with store.transaction("system") as tx:
+        tx.insert("project_permissions",
+                  {"project_id": s["prj"]["id"], "user_id": none_user["id"],
+                   "role": "none"})
     r = client.get("/api/v1/runs/{}".format(run_id),
                    headers=none_user["headers"])
     expect_error(r, 404, "not_found")
@@ -1791,9 +1810,14 @@ def test_s55_visibility(client, store, new_user, new_project, new_ticket):
     assert len(body["items"]) == 4
     # a member with a none grant on OTH gets R1, R2, R3 and not R4
     restricted = new_user(role="member")
-    new_project(key="S55E", grants={restricted["id"]: "none"})
-    # also grant them access to PRJ so they see R1-R3
+    # D16: the none grant is on OTH (hides R4); the member grant is on PRJ
+    # (shows R1-R3).
     with store.transaction("system") as tx:
+        tx.insert("project_permissions", {
+            "project_id": s["oth"]["id"],
+            "user_id": restricted["id"],
+            "role": "none",
+        })
         tx.insert("project_permissions", {
             "project_id": s["prj"]["id"],
             "user_id": restricted["id"],

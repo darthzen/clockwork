@@ -180,12 +180,23 @@ VERIFICATION_STATES = ("pending", "verified", "failed", "not_applicable")
 def _load_run_locked(tx, run_id: str, principal, minimum: str) -> tuple[dict, dict]:
     """4.9: the run is read without a lock for its ticket_id, then the ticket
     is locked, then the run is read again with a lock and only that row is used.
-    minimum is the caller's right, checked before anything in the run is used."""
+    minimum is the caller's right, checked before anything in the run is used.
+    For a USER the project check is the 404 of D16 (a hidden project), so the
+    role is checked by hand here, as in claim_ticket; agents pass minimum
+    "viewer" (D13) and get their write rights from the caller."""
     row = tx.get("runs", {"id": run_id})
     if row is None:
         raise ApiError("not_found", "No such resource.")
     ticket = tx.get("tickets", {"id": row["ticket_id"]}, for_update=True)
-    auth.require_project_role(tx, principal, ticket["project_id"], minimum)
+    if principal.kind == "agent":
+        if minimum != "viewer":
+            raise ApiError("forbidden", "Agents cannot do this.")
+    else:
+        role = auth.effective_role(tx, principal.row, ticket["project_id"])
+        if auth.RANK[role] < auth.RANK["viewer"]:
+            raise ApiError("not_found", "No such resource.")   # hidden project (D16)
+        if auth.RANK[role] < auth.RANK[minimum]:
+            raise ApiError("forbidden", f"This needs the role {minimum} in the project.")
     run = tx.get("runs", {"id": run_id}, for_update=True)
     return ticket, run
 

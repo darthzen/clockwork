@@ -1834,3 +1834,21 @@ def test_s55_list_validation(client, store, new_user, new_project, new_ticket):
     # no token: 401
     r = client.get("/api/v1/runs")
     expect_error(r, 401, "unauthenticated")
+
+
+# --- Job A3 frame: ticket status actions -------------------------------------
+
+
+def ticket_action(client, caller, ticket, action, body=None):
+    """POST /tickets/{id}/<action> with a JSON body ({} when body is None)."""
+    return client.post("/api/v1/tickets/{}/{}".format(ticket["id"], action),
+                       headers=caller["headers"], json=body or {})
+
+
+def to_in_review(store, ticket_id, run_id):
+    """No endpoint puts a ticket in in_review before WP-09: the store does it."""
+    with store.transaction("system") as tx:
+        tx.update("runs", {"id": run_id},
+                  {"state": "completed", "success_claimed": True,
+                   "finished_at": tx.now})
+        tx.update("tickets", {"id": ticket_id}, {"status": "in_review"})

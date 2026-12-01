@@ -3,7 +3,6 @@ from clockwork.errors import ApiError
 from clockwork.services import runs, tickets
 
 
-
 def count_failure(tx, ticket: dict) -> tuple[dict, int | None]:
     """Apply one counted failure. Returns (updated ticket, new min_tier or None)."""
     attempts = ticket["attempt_count"] + 1

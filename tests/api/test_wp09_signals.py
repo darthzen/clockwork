@@ -2019,9 +2019,13 @@ def test_ac_55_forbidden_before_not_in_review(client, store, new_user,
     r = verdict(client, R, run_id, passed=True)
     body = expect_error(r, 403, "forbidden")
     assert body["error"]["details"] is None
-    r = verdict(client, R, run_id, passed=True)
-    body = expect_error(r, 403, "forbidden")
-    assert body["error"]["details"] is None
+    # a second verifier (not the run's own agent) on the running run:
+    # rule 2 (line 77) passes, so rule 3 (line 78) fires 409
+    # not_in_review, and 2.7 line 113 gives details {"status": ...}
+    V2 = api_agent(client, A, role="verifier")
+    r = verdict(client, V2, run_id, passed=True)
+    body = expect_error(r, 409, "not_in_review")
+    assert body["error"]["details"] == {"status": "in_progress"}
     # the ticket is still in_progress
     assert get_ticket(client, A["headers"], t)["status"] == "in_progress"
 

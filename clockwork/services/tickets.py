@@ -228,7 +228,8 @@ def list_tickets(store, principal, filters: dict, limit: int, cursor: str | None
                  project: str | None = None) -> dict:
     with store.transaction(principal.ref) as tx:
         if project is not None:
-            require_project(tx, principal, project, "viewer")
+            p = require_project(tx, principal, project, "viewer")
+            filters["project_id"] = p["id"]
         else:
             filters["project_ids"] = (tx.visible_project_ids(principal.row)
                                       if principal.kind == "user" else None)

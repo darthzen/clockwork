@@ -1166,6 +1166,54 @@ def test_ac_29_filter_and_who(client, new_user, new_project):
     assert r.status_code == 200, r.text
 
 
+def test_ac_29_project_route_only_its_project(client, new_user, new_project):
+    m = new_user(role="member")
+    prj = new_project(key="PRJ", grants={m["id"]: "member"})
+    oth = new_project(key="OTH", grants={m["id"]: "none"})
+    owner = new_user(role="owner")
+    prj_ids = [assert_ticket(create_ticket(client, m["headers"], prj["id"],
+                                           title="p{}".format(i)).json())["id"]
+               for i in range(3)]
+    oth_ids = [assert_ticket(create_ticket(client, owner["headers"], oth["id"],
+                                           title="o{}".format(i)).json())["id"]
+               for i in range(3)]
+
+    r = client.get("/api/v1/projects/{}/tickets?limit=200".format(prj["id"]),
+                   headers=m["headers"])
+    assert r.status_code == 200, r.text
+    assert sorted(_ids(r.json()["items"])) == sorted(prj_ids)
+
+    r = client.get("/api/v1/projects/PRJ/tickets?limit=200",
+                   headers=m["headers"])
+    assert r.status_code == 200, r.text
+    assert sorted(_ids(r.json()["items"])) == sorted(prj_ids)
+
+    r = client.get("/api/v1/projects/{}/tickets?limit=200".format(prj["id"]),
+                   headers=owner["headers"])
+    assert r.status_code == 200, r.text
+    assert sorted(_ids(r.json()["items"])) == sorted(prj_ids)
+
+    # control: the owner sees the other project's tickets
+    r = client.get("/api/v1/projects/{}/tickets?limit=200".format(oth["id"]),
+                   headers=owner["headers"])
+    assert r.status_code == 200, r.text
+    assert sorted(_ids(r.json()["items"])) == sorted(oth_ids)
+
+    r = client.get("/api/v1/projects/{}/tickets?limit=200".format(oth["id"]),
+                   headers=m["headers"])
+    expect_error(r, 404, "not_found")
+
+    r = client.get("/api/v1/projects/{}/tickets?status=open&limit=200".format(prj["id"]),
+                   headers=m["headers"])
+    assert r.status_code == 200, r.text
+    assert sorted(_ids(r.json()["items"])) == sorted(prj_ids)
+
+    r = client.get("/api/v1/projects/{}/tickets?ready=true&limit=200".format(prj["id"]),
+                   headers=m["headers"])
+    assert r.status_code == 200, r.text
+    assert sorted(_ids(r.json()["items"])) == sorted(prj_ids)
+
+
 # --- AC-30: comments -----------------------------------------------------------
 
 COMMENT_KEYS = ["id", "ticket_id", "body", "created_by", "created_at",

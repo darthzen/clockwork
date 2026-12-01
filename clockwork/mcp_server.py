@@ -7,14 +7,18 @@ from mcp.server.transport_security import TransportSecuritySettings
 
 from typing import Annotated, Literal
 
-from pydantic import Field
+from pydantic import Field, StrictBool, StrictInt, ValidationError
 
 from clockwork import auth, runtime
 from clockwork.errors import ApiError
 from clockwork.services import events as event_service
 from clockwork.services import projects as project_service
 from clockwork.services import reports as report_service
+from clockwork.schemas import (BlockBody, CheckResultBody, ClaimNextBody,
+                               CommentBody, CompleteBody, FailBody, ReleaseBody,
+                               TicketCreateBody, VerdictBody)
 from clockwork.services import runs as run_service
+from clockwork.services import signals as signal_service
 from clockwork.services import tickets as ticket_service
 from clockwork.services import users as user_service
 
@@ -30,6 +34,45 @@ def call(ctx: Context, fn, *args, **kwargs) -> dict:
         return fn(store, principal, *args, **kwargs)
     except ApiError as err:
         raise ToolError(f"{err.code}: {err.message}") from err
+
+
+def _body(model, fields: dict) -> dict:
+    """Drop the arguments left out, build the request model, return its dump."""
+    data = {key: value for key, value in fields.items() if value is not None}
+    try:
+        return model(**data).model_dump()
+    except ValidationError as err:
+        entries = [{"field": ".".join(str(part) for part in e["loc"]),
+                    "message": e["msg"]} for e in err.errors()]
+        message = "The request is not valid: " + "; ".join(
+            e["field"] + ": " + e["message"] for e in entries)
+        raise ApiError("validation_failed", message, {"fields": entries}) from err
+
+
+def _checked(store, principal, fn, model, fields: dict, *ids):
+    return fn(store, principal, *ids, *_body(model, fields).values())
+
+
+def _create_ticket(store, principal, project_id: str, fields: dict) -> dict:
+    return ticket_service.create_ticket(store, principal, project_id,
+                                        _body(TicketCreateBody, fields))
+
+
+def _claim_next(store, principal, fields: dict) -> dict:
+    out = _checked(store, principal, run_service.claim_next, ClaimNextBody, fields)
+    return {"ticket": None, "run": None} if out is None else out
+
+
+def _list_tickets(store, principal, limit, cursor, fields: dict) -> dict:
+    filters: dict = {"statuses": fields["status"].split(",")
+                     if fields["status"] else None}
+    for key, value in (("priority", fields["priority"]), ("ready", fields["ready"]),
+                       ("type", fields["type"]), ("label", fields["label"]),
+                       ("project_id", fields["project_id"])):
+        if value is not None:
+            filters[key] = value
+    return ticket_service.list_tickets(store, principal, filters, limit or 50, cursor)
+
 
 
 @mcp.tool()

@@ -635,3 +635,50 @@ def test_s138_a_jobs_stop_before_the_store_closes(store, new_user, new_project, 
         runtime.configure(None, None, None)
         clock.set_for_tests(None)
     assert seen == [(True, [False, False])]
+
+
+# --- group C: static checks ---------------------------------------------------
+
+def test_ac_88_a_dockerfile_is_the_block_of_138(store):
+    text = (ROOT / "spec" / "13-implementation.md").read_text()
+    lines = text.splitlines()
+    start = None
+    for i, line in enumerate(lines):
+        if line == "```dockerfile":
+            start = i + 1
+            break
+    assert start is not None
+    end = next(i for i in range(start, len(lines)) if lines[i] == "```")
+    expected = "\n".join(lines[start:end]) + "\n"
+    assert len(expected.splitlines()) == 8
+    assert expected.splitlines()[0] == "FROM registry.suse.com/bci/python:3.14"
+    assert "USER 1000" in expected
+    assert "EXPOSE 8080" in expected
+    assert '"--port", "8080"' in expected
+    assert (ROOT / "Dockerfile").read_text() == expected
+
+
+def test_ac_88_b_main_ends_with_app(store):
+    text = (ROOT / "clockwork" / "main.py").read_text()
+    last = [line for line in text.splitlines() if line.strip()][-1]
+    assert last == "app = create_app()"
+
+
+def test_ac_89_a_no_sql_under_tests_store(store):
+    files = sorted((ROOT / "tests" / "store").glob("*.py"))
+    assert len(files) >= 4
+    for path in files:
+        text = path.read_text()
+        for needle in ("SELECT ", "INSERT INTO", "UPDATE ", "DELETE FROM",
+                       "TRUNCATE", "CREATE TABLE", "execute(", ".conn"):
+            assert needle not in text, "{} contains {!r}".format(path, needle)
+
+
+def test_ac_89_b_psycopg_only_in_the_store(store):
+    files = [p for p in sorted((ROOT / "clockwork").rglob("*.py"))
+             if "store" not in p.parts]
+    assert len(files) >= 20
+    for path in files:
+        for line in path.read_text().splitlines():
+            assert not re.match(r"^\s*(import|from)\s+psycopg", line), \
+                "{} imports psycopg: {}".format(path, line)

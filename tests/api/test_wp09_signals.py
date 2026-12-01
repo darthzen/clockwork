@@ -2376,7 +2376,7 @@ def awaiting(client, headers, kind, **params):
     return {item["id"] for item in r.json()["items"]}
 
 
-def test_ac_53_a_fifth_failure_escalates(client, store, new_user, new_project):
+def test_ac_53_a_fifth_failure_escalates_fail_only(client, store, new_user, new_project):
     """4.4, D14: the fifth counted failure raises min_tier to the next tier
     that has an active worker; counting restarts (the worked example, steps 1
     to 5)."""
@@ -2430,7 +2430,7 @@ def test_ac_53_a_fifth_failure_escalates(client, store, new_user, new_project):
     assert r.status_code == 201, r.text
 
 
-def test_ac_53_b_next_tier_with_a_worker(client, store, new_user, new_project):
+def test_ac_53_b_next_tier_with_a_worker_fail_only(client, store, new_user, new_project):
     """4.4: min_tier rises to the NEXT tier that has a worker, not the next
     number above."""
     clock.set_for_tests(FIXED)
@@ -2450,7 +2450,7 @@ def test_ac_53_b_next_tier_with_a_worker(client, store, new_user, new_project):
                                               "min_tier_to": 3}
 
 
-def test_ac_53_c_active_worker_means_active_worker(client, store, new_user,
+def test_ac_53_c_active_worker_means_active_worker_fail_only(client, store, new_user,
                                                    new_project):
     """10.3: an active worker agent is a worker that is active; a verifier,
     a runner and a deactivated worker are none of them."""
@@ -2468,7 +2468,7 @@ def test_ac_53_c_active_worker_means_active_worker(client, store, new_user,
     assert get_ticket(client, A["headers"], t)["min_tier"] == 3
 
 
-def test_ac_53_d_max_attempts_is_the_tickets_own(client, store, new_user,
+def test_ac_53_d_max_attempts_is_the_tickets_own_fail_only(client, store, new_user,
                                                  new_project):
     """4.4: max_attempts is per ticket, and with 1 the first failure
     escalates."""
@@ -2495,7 +2495,7 @@ def test_ac_53_d_max_attempts_is_the_tickets_own(client, store, new_user,
     assert ticket["status"] == "open"
 
 
-def test_ac_53_e_counting_restarts_and_release_never_counts(client, store,
+def test_ac_53_e_counting_restarts_and_release_never_counts_fail_only(client, store,
                                                             new_user,
                                                             new_project):
     """4.4: counting starts again at the new tier, and a release never
@@ -2669,7 +2669,7 @@ def test_ac_53_g_a_pass_does_not_escalate(client, store, new_user,
 # --- AC-54: no higher tier: needs_human -------------------------------------
 
 
-def test_ac_54_a_no_higher_tier_is_needs_human(client, store, new_user,
+def test_ac_54_a_no_higher_tier_is_needs_human_fail_only(client, store, new_user,
                                                new_project):
     """4.4: when no higher tier has an active worker the ticket becomes
     needs_human and the count is NOT reset."""
@@ -2706,7 +2706,7 @@ def test_ac_54_a_no_higher_tier_is_needs_human(client, store, new_user,
     assert body["error"]["details"] == {"status": "needs_human"}
 
 
-def test_ac_54_b_worked_example_steps_6_to_10(client, store, new_user,
+def test_ac_54_b_worked_example_steps_6_to_10_fail_only(client, store, new_user,
                                               new_project):
     """4.4: the worked example, steps 6 to 10. Five failures at the higher
     tier make the ticket needs_human."""
@@ -2743,7 +2743,7 @@ def test_ac_54_b_worked_example_steps_6_to_10(client, store, new_user,
                                               "min_tier_to": 4}
 
 
-def test_ac_54_c_an_inactive_higher_worker_does_not_help(client, store,
+def test_ac_54_c_an_inactive_higher_worker_does_not_help_fail_only(client, store,
                                                          new_user,
                                                          new_project):
     """10.3: a higher tier that has no ACTIVE worker does not help."""
@@ -2771,7 +2771,7 @@ def test_ac_54_c_an_inactive_higher_worker_does_not_help(client, store,
     assert ticket["min_tier"] == 2
 
 
-def test_ac_54_d_the_store_reads_the_agents_now(client, store, new_user,
+def test_ac_54_d_the_store_reads_the_agents_now_fail_only(client, store, new_user,
                                                 new_project):
     """10.3: the store reads the agents as they are at the moment of the
     failure: re-activating the tier-4 worker after the fourth failure lets
@@ -2808,7 +2808,7 @@ def test_ac_54_d_the_store_reads_the_agents_now(client, store, new_user,
                                               "min_tier_to": 4}
 
 
-def test_ac_54_e_no_tier_above_four(client, store, new_user, new_project):
+def test_ac_54_e_no_tier_above_four_fail_only(client, store, new_user, new_project):
     """4.4: a ticket made with min_tier 4 and no worker above tier 4 goes
     needs_human on the fifth failure."""
     clock.set_for_tests(FIXED)
@@ -2860,7 +2860,7 @@ def test_ac_54_f_a_failing_verdict_is_needs_human(client, store, new_user,
     assert body["error"]["details"] == {"status": "needs_human"}
 
 
-def test_ac_54_g_a_person_takes_it_back(client, store, new_user, new_project):
+def test_ac_54_g_a_person_takes_it_back_fail_only(client, store, new_user, new_project):
     """4.2: after needs_human, M's reopen puts the ticket back to open with
     a fresh count."""
     clock.set_for_tests(FIXED)

@@ -354,6 +354,12 @@ AND (r.machine_check_command IS NULL
             (min_tier,)).fetchone()
         return row["min"] if row else None
 
+    def stale_running_run_ids(self, cutoff: datetime) -> list[str]:
+        rows = self.conn.execute(
+            "SELECT id FROM runs WHERE state = 'running' AND last_heartbeat_at < %s ORDER BY id",
+            (cutoff,)).fetchall()
+        return [r["id"] for r in rows]
+
 
 class PostgresStore:
     def __init__(self, database_url: str, min_size: int = 2, max_size: int = 10):

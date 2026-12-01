@@ -1,0 +1,22 @@
+{% if layout == "board" %}
+<div id="board">
+  {% for status, tickets in columns %}
+  <section class="board-column" data-status="{{ status }}"><h3>{{ status }}</h3>
+    {% for t in tickets %}
+    <div class="card"><a href="/ui/tickets/{{ t.ref }}">{{ t.ref }}</a> {{ t.title }} {{ t.priority }} {{ t.assignee }}</div>
+    {% endfor %}
+  </section>
+  {% endfor %}
+  {% if more %}<p id="board-more">Showing 200 tickets; more exist.</p>{% endif %}
+</div>
+{% else %}
+<table id="ticket-table">
+  <thead><tr><th>Ref</th><th>Title</th><th>Type</th><th>Status</th><th>Priority</th><th>Tier</th><th>Attempts</th><th>Assignee</th><th>Labels</th><th>Updated</th></tr></thead>
+  <tbody>
+  {% for t in tickets %}
+  <tr class="ticket"><td><a href="/ui/tickets/{{ t.ref }}">{{ t.ref }}</a></td><td>{{ t.title }}</td><td>{{ t.type }}</td><td>{{ t.status }}</td><td>{{ t.priority }}</td><td>{{ t.min_tier }}</td><td>{{ t.attempt_count }} of {{ t.max_attempts }}</td><td>{{ t.assignee }}</td><td>{{ t.labels | join(", ") }}</td><td>{{ t.updated_at | minute }}</td></tr>
+  {% endfor %}
+  </tbody>
+</table>
+{% if next_url %}<a id="next-page" href="{{ next_url }}">next page</a>{% endif %}
+{% endif %}

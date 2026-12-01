@@ -206,7 +206,8 @@ def list_runs(store, principal, ticket_id: str | None, project_id: str | None,
               agent_id: str | None, state: str | None,
               verification_state: str | None, mismatch: bool | None,
               awaiting: str | None,
-              limit: int, cursor: str | None) -> dict:
+              limit: int, cursor: str | None,
+              project_ids: list[str] | None = None) -> dict:
     """GET /runs (5.5 line 153): runs of projects the caller can see, id desc."""
     with store.transaction(principal.ref) as tx:
         filters: dict = {}
@@ -237,7 +238,9 @@ def list_runs(store, principal, ticket_id: str | None, project_id: str | None,
             filters["mismatch"] = mismatch
         if awaiting is not None:
             filters["awaiting"] = awaiting
-        if principal.kind == "user":
+        if project_ids is not None:
+            filters["project_ids"] = project_ids
+        elif principal.kind == "user":
             filters["project_ids"] = tx.visible_project_ids(principal.row)
         rows = tx.find_runs(filters, limit=limit + 1, before=cursor)
         extra = len(rows) > limit

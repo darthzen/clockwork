@@ -693,3 +693,143 @@ def test_ac_60_d_reopen_brings_it_back(client, store, new_user, new_project):
     assert r.json()["timeout_count"] == 0
     r = claim(client, api_agent(client, A), ty)
     assert r.status_code == 201, r.text
+
+
+# --- AC-61 fresh runs, late calls on the abandoned run -----------------------
+
+
+def test_ac_61_a_fresh_is_untouched(client, store, new_user, new_project):
+    """4.5: a fresh heartbeat keeps its run; only the stale one goes."""
+    at(0)
+    A = new_user(role="admin")
+    M = new_user(role="member")
+    P = new_project(key="PRJ", grants={M["id"]: "member"})
+    t1, r1, w1 = hold(client, A, M, P)
+    t2, r2, w2 = hold(client, A, M, P)
+    at(100)
+    r = run_action(client, w2, r2["id"], "heartbeat", {})
+    assert r.status_code == 200, r.text
+    at(130)
+    assert sweep(store) == 1
+    g2 = get_run(client, M["headers"], r2["id"])
+    assert g2["state"] == "running"
+    assert g2["finished_at"] is None
+    assert g2["last_heartbeat_at"] == ts(FIXED + timedelta(seconds=100))
+    assert g2["updated_by"] == w2["ref"]
+    t = get_ticket(client, M["headers"], t2)
+    assert t["status"] == "in_progress"
+    assert t["claimant_run_id"] == r2["id"]
+    assert t["timeout_count"] == 0
+    assert kinds(client, M["headers"], t2) == ["created", "claimed"]
+    r = run_action(client, w2, r2["id"], "heartbeat", {})
+    assert r.status_code == 200, r.text
+    assert get_run(client, M["headers"], r1["id"])["state"] == "abandoned"
+
+
+def test_ac_61_b_late_calls_409(client, store, new_user, new_project):
+    """4.5 line 173: every late run action is 409 run_not_running."""
+    at(0)
+    A = new_user(role="admin")
+    M = new_user(role="member")
+    P = new_project(key="PRJ", grants={M["id"]: "member"})
+    ticket, run, W = hold(client, A, M, P)
+    at(121)
+    assert sweep(store) == 1
+    r = run_action(client, W, run["id"], "complete",
+                   {"result_summary": "late",
+                    "usage": {"tokens": {"input": 99}}})
+    body = expect_error(r, 409, "run_not_running")
+    assert body["error"]["details"] == {"state": "abandoned"}
+    r = run_action(client, W, run["id"], "fail", {"error": "late"})
+    body = expect_error(r, 409, "run_not_running")
+    assert body["error"]["details"] == {"state": "abandoned"}
+    r = run_action(client, W, run["id"], "release", {})
+    body = expect_error(r, 409, "run_not_running")
+    assert body["error"]["details"] == {"state": "abandoned"}
+    r = run_action(client, W, run["id"], "heartbeat", {})
+    body = expect_error(r, 409, "run_not_running")
+    assert body["error"]["details"] == {"state": "abandoned"}
+    got = get_run(client, M["headers"], run["id"])
+    assert got["state"] == "abandoned"
+    assert got["success_claimed"] is None
+    assert got["tokens_input"] == 0
+    t = get_ticket(client, M["headers"], ticket)
+    assert t["status"] == "open"
+    assert t["attempt_count"] == 0
+    assert t["timeout_count"] == 1
+    assert len(events_of(client, M["headers"], ticket)) == 3
+
+
+def test_ac_61_c_usage_still_accepted(client, store, new_user, new_project):
+    """4.3 line 63: usage is accepted in every state."""
+    at(0)
+    A = new_user(role="admin")
+    M = new_user(role="member")
+    P = new_project(key="PRJ", grants={M["id"]: "member"})
+    ticket, run, W = hold(client, A, M, P)
+    at(121)
+    assert sweep(store) == 1
+    r = run_action(client, W, run["id"], "usage", {"usage": LOCAL_USAGE})
+    assert r.status_code == 200, r.text
+    body = assert_run(r.json())
+    assert body["state"] == "abandoned"
+    assert body["tokens_input"] == 12500
+    assert body["cost_computed_usd"] == pytest.approx(0.00875, abs=1e-8)
+    assert body["cost_usd"] == pytest.approx(0.00875, abs=1e-8)
+    t = get_ticket(client, M["headers"], ticket)
+    assert t["status"] == "open"
+    assert t["timeout_count"] == 1
+    assert len(events_of(client, M["headers"], ticket)) == 3
+
+
+def test_ac_61_d_late_usage_openrouter(client, store, new_user, new_project):
+    """4.3 line 63: late usage on an openrouter run goes back to pending."""
+    at(0)
+    A = new_user(role="admin")
+    M = new_user(role="member")
+    P = new_project(key="PRJ", grants={M["id"]: "member"})
+    W = openrouter_worker(client, A)
+    ticket, run, _ = hold(client, A, M, P, worker=W)
+    at(121)
+    assert sweep(store) == 1
+    assert get_run(client, M["headers"], run["id"])["verification_state"] == "failed"
+    r = run_action(client, W, run["id"], "usage",
+                   {"usage": json.loads(USAGE_81)})
+    assert r.status_code == 200, r.text
+    body = assert_run(r.json())
+    assert body["verification_state"] == "pending"
+    assert body["verification_error"] is None
+    assert body["cost_reported_usd"] == pytest.approx(0.01145, abs=1e-8)
+    assert body["cost_usd"] == pytest.approx(0.01145, abs=1e-8)
+    got = get_run(client, M["headers"], run["id"])
+    assert len(got["generations"]) == 4
+    ev = events_of(client, M["headers"], ticket)
+    cv = [e for e in ev if e["kind"] == "cost_verified"]
+    assert len(cv) == 1
+
+
+def test_ac_61_e_late_call_never_touches_next(client, store, new_user,
+                                              new_project):
+    """4.3 line 63: late calls on the old run leave the new attempt alone."""
+    at(0)
+    A = new_user(role="admin")
+    M = new_user(role="member")
+    P = new_project(key="PRJ", grants={M["id"]: "member"})
+    t1, r1, w1 = hold(client, A, M, P)
+    at(121)
+    assert sweep(store) == 1
+    at(200)
+    w2 = api_agent(client, A)
+    r = claim(client, w2, t1)
+    assert r.status_code == 201, r.text
+    r2 = r.json()["run"]
+    r = run_action(client, w1, r1["id"], "complete",
+                   {"result_summary": "late"})
+    expect_error(r, 409, "run_not_running")
+    t = get_ticket(client, M["headers"], t1)
+    assert t["status"] == "in_progress"
+    assert t["claimant_run_id"] == r2["id"]
+    assert get_run(client, M["headers"], r2["id"])["state"] == "running"
+    r = run_action(client, w1, r1["id"], "usage", {"usage": LOCAL_USAGE})
+    assert r.status_code == 200, r.text
+    assert get_run(client, M["headers"], r2["id"])["tokens_input"] == 0

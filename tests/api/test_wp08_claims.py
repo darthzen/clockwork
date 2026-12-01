@@ -767,3 +767,78 @@ def test_ac_40_db_refuses_second_running_run(client, store, new_user,
     g = get_ticket(client, admin["headers"], t)
     assert len(g["runs"]) == 1
     assert g["runs"][0]["id"] == run_id
+
+
+# --- Job A2 frame: usage objects and run helpers -----------------------------
+
+# spec/08-cost.md lines 15-25, the 8.1 usage object, character for character.
+USAGE_81 = """
+{
+  "model_requested": "openrouter/auto",
+  "model_used": "vendor/model-x",
+  "parameters": { "temperature": 0.8, "top_k": 40, "min_p": 0.05 },
+  "tokens": { "input": 12500, "output": 3200, "cache_read": 8000 },
+  "latency_ms": 184000,
+  "inference_time_s": null,
+  "rounds": 4,
+  "cost_reported_usd": 0.01145,
+  "generation_ids": ["gen-aaa", "gen-bbb", "gen-ccc", "gen-ddd"]
+}
+"""
+
+# spec/03-data-model.md line 560: hash of the canonical form of 8.1's parameters.
+PARAM_HASH_81 = "82a5dce1fef60147f31a02b68cc41bafe325eb5d31cccbca4ccbcdf80bb16674"
+
+# spec/08-cost.md 8.4: a local usage report.
+LOCAL_USAGE = {"tokens": {"input": 12500, "output": 3200},
+               "inference_time_s": 90}
+
+# spec/03-data-model.md 3.10, 3.11: the column names in table order.
+GEN_KEYS = ["id", "run_id", "provider_generation_id", "state", "attempts",
+            "next_attempt_at", "model", "cost_usd", "tokens_input",
+            "tokens_output", "tokens_cache_read", "error", "verified_at",
+            "created_by", "created_at", "updated_by", "updated_at"]
+CHECK_KEYS = ["id", "run_id", "exit_code", "passed", "output_tail",
+              "created_by", "created_at", "updated_by", "updated_at"]
+VERDICT_KEYS = ["id", "run_id", "passed", "score", "notes",
+                "created_by", "created_at", "updated_by", "updated_at"]
+
+
+def openrouter_worker(client, admin):
+    """A worker on an openrouter cloud endpoint with the 8.3 price row."""
+    w = api_agent(client, admin, provider_api="openrouter")
+    r = client.put("/api/v1/endpoints/{}/prices".format(w["endpoint_id"]),
+                   headers=admin["headers"],
+                   json={"model": "vendor/model-x", "input_per_mtok": 0.50,
+                         "output_per_mtok": 1.50, "cache_read_per_mtok": 0.05})
+    assert r.status_code == 200, r.text
+    return w
+
+
+def get_run(client, headers, run_id):
+    r = client.get("/api/v1/runs/{}".format(run_id), headers=headers)
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert_run(body)
+    assert list(body.keys())[-1] == "generations"
+    return body
+
+
+def run_action(client, caller, run_id, action, body):
+    return client.post("/api/v1/runs/{}/{}".format(run_id, action),
+                       headers=caller["headers"], json=body)
+
+
+def assert_generation(obj):
+    assert list(obj.keys()) == GEN_KEYS
+    return obj
+
+
+def assert_check_result(obj):
+    assert list(obj.keys()) == CHECK_KEYS
+    return obj
+
+
+def assert_verdict(obj):
+    assert list(obj.keys()) == VERDICT_KEYS
+    return obj

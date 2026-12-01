@@ -946,3 +946,13 @@ def agent_tokens_create(request: Request, agent_name: str, name: str = Form(""))
     context = _agent(principal, agent_name)
     return _render(request, principal, "agent_detail.html",
                    new_token=result["token"], **context)
+
+
+@router.get("/endpoints")
+def endpoints_page(request: Request):
+    principal = _session(request)
+    if principal is None:
+        return _to_login()
+    items = agent_service.list_endpoints(runtime.get_store(), principal, 200,
+                                         None)["items"]
+    return _render(request, principal, "endpoints.html", endpoints=items)

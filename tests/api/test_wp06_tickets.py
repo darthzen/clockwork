@@ -858,6 +858,30 @@ def test_ac_26_patch_array_rules(client, new_user, new_project, new_agent):
     assert assert_ticket(r.json())["labels"] == ["ok"]
 
 
+def test_ac_26_labels_only_moves_updated(client, new_user, new_project, new_agent):
+    clock.set_for_tests(FIXED)
+    m, n, admin, proj, t = _patch_setup(client, new_user, new_project,
+                                        new_agent)
+    new_time = FIXED + timedelta(hours=1)
+    clock.set_for_tests(new_time)
+
+    r = _patch(client, n["headers"], t["id"], {"labels": ["x"]})
+    assert r.status_code == 200, r.text
+    t2 = assert_ticket(r.json())
+    assert t2["labels"] == ["x"]
+    assert t2["updated_by"] == n["ref"]
+    assert t2["updated_at"] == ts(new_time)
+
+    other = assert_ticket(create_ticket(client, m["headers"], proj["id"]).json())
+    clock.set_for_tests(new_time + timedelta(hours=1))
+    r = _patch(client, n["headers"], t["id"], {"depends_on": [other["id"]]})
+    assert r.status_code == 200, r.text
+    t3 = assert_ticket(r.json())
+    assert t3["depends_on"] == [other["id"]]
+    assert t3["updated_by"] == n["ref"]
+    assert t3["updated_at"] == ts(new_time + timedelta(hours=1))
+
+
 # --- AC-27: no agent may PATCH (D13) -----------------------------------------
 
 

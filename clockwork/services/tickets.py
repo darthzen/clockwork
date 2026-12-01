@@ -214,8 +214,7 @@ def patch_ticket(store, principal, ticket, changes: dict) -> dict:
                 cursor = tx.get("tickets", {"id": cursor})["parent_id"]
         if not updates and not event:
             return _present_tickets(tx, [row])[0]
-        if updates:
-            row = tx.update("tickets", {"id": row["id"]}, updates)
+        row = tx.update("tickets", {"id": row["id"]}, updates)
         detail = {"changes": {f: [ts(o) if isinstance(o, datetime) else o,
                               ts(n) if isinstance(n, datetime) else n]
                              for f, (o, n) in event.items()}}

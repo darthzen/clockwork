@@ -1,5 +1,12 @@
 from clockwork import auth, canonical, present
 from clockwork.services.costs import compute_costs
+from clockwork import ids
+from clockwork.errors import ApiError
+from clockwork.services import tickets
+from clockwork.present import generation as present_generation
+from clockwork.present import page
+from clockwork.services.projects import find_project
+from clockwork.services.verification import rollup_verification
 
 
 def apply_usage(tx, run: dict, usage: dict) -> dict:
@@ -48,35 +55,6 @@ def apply_usage(tx, run: dict, usage: dict) -> dict:
     changes.update(compute_costs(merged, endpoint, price))
     return tx.update("runs", {"id": run["id"]}, changes)
 
-from clockwork import canonical, ids, present
-from clockwork.errors import ApiError
-from clockwork.services import tickets
-from clockwork.present import generation as present_generation
-from clockwork.present import page
-from clockwork.services.projects import find_project, require_project
-from clockwork.services.verification import rollup_verification
-
-
-def run_objects(tx, rows: list[dict]) -> list[dict]:
-    """5.5: run objects for run rows, in order. One extras, agents and
-    projects lookup; one ticket fetch per distinct ticket."""
-    extras = tx.run_extras([r["id"] for r in rows])
-    agent_names = {a["id"]: a["name"] for a in tx.find("agents")}
-    project_keys = {p["id"]: p["key"] for p in tx.find("projects")}
-    tickets_by_id: dict = {}
-    for r in rows:
-        if r["ticket_id"] not in tickets_by_id:
-            tickets_by_id[r["ticket_id"]] = tx.get("tickets", {"id": r["ticket_id"]})
-    out = []
-    for r in rows:
-        ticket = tickets_by_id[r["ticket_id"]]
-        out.append(present.run(r,
-                               present.ticket_ref(project_keys[ticket["project_id"]],
-                                                  ticket["number"]),
-                               agent_names[r["agent_id"]],
-                               extras[r["id"]]))
-    return out
-
 
 def _start_run(tx, ticket: dict, agent: dict) -> dict:
     """4.6: the ticket row is locked; the run is inserted and the ticket updated."""
@@ -94,7 +72,7 @@ def _start_run(tx, ticket: dict, agent: dict) -> dict:
         "model_requested": agent["model"],
         "model_used": agent["model"],
         "parameters": agent["parameters"],
-        "parameters_hash": canonical.parameters_hash(agent["parameters"]),
+        "parameters_hash": agent["parameters_hash"],
         "last_heartbeat_at": tx.now,
         "started_at": tx.now,
         "verification_state": ("pending" if endpoint["provider_api"] == "openrouter"
@@ -109,7 +87,7 @@ def _start_run(tx, ticket: dict, agent: dict) -> dict:
                             "status_from": "open",
                             "status_to": "in_progress"})
     return {"ticket": tickets.ticket_object(tx, updated),
-            "run": run_objects(tx, [run])[0]}
+            "run": tickets.run_objects(tx, [run])[0]}
 
 
 def claim_ticket(store, principal, ticket: str) -> dict:
@@ -217,7 +195,7 @@ def get_run(store, principal, run_id: str) -> dict:
     with store.transaction(principal.ref) as tx:
         ticket, run = _load_run_locked(tx, run_id, principal, "viewer",
                                        for_update=False)
-        out = run_objects(tx, [run])[0]
+        out = tickets.run_objects(tx, [run])[0]
         gens = tx.find("run_generations", {"run_id": run["id"]}, order_by="id",
                        descending=False)
         out["generations"] = [present_generation(g) for g in gens]
@@ -261,7 +239,7 @@ def list_runs(store, principal, ticket_id: str | None, project_id: str | None,
         rows = tx.find_runs(filters, limit=limit + 1, before=cursor)
         extra = len(rows) > limit
         page_rows = rows[:limit]
-        objects = run_objects(tx, page_rows)
+        objects = tickets.run_objects(tx, page_rows)
         next_cursor = page_rows[-1]["id"] if extra else None
         return {"items": objects, "next_cursor": next_cursor}
 
@@ -292,7 +270,7 @@ def report_usage(store, principal, run_id: str, usage: dict) -> dict:
         run = apply_usage(tx, run, usage)
         if run["state"] != "running":
             run = rollup_verification(tx, ticket, run)
-        return run_objects(tx, [run])[0]
+        return tickets.run_objects(tx, [run])[0]
 
 
 def release_run(store, principal, run_id: str, reason: str | None,
@@ -322,4 +300,4 @@ def release_run(store, principal, run_id: str, reason: str | None,
                                 "status_from": ticket["status"],
                                 "status_to": "open"})
         return {"ticket": tickets.ticket_object(tx, updated),
-                "run": run_objects(tx, [run])[0]}
+                "run": tickets.run_objects(tx, [run])[0]}

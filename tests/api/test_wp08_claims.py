@@ -1369,3 +1369,193 @@ def test_ac_42_release_validation(client, store, new_user, new_project,
     assert "bogus" in named_fields(body)
     got = get_run(client, admin["headers"], run_id)
     assert got["state"] == "running"
+
+
+# --- AC-45: POST /runs/{id}/usage ---------------------------------------------
+
+
+def test_ac_45_usage_after_release(client, store, new_user, new_project,
+                                   new_ticket):
+    """5.5 line 161: usage after the run has ended."""
+    from datetime import timedelta
+    clock.set_for_tests(FIXED)
+    admin = new_user(role="admin")
+    m = new_user(role="member")
+    proj = new_project(key="AC45A", grants={m["id"]: "member"})
+    w = api_agent(client, admin)
+    t = new_ticket(proj)
+    r = claim(client, w, t)
+    assert r.status_code == 201, r.text
+    run_id = r.json()["run"]["id"]
+    r = run_action(client, w, run_id, "release", {})
+    assert r.status_code == 200, r.text
+    events_before = [e["seq"] for e in events_of(client, admin["headers"], t)]
+    r = run_action(client, w, run_id, "usage", {"usage": LOCAL_USAGE})
+    assert r.status_code == 200, r.text
+    run = assert_run(r.json())
+    assert run["state"] == "released"
+    assert run["tokens_input"] == 12500
+    assert run["cost_computed_usd"] == pytest.approx(0.00875, abs=1e-8)
+    assert run["throughput_tps"] == pytest.approx(174.4444, abs=1e-4)
+    assert run["shadow_cost_per_mtok"] == pytest.approx(0.55732484, abs=1e-8)
+    assert run["cost_usd"] == pytest.approx(0.00875, abs=1e-8)
+    got = get_run(client, admin["headers"], run_id)
+    assert got["tokens_input"] == 12500
+    assert got["cost_usd"] == pytest.approx(0.00875, abs=1e-8)
+    # ticket still open
+    g = get_ticket(client, admin["headers"], t)
+    assert g["status"] == "open"
+    # no new event
+    events_after = events_of(client, admin["headers"], t)
+    assert [e["seq"] for e in events_after] == events_before
+
+
+def test_ac_45_rerollup_on_failed_run(client, store, new_user, new_project,
+                                      new_ticket):
+    """8.5: the roll-up runs again when usage arrives for a failed run."""
+    import json as _json
+    admin = new_user(role="admin")
+    m = new_user(role="member")
+    proj = new_project(key="AC45B", grants={m["id"]: "member"})
+    w = openrouter_worker(client, admin)
+    t = new_ticket(proj)
+    r = claim(client, w, t)
+    assert r.status_code == 201, r.text
+    run_id = r.json()["run"]["id"]
+    r = run_action(client, w, run_id, "release", {})
+    assert r.status_code == 200, r.text
+    run = r.json()["run"]
+    assert run["verification_state"] == "failed"
+    events_before = events_of(client, admin["headers"], t)
+    usage = _json.loads(USAGE_81)
+    r = run_action(client, w, run_id, "usage", {"usage": usage})
+    assert r.status_code == 200, r.text
+    run = assert_run(r.json())
+    assert run["verification_state"] == "pending"
+    assert run["verification_error"] is None
+    assert run["cost_usd"] == pytest.approx(0.01145, abs=1e-8)
+    got = get_run(client, admin["headers"], run_id)
+    assert len(got["generations"]) == 4
+    # still four events
+    events_after = events_of(client, admin["headers"], t)
+    assert len(events_after) == len(events_before)
+
+
+def test_ac_45_usage_on_running_run(client, store, new_user, new_project,
+                                    new_ticket):
+    """5.5, 8.4: usage on a running run; totals replace."""
+    import json as _json
+    admin = new_user(role="admin")
+    m = new_user(role="member")
+    proj = new_project(key="AC45C", grants={m["id"]: "member"})
+    w = openrouter_worker(client, admin)
+    t = new_ticket(proj)
+    r = claim(client, w, t)
+    assert r.status_code == 201, r.text
+    run_id = r.json()["run"]["id"]
+    usage = _json.loads(USAGE_81)
+    r = run_action(client, w, run_id, "usage", {"usage": usage})
+    assert r.status_code == 200, r.text
+    run = assert_run(r.json())
+    assert run["state"] == "running"
+    assert run["verification_state"] == "pending"
+    assert run["rounds"] == 4
+    # totals replace
+    r = run_action(client, w, run_id, "usage",
+                   {"usage": {"tokens": {"output": 4000}, "rounds": 5}})
+    assert r.status_code == 200, r.text
+    run = assert_run(r.json())
+    assert run["tokens_output"] == 4000
+    assert run["rounds"] == 5
+    assert run["tokens_input"] == 12500
+    got = get_run(client, admin["headers"], run_id)
+    assert len(got["generations"]) == 4
+    assert run["cost_computed_usd"] == pytest.approx(0.01265, abs=1e-8)
+    # null member counts as absent
+    r = run_action(client, w, run_id, "usage",
+                   {"usage": {"rounds": None, "tokens": {"input": None}}})
+    assert r.status_code == 200, r.text
+    run = assert_run(r.json())
+    assert run["rounds"] == 5
+    assert run["tokens_input"] == 12500
+
+
+def test_ac_45_usage_who(client, store, new_user, new_project, new_ticket):
+    """5.5, 11-auth: only the run's agent may post usage."""
+    admin = new_user(role="admin")
+    m = new_user(role="member")
+    owner = new_user(role="owner")
+    proj = new_project(key="AC45D", grants={m["id"]: "member"})
+    w = api_agent(client, admin)
+    other_w = api_agent(client, admin)
+    verifier = api_agent(client, admin, role="verifier")
+    t = new_ticket(proj)
+    r = claim(client, w, t)
+    assert r.status_code == 201, r.text
+    run_id = r.json()["run"]["id"]
+    for caller in (other_w, verifier, m, owner):
+        r = run_action(client, caller, run_id, "usage",
+                       {"usage": LOCAL_USAGE})
+        expect_error(r, 403, "forbidden")
+    none_user = new_user(role="member")
+    new_project(key="AC45D2", grants={none_user["id"]: "none"})
+    r = run_action(client, none_user, run_id, "usage",
+                   {"usage": LOCAL_USAGE})
+    expect_error(r, 404, "not_found")
+    r = run_action(client, w, "00000000-0000-0000-0000-000000000000",
+                   "usage", {"usage": LOCAL_USAGE})
+    expect_error(r, 404, "not_found")
+    got = get_run(client, admin["headers"], run_id)
+    assert got["tokens_input"] == 0
+    # control: the run's own agent
+    r = run_action(client, w, run_id, "usage", {"usage": LOCAL_USAGE})
+    assert r.status_code == 200, r.text
+
+
+def test_ac_45_usage_validation(client, store, new_user, new_project,
+                                new_ticket):
+    """5.5, 8.4: usage body validation."""
+    admin = new_user(role="admin")
+    m = new_user(role="member")
+    proj = new_project(key="AC45E", grants={m["id"]: "member"})
+    w = openrouter_worker(client, admin)
+    t = new_ticket(proj)
+    r = claim(client, w, t)
+    assert r.status_code == 201, r.text
+    run_id = r.json()["run"]["id"]
+    # no usage member
+    r = run_action(client, w, run_id, "usage", {})
+    body = expect_error(r, 422, "unprocessable")
+    assert "usage" in named_fields(body)
+    # bogus field in usage
+    r = run_action(client, w, run_id, "usage",
+                   {"usage": {"bogus": 1}})
+    body = expect_error(r, 422, "unprocessable")
+    # tokens.total
+    r = run_action(client, w, run_id, "usage",
+                   {"usage": {"tokens": {"total": 1}}})
+    body = expect_error(r, 422, "unprocessable")
+    # 501 generation_ids
+    import json as _json
+    usage = _json.loads(USAGE_81)
+    usage["generation_ids"] = usage["generation_ids"] + ["x"] * 500
+    r = run_action(client, w, run_id, "usage", {"usage": usage})
+    body = expect_error(r, 422, "unprocessable")
+    assert "usage.generation_ids" in named_fields(body)
+    # negative values
+    for bad in ({"tokens": {"input": -1}}, {"latency_ms": -1},
+                {"rounds": -1}, {"cost_reported_usd": -0.5},
+                {"inference_time_s": -1}):
+        r = run_action(client, w, run_id, "usage", {"usage": bad})
+        expect_error(r, 422, "unprocessable")
+    # still no generation, tokens_input 0
+    got = get_run(client, admin["headers"], run_id)
+    assert len(got["generations"]) == 0
+    assert got["tokens_input"] == 0
+    # exactly 500 generation_ids: ok
+    usage = _json.loads(USAGE_81)
+    usage["generation_ids"] = ["g-{:04d}".format(i) for i in range(500)]
+    r = run_action(client, w, run_id, "usage", {"usage": usage})
+    assert r.status_code == 200, r.text
+    got = get_run(client, admin["headers"], run_id)
+    assert len(got["generations"]) == 500

@@ -1,0 +1,68 @@
+{% extends "base.html" %}
+{% block body %}
+<h1>Agent {{ agent.name }}</h1>
+<dl id="agent">
+  <dt>name</dt><dd>{{ agent.name }}</dd>
+  <dt>role</dt><dd>{{ agent.role }}</dd>
+  <dt>tier</dt><dd>{{ agent.tier }}</dd>
+  <dt>endpoint</dt><dd>{{ agent.endpoint_name }}</dd>
+  <dt>model</dt><dd>{{ agent.model }}</dd>
+  <dt>parameters</dt><dd>{{ agent.parameters_json }}</dd>
+  <dt>tools</dt><dd>{{ agent.tools_text }}</dd>
+  <dt>active</dt><dd>{{ "yes" if agent.is_active else "no" }}</dd>
+  <dt>parameters hash</dt><dd>{{ agent.parameters_hash }}</dd>
+  <dt>created</dt><dd>{{ agent.created_at | minute }}</dd>
+</dl>
+{% if is_admin %}
+{% if new_token %}
+<p id="new-token">{{ new_token }} Copy this token now. It cannot be shown again.</p>
+{% endif %}
+<form method="post" action="/ui/agents/{{ agent.name }}/edit" id="edit-agent">
+  <input type="hidden" name="next" value="/ui/agents/{{ agent.name }}">
+  <select name="endpoint_id">
+    {% for e in endpoints %}
+    <option value="{{ e.id }}"{% if e.id == agent.endpoint_id %} selected{% endif %}>{{ e.name }}</option>
+    {% endfor %}
+  </select>
+  <input name="model" value="{{ agent.model }}">
+  <textarea name="parameters">{{ agent.parameters_json }}</textarea>
+  <input name="tools" value="{{ agent.tools_text }}">
+  <input name="tier" value="{{ agent.tier }}">
+  <select name="is_active">
+    <option value="true"{% if agent.is_active %} selected{% endif %}>true</option>
+    <option value="false"{% if not agent.is_active %} selected{% endif %}>false</option>
+  </select>
+  <button>Save</button>
+</form>
+<table id="agent-tokens">
+  <tr>
+    <th>name</th>
+    <th>created</th>
+    <th>last used</th>
+    <th>expires</th>
+    <th>revoked</th>
+  </tr>
+  {% for t in tokens %}
+  <tr>
+    <td>{{ t.name }}</td>
+    <td>{{ t.created_at | minute }}</td>
+    <td>{{ t.last_used_at | minute }}</td>
+    <td>{{ t.expires_at | minute }}</td>
+    <td>{{ t.revoked_at | minute }}</td>
+    {% if t.revoked_at is none %}
+    <td>
+      <form method="post" action="/ui/tokens/{{ t.id }}/revoke">
+        <input type="hidden" name="next" value="/ui/agents/{{ agent.name }}">
+        <button>Revoke</button>
+      </form>
+    </td>
+    {% endif %}
+  </tr>
+  {% endfor %}
+</table>
+<form method="post" action="/ui/agents/{{ agent.name }}/tokens" id="create-agent-token">
+  <input name="name" placeholder="name">
+  <button>Create</button>
+</form>
+{% endif %}
+{% endblock %}

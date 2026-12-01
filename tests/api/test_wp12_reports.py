@@ -789,3 +789,131 @@ def test_ac_72_other_filters_do_not_widen(client, store, new_user, new_agent):
         body = report(client, agent, group_by="model", **params, **RANGE)
         runs.append(body["totals"]["runs"])
     assert runs == [2, 2, 2, 9]
+
+
+# ---------------------------------------------------------------------------
+# AC-73: labels, the empty report; 9.3 the limit; 4.9 no row lock
+# ---------------------------------------------------------------------------
+
+def test_ac_73_labels(client, store, new_user):
+    owner = new_user(role="owner")
+    d = seed_96(store)
+    body = report(client, owner, group_by="agent,project,endpoint", **RANGE)
+    assert body["labels"] == {
+        "agent": {d["agent_x"]["id"]: "agent-x",
+                  d["agent_q"]["id"]: "agent-q"},
+        "project": {d["project"]["id"]: "PRJ"},
+        "endpoint": {d["cloud"]["id"]: "cloud-a",
+                     d["local"]["id"]: "local-a"},
+    }
+    body = report(client, owner, group_by="model,day", **RANGE)
+    assert body["labels"] == {}
+    body = report(client, owner, group_by="agent", **RANGE)
+    assert list(body["labels"].keys()) == ["agent"]
+
+
+def test_ac_73_labels_only_for_rows(client, store, new_user):
+    member = new_user(role="member")
+    prj, oth, hid = three_projects(store, member)
+    r = client.get(URL, headers=member["headers"],
+                   params={"group_by": "agent,project,endpoint", **RANGE})
+    assert r.status_code == 200, r.text
+    body = r.json()
+    for dim in ["agent", "project", "endpoint"]:
+        in_rows = {row["group"][dim] for row in body["rows"]}
+        assert set(body["labels"][dim].keys()) == in_rows, dim
+        assert hid["agent"]["id"] not in body["labels"][dim], dim
+        assert hid["project"]["id"] not in body["labels"][dim], dim
+        assert hid["endpoint"]["id"] not in body["labels"][dim], dim
+    assert "ag-hid" not in r.text
+    assert "ep-hid" not in r.text
+    # the owner filtered to one agent: exactly that one label
+    owner = new_user(role="owner")
+    body = report(client, owner, group_by="agent", agent_id="agent-x", **RANGE)
+    assert len(body["labels"]["agent"]) == 1
+
+
+def test_ac_73_labels_parameters(client, store, new_user):
+    owner = new_user(role="owner")
+    P = {"temperature": 0.2, "top_p": 0.9}
+    h_p = canonical.parameters_hash(P)
+    h_empty = canonical.parameters_hash({})
+    aaa = seed_other(store, "AAA")
+    bbb = seed_other(store, "BBB")
+    with store.transaction("system") as tx:
+        for run in aaa["runs"]:
+            tx.update("runs", {"id": run["id"]},
+                      {"parameters": P, "parameters_hash": h_p})
+        for run in bbb["runs"]:
+            tx.update("runs", {"id": run["id"]},
+                      {"parameters": {}, "parameters_hash": h_empty})
+    body = report(client, owner, group_by="parameters", **RANGE)
+    assert len(body["rows"]) == 2
+    assert {r["group"]["parameters"] for r in body["rows"]} == {h_p, h_empty}
+    assert body["labels"] == {"parameters": {h_p: P, h_empty: {}}}
+
+
+def test_ac_73_empty_report(client, store, new_user):
+    owner = new_user(role="owner")
+    r = client.get(URL, headers=owner["headers"],
+                   params={"group_by": "agent", **RANGE})
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert list(body.keys()) == TOP_KEYS
+    assert body["rows"] == []
+    same_metrics(body["totals"], EMPTY_TOTALS)
+    assert body["totals"]["cost_usd"] == 0
+    assert body["labels"] == {"agent": {}}
+    assert body["truncated"] is False
+    # data exists, but the range holds no run: the same empty report
+    seed_96(store)
+    body = report(client, owner, group_by="agent",
+                  **{"from": "2025-01-01T00:00:00Z",
+                     "to": "2025-02-01T00:00:00Z"})
+    assert body["rows"] == []
+    same_metrics(body["totals"], EMPTY_TOTALS)
+    assert body["labels"] == {"agent": {}}
+    assert body["truncated"] is False
+
+
+def test_s93_at_most_1000_rows(client, store, new_user):
+    owner = new_user(role="owner")
+    at = datetime(2026, 11, 28, 10, 0, tzinfo=timezone.utc)
+    with store.transaction("system") as tx:
+        project = make_project(tx, key="BIG")
+        endpoint = tx.insert("model_endpoints", {
+            "id": ids.new_id(), "name": "big-a", "kind": "local",
+            "per_gpu_hour_usd": 0.35, "gpu_count": 1})
+        agent = make_agent(tx, endpoint, name="ag-big", tier=2)
+        ticket = make_ticket(tx, project, number=1)
+        for i in range(1001):
+            finished(tx, ticket, agent, endpoint, "completed", at,
+                     cost_usd=0.001, parameters_hash="h%04d" % i)
+    body = report(client, owner, group_by="parameters", **RANGE)
+    assert len(body["rows"]) == 1000
+    assert body["truncated"] is True
+    assert body["totals"]["runs"] == 1001
+    assert len(body["labels"]["parameters"]) == 1000
+    body = report(client, owner, group_by="model", **RANGE)
+    assert len(body["rows"]) == 1
+    assert body["truncated"] is False
+
+
+def test_s95_report_takes_no_row_lock(client, store, new_user):
+    owner = new_user(role="owner")
+    d = seed_96(store)
+    run = d["runs"][0]
+
+    def worker():
+        return client.get(URL, headers=owner["headers"],
+                          params={"group_by": "model", **RANGE})
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with store.transaction("system") as tx:
+            tx.get("runs", {"id": run["id"]}, for_update=True)
+            tx.get("tickets", {"id": run["ticket_id"]}, for_update=True)
+            tx.get("projects", {"id": d["project"]["id"]}, for_update=True)
+            future = pool.submit(worker)
+            r = future.result(timeout=30)
+    assert r.status_code == 200, r.text
+    assert r.json()["totals"]["runs"] == 10

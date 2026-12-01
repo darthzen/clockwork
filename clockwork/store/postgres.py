@@ -75,6 +75,8 @@ WHERE r.state <> 'running'
   AND (%(ticket_type)s::text IS NULL OR t.type = %(ticket_type)s)
 """
 
+
+
 def cost_report_sql(dimensions: list[str]) -> tuple[str, str]:
     """9.5 lines 127-130: the rows and totals statements for the given dimensions."""
     names = ["g" + str(i) for i in range(1, len(dimensions) + 1)]
@@ -89,6 +91,8 @@ def cost_report_sql(dimensions: list[str]) -> tuple[str, str]:
     totals = "SELECT " + _first.lstrip() + "\n" + _rest
     totals += "\nORDER BY cost_usd DESC\nLIMIT 1001;"
     return rows, totals
+
+
 
 class PostgresTx:
     def __init__(self, conn, actor: str, now: datetime):
@@ -442,6 +446,7 @@ FOR UPDATE SKIP LOCKED;""",
         return result.rowcount
 
 
+
     def cost_report(self, dimensions: list[str], filters: dict) -> tuple[list[dict], dict]:
         """10.3: the rows and totals statements of 9.5 with the given filters."""
         rows_sql, totals_sql = cost_report_sql(dimensions)
@@ -458,6 +463,8 @@ FOR UPDATE SKIP LOCKED;""",
 FROM runs WHERE parameters_hash = ANY(%(hashes)s) ORDER BY parameters_hash, id DESC""",
             {"hashes": hashes}).fetchall()
         return {r["parameters_hash"]: r["parameters"] for r in rows}
+
+
 
 class PostgresStore:
     def __init__(self, database_url: str, min_size: int = 2, max_size: int = 10):

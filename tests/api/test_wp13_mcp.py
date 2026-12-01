@@ -519,3 +519,91 @@ def test_ac_77_claim_next_nulls(client, mcp_port, new_user):
                    headers=owner["headers"])
     assert r.status_code == 200, r.text
     assert r.json()["status"] == "open"
+
+
+# --- AC-75: the four tools in sequence ----------------------------------------
+
+
+def test_ac_75_sequence(client, mcp_port, new_user, new_project):
+    owner = new_user(role="owner")
+    project = new_project()
+    worker = api_agent(client, owner)
+    t = policy_ticket(client, owner, project)
+
+    me = mcp_ok(mcp_port, worker, "whoami")
+    r = client.get("/api/v1/auth/me", headers=worker["headers"])
+    assert r.status_code == 200, r.text
+    assert me == r.json()
+    assert me["principal"] == worker["ref"]
+
+    out = mcp_ok(mcp_port, worker, "claim_next")
+    assert list(out.keys()) == ["ticket", "run"]
+    assert list(out["ticket"].keys()) == TICKET_KEYS
+    assert list(out["run"].keys()) == RUN_KEYS
+    assert out["ticket"]["id"] == t["id"]
+    assert out["ticket"]["status"] == "in_progress"
+    assert out["ticket"]["claimant_run_id"] == out["run"]["id"]
+    rest_ticket = get_ticket(client, owner["headers"], t)
+    del rest_ticket["runs"]
+    assert out["ticket"] == rest_ticket
+    rest_run = get_run(client, owner["headers"], out["run"]["id"])
+    del rest_run["generations"]
+    assert out["run"] == rest_run
+    assert out["run"]["agent_id"] == worker["id"]
+
+    comment = mcp_ok(mcp_port, worker, "add_comment", ticket_id=t["ref"],
+                     body="first note")
+    r = client.get("/api/v1/tickets/{}/comments".format(t["id"]),
+                   headers=owner["headers"])
+    assert r.status_code == 200, r.text
+    assert comment == r.json()["items"][0]
+    assert comment["body"] == "first note"
+    assert comment["created_by"] == worker["ref"]
+
+    done = mcp_ok(mcp_port, worker, "complete_run", run_id=out["run"]["id"],
+                  result_summary="did it",
+                  artifacts=[{"label": "pr", "url": "https://example.com/1"}])
+    assert list(done.keys()) == ["ticket", "run"]
+    assert done["ticket"]["status"] == "in_review"
+    assert done["run"]["state"] == "completed"
+    assert done["run"]["success_claimed"] is True
+    assert done["run"]["result_summary"] == "did it"
+    assert done["run"]["artifacts"] == [
+        {"label": "pr", "url": "https://example.com/1"}]
+    rest_ticket = get_ticket(client, owner["headers"], t)
+    del rest_ticket["runs"]
+    assert done["ticket"] == rest_ticket
+    rest_run = get_run(client, owner["headers"], done["run"]["id"])
+    del rest_run["generations"]
+    assert done["run"] == rest_run
+
+    r = client.get("/api/v1/tickets/{}/events".format(t["id"]),
+                   headers=owner["headers"])
+    assert r.status_code == 200, r.text
+    events = r.json()["items"]
+    kinds = [e["kind"] for e in events]
+    assert kinds[:4] == ["run_completed", "commented", "claimed", "created"]
+    for e in events[:3]:
+        assert e["created_by"] == worker["ref"]
+
+
+def test_ac_75_claim_next_filters(client, mcp_port, new_user, new_project):
+    owner = new_user(role="owner")
+    first = new_project()
+    second = new_project()
+    worker = api_agent(client, owner)
+    task = api_ticket(client, owner, first, type="task")
+    bug = api_ticket(client, owner, second, type="bug")
+    out = mcp_ok(mcp_port, worker, "claim_next", type="bug")
+    assert out["ticket"]["id"] == bug["id"]
+    out = mcp_ok(mcp_port, worker, "claim_next", project_id=first["key"])
+    assert out["ticket"]["id"] == task["id"]
+
+
+# --- 6.1 line 11: /mcp redirects to /mcp/ --------------------------------------
+
+
+def test_s61_redirect(client):
+    r = client.post("/mcp", json={}, follow_redirects=False)
+    assert r.status_code == 307
+    assert r.headers["location"].endswith("/mcp/")

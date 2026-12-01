@@ -253,7 +253,11 @@ def list_runs(store, principal, ticket_id: str | None, project_id: str | None,
         if principal.kind == "user":
             filters["project_ids"] = tx.visible_project_ids(principal.row)
         rows = tx.find_runs(filters, limit=limit + 1, before=cursor)
-        return page(rows, limit, lambda r: run_objects(tx, [r])[0])
+        extra = len(rows) > limit
+        page_rows = rows[:limit]
+        objects = run_objects(tx, page_rows)
+        next_cursor = page_rows[-1]["id"] if extra else None
+        return {"items": objects, "next_cursor": next_cursor}
 
 
 def heartbeat(store, principal, run_id: str, usage: dict | None) -> dict:

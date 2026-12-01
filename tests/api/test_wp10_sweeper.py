@@ -251,15 +251,19 @@ def sweep(store, timeout=120):
                                heartbeat_timeout_seconds=timeout))
 
 
-def hold(client, admin, member, project, worker=None, **fields):
-    """A ticket claimed by a worker: (ticket, run, worker)."""
-    ticket = api_ticket(client, member, project, **fields)
+def hold(client, admin, member, project, worker=None, ticket=None,
+         **fields):
+    """A ticket claimed by a worker: (ticket, run, worker).
+
+    With no ticket, one is created through the API first.
+    """
+    if ticket is None:
+        ticket = api_ticket(client, member, project, **fields)
     if worker is None:
         worker = api_agent(client, admin)
     r = claim(client, worker, ticket)
     assert r.status_code == 201, r.text
-    body = r.json()
-    run = body["run"]
+    run = r.json()["run"]
     return ticket, run, worker
 
 
@@ -572,3 +576,120 @@ def test_ac_59_m_stale_running_run_ids(client, store, new_user, new_project):
     assert stale(FIXED + timedelta(seconds=21)) == sorted(
         [r1["id"], r2["id"], r3["id"]])
     assert stale(FIXED) == []
+
+
+# --- AC-60 the fifth timeout -------------------------------------------------
+
+
+def test_ac_60_a_five_real_timeouts(client, store, new_user, new_project):
+    """4.5: the fifth timeout is needs_human, and that stops the work."""
+    at(0)
+    A = new_user(role="admin")
+    M = new_user(role="member")
+    P = new_project(key="PRJ", grants={M["id"]: "member"})
+    api_agent(client, A, tier=4)
+    W = api_agent(client, A, tier=2)
+    ticket = api_ticket(client, M, P)
+    for n in range(1, 6):
+        at((n - 1) * 200)
+        r = claim(client, W, ticket)
+        assert r.status_code == 201, r.text
+        at((n - 1) * 200 + 121)
+        assert sweep(store) == 1
+        t = get_ticket(client, M["headers"], ticket)
+        if n < 5:
+            assert t["status"] == "open"
+            assert t["timeout_count"] == n
+            events = events_of(client, M["headers"], ticket)
+            last = events[-1]
+            assert last["kind"] == "run_abandoned"
+            assert last["detail"] == {"status_from": "in_progress",
+                                      "status_to": "open",
+                                      "timeout_count": n}
+    t = get_ticket(client, M["headers"], ticket)
+    assert t["status"] == "needs_human"
+    assert t["timeout_count"] == 5
+    assert t["claimant_run_id"] is None
+    assert t["min_tier"] == 2
+    assert t["attempt_count"] == 0
+    events = events_of(client, M["headers"], ticket)
+    last = events[-1]
+    assert last["kind"] == "run_abandoned"
+    assert last["detail"] == {"status_from": "in_progress",
+                              "status_to": "needs_human",
+                              "timeout_count": 5}
+    assert len(t["runs"]) == 5
+    for run in t["runs"]:
+        assert run["state"] == "abandoned"
+    assert "escalated" not in kinds(client, M["headers"], ticket)
+    body = expect_error(claim(client, W, ticket), 409, "ticket_not_open")
+    assert body["error"]["details"] == {"status": "needs_human"}
+    r = claim_next(client, W)
+    assert r.status_code == 204
+
+
+def test_ac_60_b_count_decides(client, store, new_user, new_project):
+    """4.5: the count decides, not the history."""
+    at(0)
+    A = new_user(role="admin")
+    M = new_user(role="member")
+    P = new_project(key="PRJ", grants={M["id"]: "member"})
+    tx, _, _ = hold(client, A, M, P)
+    ty, _, _ = hold(client, A, M, P)
+    # no endpoint can make a ticket in_progress with a timeout count
+    store_update(store, "tickets", tx["id"], status="open",
+                 claimant_run_id=None, timeout_count=3)
+    store_update(store, "tickets", ty["id"], status="open",
+                 claimant_run_id=None, timeout_count=4)
+    t_x, r_x, w_x = hold(client, A, M, P, ticket=tx)
+    t_y, r_y, w_y = hold(client, A, M, P, ticket=ty)
+    at(121)
+    assert sweep(store) == 2
+    t = get_ticket(client, M["headers"], tx)
+    assert t["status"] == "open"
+    assert t["timeout_count"] == 4
+    t = get_ticket(client, M["headers"], ty)
+    assert t["status"] == "needs_human"
+    assert t["timeout_count"] == 5
+
+
+def test_ac_60_c_min_tier_and_attempts_alone(client, store, new_user,
+                                             new_project):
+    """4.5: min_tier and attempt_count are left alone at other values."""
+    at(0)
+    A = new_user(role="admin")
+    M = new_user(role="member")
+    P = new_project(key="PRJ", grants={M["id"]: "member"})
+    ticket, _, _ = hold(client, A, M, P, min_tier=3)
+    # no endpoint can make a ticket in_progress with these counts
+    store_update(store, "tickets", ticket["id"], status="open",
+                 claimant_run_id=None, timeout_count=4, attempt_count=3)
+    W3 = api_agent(client, A, tier=3)
+    t, r, _ = hold(client, A, M, P, worker=W3, ticket=ticket)
+    at(121)
+    assert sweep(store) == 1
+    t = get_ticket(client, M["headers"], ticket)
+    assert t["status"] == "needs_human"
+    assert t["min_tier"] == 3
+    assert t["attempt_count"] == 3
+    assert t["timeout_count"] == 5
+
+
+def test_ac_60_d_reopen_brings_it_back(client, store, new_user, new_project):
+    """4.2: a person's reopen clears the timeout count."""
+    at(0)
+    A = new_user(role="admin")
+    M = new_user(role="member")
+    P = new_project(key="PRJ", grants={M["id"]: "member"})
+    ty = api_ticket(client, M, P)
+    store_update(store, "tickets", ty["id"], timeout_count=4)
+    t_y, r_y, _ = hold(client, A, M, P, ticket=ty)
+    at(121)
+    assert sweep(store) == 1
+    assert get_ticket(client, M["headers"], ty)["status"] == "needs_human"
+    r = ticket_action(client, M, ty, "reopen")
+    assert r.status_code == 200, r.text
+    assert r.json()["status"] == "open"
+    assert r.json()["timeout_count"] == 0
+    r = claim(client, api_agent(client, A), ty)
+    assert r.status_code == 201, r.text

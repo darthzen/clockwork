@@ -1167,3 +1167,170 @@ def test_s62_tool_acts_as_the_token(client, mcp_port, new_user, new_project):
     out = mcp_ok(mcp_port, w1, "complete_run", run_id=run_id,
                  result_summary="did it")
     assert out["run"]["id"] == run_id
+
+
+# --- 6.2: validation ------------------------------------------------------------
+
+
+def bad(port, headers, tool, **args):
+    result = mcp_call(port, headers, tool, **args)
+    assert result.is_error, result.content[0].text
+    assert result.content[0].text.startswith(
+        "Error executing tool %s: " % tool), result.content[0].text
+    return result.content[0].text
+
+
+def test_s62_validation_failed_field_rules(client, mcp_port, new_user,
+                                           new_project):
+    owner = new_user(role="owner")
+    project = new_project()
+    member = new_user(role="member")
+    r = client.post("/api/v1/projects/{}/permissions".format(project["id"]),
+                    headers=owner["headers"],
+                    json={"user_id": member["id"], "role": "member"})
+    assert r.status_code in (200, 201), r.text
+    worker = api_agent(client, owner)
+    verifier = api_agent(client, owner, role="verifier")
+    t = policy_ticket(client, owner, project, check=True)
+    run_id = in_review(client, worker, t)
+    text = mcp_err(mcp_port, bearer(member), "add_comment",
+                   "validation_failed", ticket_id=t["ref"], body="   ")
+    assert "body" in text
+    text = mcp_err(mcp_port, bearer(worker), "create_ticket",
+                   "validation_failed", project_id=project["key"],
+                   title="", acceptance_criteria="works")
+    assert "title" in text
+    text = mcp_err(mcp_port, bearer(worker), "create_ticket",
+                   "validation_failed", project_id=project["key"],
+                   title="x", acceptance_criteria="works",
+                   labels=["Bad Label"])
+    assert "labels.0" in text
+    text = mcp_err(mcp_port, bearer(worker), "create_ticket",
+                   "validation_failed", project_id=project["key"],
+                   title="x", acceptance_criteria="works",
+                   type="Not A Type")
+    assert "type" in text
+    text = mcp_err(mcp_port, bearer(worker), "claim_next",
+                   "validation_failed", min_tier_at_least=9)
+    assert "min_tier_at_least" in text
+    r = claim(client, worker, policy_ticket(client, owner, project))
+    assert r.status_code == 201, r.text
+    running_id = r.json()["run"]["id"]
+    text = mcp_err(mcp_port, bearer(worker), "complete_run",
+                   "validation_failed", run_id=running_id,
+                   result_summary=" ")
+    assert "result_summary" in text
+    text = mcp_err(mcp_port, bearer(worker), "complete_run",
+                   "validation_failed", run_id=running_id,
+                   result_summary="did it",
+                   artifacts=[{"label": "a", "url": ""}])
+    assert "artifacts.0.url" in text
+    r = claim(client, worker, api_ticket(client, owner, project))
+    assert r.status_code == 201, r.text
+    running_id2 = r.json()["run"]["id"]
+    text = mcp_err(mcp_port, bearer(worker), "fail_run", "validation_failed",
+                   run_id=running_id2, error="")
+    assert "error" in text
+    r = claim(client, worker, api_ticket(client, owner, project))
+    assert r.status_code == 201, r.text
+    running_id3 = r.json()["run"]["id"]
+    text = mcp_err(mcp_port, bearer(worker), "block_ticket",
+                   "validation_failed", ticket_id=r.json()["ticket"]["ref"],
+                   reason="")
+    assert "reason" in text
+    text = mcp_err(mcp_port, bearer(verifier), "record_verdict",
+                   "validation_failed", run_id=run_id, passed=True,
+                   score=101)
+    assert "score" in text
+    # afterwards nothing was written
+    r = client.get("/api/v1/tickets/{}/comments".format(t["id"]),
+                   headers=owner["headers"])
+    assert r.status_code == 200, r.text
+    assert r.json()["items"] == []
+    r = client.get("/api/v1/tickets", headers=owner["headers"])
+    assert r.status_code == 200, r.text
+    assert len(r.json()["items"]) == 4
+    run = get_run(client, owner["headers"], running_id)
+    assert run["state"] == "running"
+    assert get_run(client, owner["headers"], run_id)["verdict"] is None
+
+
+def test_s62_strings_are_trimmed(client, mcp_port, new_user, new_project):
+    owner = new_user(role="owner")
+    project = new_project()
+    member = new_user(role="member")
+    r = client.post("/api/v1/projects/{}/permissions".format(project["id"]),
+                    headers=owner["headers"],
+                    json={"user_id": member["id"], "role": "member"})
+    assert r.status_code in (200, 201), r.text
+    worker = api_agent(client, owner)
+    t = api_ticket(client, owner, project)
+    out = mcp_ok(mcp_port, member, "add_comment", ticket_id=t["ref"],
+                 body="  hello  ")
+    assert out["body"] == "hello"
+    out = mcp_ok(mcp_port, worker, "create_ticket",
+                 project_id=project["key"], title="  Trim me  ",
+                 acceptance_criteria="works")
+    assert out["title"] == "Trim me"
+
+
+def test_s62_unauthenticated_before_validation(client, mcp_port, new_user,
+                                               new_project):
+    owner = new_user(role="owner")
+    project = new_project()
+    worker = api_agent(client, owner)
+    t = policy_ticket(client, owner, project, check=True)
+    run_id = in_review(client, worker, t)
+    mcp_err(mcp_port, NO_TOKEN, "add_comment", "unauthenticated",
+            ticket_id=t["ref"], body="   ")
+    mcp_err(mcp_port, NO_TOKEN, "record_verdict", "unauthenticated",
+            run_id=run_id, passed=True, score=101)
+
+
+def test_s62_wrong_type_or_missing_argument(client, mcp_port, new_user,
+                                            new_project):
+    owner = new_user(role="owner")
+    project = new_project()
+    worker = api_agent(client, owner)
+    verifier = api_agent(client, owner, role="verifier")
+    t = policy_ticket(client, owner, project, check=True)
+    run_id = in_review(client, worker, t)
+    bad(mcp_port, bearer(worker), "add_comment", ticket_id=t["ref"])
+    bad(mcp_port, bearer(verifier), "record_verdict", run_id=run_id,
+        passed="yes", score=90)
+    bad(mcp_port, bearer(verifier), "record_verdict", run_id=run_id,
+        passed=1, score=90)
+    bad(mcp_port, bearer(worker), "record_check_result", run_id=run_id,
+        exit_code="0")
+    bad(mcp_port, bearer(worker), "list_runs", limit=500)
+    bad(mcp_port, bearer(worker), "list_runs", state="bogus")
+    bad(mcp_port, bearer(worker), "list_runs", awaiting="me")
+    bad(mcp_port, bearer(worker), "list_tickets", limit=0)
+    bad(mcp_port, bearer(worker), "list_events", after=-1)
+    bad(mcp_port, bearer(worker), "list_projects", status="deleted")
+    # afterwards: no comment, no verdict, no check result
+    r = client.get("/api/v1/tickets/{}/comments".format(t["id"]),
+                   headers=owner["headers"])
+    assert r.status_code == 200, r.text
+    assert r.json()["items"] == []
+    run = get_run(client, owner["headers"], run_id)
+    assert run["verdict"] is None
+    assert run["check_result"] is None
+
+
+def test_s62_unknown_tool(client, mcp_port, new_user, new_project):
+    owner = new_user(role="owner")
+    project = new_project()
+    worker = api_agent(client, owner)
+    t = api_ticket(client, owner, project)
+    r = claim(client, worker, t)
+    assert r.status_code == 201, r.text
+    run_id = r.json()["run"]["id"]
+    before = get_run(client, owner["headers"], run_id)["last_heartbeat_at"]
+    result = mcp_call(mcp_port, bearer(worker), "heartbeat", run_id=run_id)
+    assert result.is_error, result.content[0].text
+    result = mcp_call(mcp_port, bearer(worker), "report_usage",
+                      run_id=run_id)
+    assert result.is_error, result.content[0].text
+    after = get_run(client, owner["headers"], run_id)["last_heartbeat_at"]
+    assert before == after

@@ -487,3 +487,195 @@ def test_ac_79_empty(client, new_user):
     for section_id in ("running", "review", "attention", "events"):
         assert '<section id="' + section_id + '">' in text, section_id
     assert refs(text) == set()
+
+
+# --- AC-80: the tickets table -------------------------------------------------
+
+def test_ac_80_table_lists_refs(client, store, new_user, new_agent,
+                                new_project, new_ticket):
+    s = scene(client, store, new_user, new_agent, new_project, new_ticket)
+    member = s["member"]
+    label(store, s["tickets"]["VIS-005"], ["alpha", "beta"])
+    with store.transaction("system") as tx:
+        tx.update("tickets", {"id": s["tickets"]["VIS-005"]["id"]},
+                  {"assignee_agent_id": s["agents"]["VIS-001"]["id"]})
+    t = page(client, member, "/ui/tickets")
+    assert refs(element(t, "tickets")) == {
+        "VIS-001", "VIS-002", "VIS-003", "VIS-004", "VIS-005",
+        "OTH-001", "OTH-002", "OTH-003", "OTH-004", "OTH-005"}
+    assert "HID" not in t
+    assert 'id="ticket-table"' in t
+    assert 'id="board"' not in t
+    row = [piece for piece in rows(t) if "VIS-005" in piece]
+    assert len(row) == 1, len(row)
+    row = row[0]
+    assert '<a href="/ui/tickets/VIS-005">VIS-005</a>' in row
+    for needle in ("VIS open", "bug", "open", "high", "0 of 3", "alpha",
+                   "beta", "2026-12-01 12:00"):
+        assert needle in row, needle
+    assert agent_name(client, member, s["agents"]["VIS-001"]) in row
+    row1 = [piece for piece in rows(t) if "VIS-001" in piece][0]
+    assert "&lt;b&gt;bold&lt;/b&gt;" in row1
+    assert "<b>bold</b>" not in row1
+    assert t.index("OTH-005") < t.index("VIS-001")
+
+
+def test_ac_80_filters(client, store, new_user, new_agent, new_project,
+                       new_ticket):
+    s = scene(client, store, new_user, new_agent, new_project, new_ticket)
+    member = s["member"]
+    label(store, s["tickets"]["VIS-005"], ["alpha"])
+    label(store, s["tickets"]["HID-005"], ["alpha"])
+    with store.transaction("system") as tx:
+        tx.update("tickets", {"id": s["tickets"]["VIS-005"]["id"]},
+                  {"assignee_agent_id": s["agents"]["VIS-001"]["id"]})
+        tx.update("tickets", {"id": s["tickets"]["HID-005"]["id"]},
+                  {"assignee_agent_id": s["agents"]["VIS-001"]["id"]})
+    vis = {"VIS-001", "VIS-002", "VIS-003", "VIS-004", "VIS-005"}
+    oth = {"OTH-001", "OTH-002", "OTH-003", "OTH-004", "OTH-005"}
+    cases = [
+        ({"project": "VIS"}, vis),
+        ({"project": s["projects"]["VIS"]["id"]}, vis),
+        ({"status": "blocked"}, {"VIS-004", "OTH-004"}),
+        ({"type": "bug"}, {"VIS-005", "OTH-005"}),
+        ({"priority": "high"}, {"VIS-005", "OTH-005"}),
+        ({"label": "alpha"}, {"VIS-005"}),
+        ({"assignee": s["agents"]["VIS-001"]["id"]}, {"VIS-005"}),
+        ({"ready": "true"}, {"VIS-005", "OTH-005"}),
+        ({"ready": "false"}, vis | oth - {"VIS-005", "OTH-005"}),
+        ({"project": "OTH", "status": "in_review"}, {"OTH-002"}),
+        ({"project": "VIS", "status": ""}, vis),
+        ({"status": "bogus"}, set()),
+        ({"project": "NOPE"}, set()),
+        ({"project": "HID"}, set()),
+        ({"project": s["projects"]["HID"]["id"]}, set()),
+    ]
+    for params, want in cases:
+        t = page(client, member, "/ui/tickets", **params)
+        assert refs(element(t, "tickets")) == want, (params, want)
+        assert "HID" not in t, (params, t[:300])
+        assert 'id="filters"' in t, params
+    t = page(client, member, "/ui/tickets", project="VIS")
+    opt = re.search(r'<option[^>]*value="VIS"[^>]*>', t)
+    assert opt is not None
+    assert re.search(r'<option[^>]*value="VIS"[^>]*selected', opt.group(0)) \
+        or re.search(r'<option[^>]*selected[^>]*value="VIS"[^>]*>', opt.group(0))
+
+
+def test_ac_80_paging(client, store, new_user, new_agent, new_project,
+                      new_ticket):
+    member = new_user(role="member")
+    pag = new_project(key="PAG", grants={member["id"]: "member"})
+    oth = new_project(key="OTH", grants={member["id"]: "member"})
+    many(new_ticket, pag, 55)
+    many(new_ticket, oth, 3)
+    t1 = page(client, member, "/ui/tickets", project="PAG")
+    assert len(rows(t1)) == 50
+    m = re.search(r'id="next-page" href="([^"]+)"', t1)
+    assert m is not None
+    url = html.unescape(m.group(1))
+    assert url.startswith("/ui/tickets?")
+    assert "project=PAG" in url
+    assert "cursor=" in url
+    r = client.get(url, headers=ui(member), follow_redirects=False)
+    assert r.status_code == 200, r.text[:300]
+    t2 = r.text
+    assert len(rows(t2)) == 5
+    assert 'id="next-page"' not in t2
+    all_refs = refs(element(t1, "tickets")) | refs(element(t2, "tickets"))
+    assert len(all_refs) == 55
+    assert all(r.startswith("PAG-") for r in all_refs)
+    t = page(client, member, "/ui/tickets")
+    assert len(rows(t)) == 50
+
+
+def test_ac_80_board(client, store, new_user, new_agent, new_project,
+                     new_ticket):
+    s = scene(client, store, new_user, new_agent, new_project, new_ticket)
+    member = s["member"]
+    t = page(client, member, "/ui/tickets", layout="board")
+    assert re.findall(r'data-status="([a-z_]+)"', t) == STATUSES
+    assert 'id="board"' in t
+    assert 'id="ticket-table"' not in t
+    assert refs(column(t, "open")) == {"VIS-005", "OTH-005"}
+    assert refs(column(t, "in_progress")) == {"VIS-001", "OTH-001"}
+    assert refs(column(t, "in_review")) == {"VIS-002", "OTH-002"}
+    assert refs(column(t, "needs_human")) == {"VIS-003", "OTH-003"}
+    assert refs(column(t, "blocked")) == {"VIS-004", "OTH-004"}
+    assert refs(column(t, "done")) == set()
+    assert refs(column(t, "cancelled")) == set()
+    open_col = column(t, "open")
+    assert "VIS open" in open_col
+    assert "high" in open_col
+    assert "HID" not in t
+    board = element(t, "board")
+    assert "<form" not in board
+    assert "draggable" not in board
+    assert "<button" not in board
+    t = page(client, member, "/ui/tickets", layout="board", project="VIS")
+    union = set()
+    for status in STATUSES:
+        union |= refs(column(t, status))
+    assert union == {"VIS-001", "VIS-002", "VIS-003", "VIS-004", "VIS-005"}
+    t = page(client, member, "/ui/tickets", layout="bogus")
+    assert 'id="ticket-table"' in t
+    assert 'id="board"' not in t
+
+
+def test_ac_80_board_limit(client, store, new_user, new_agent, new_project,
+                           new_ticket):
+    member = new_user(role="member")
+    big = new_project(key="BIG", grants={member["id"]: "member"})
+    many(new_ticket, big, 200)
+    t = page(client, member, "/ui/tickets", layout="board", project="BIG")
+    assert len(re.findall(r"\bBIG-\d{3,}\b", t)) == 200
+    assert 'id="board-more"' not in t
+    new_ticket(big)
+    t = page(client, member, "/ui/tickets", layout="board", project="BIG")
+    assert len(re.findall(r"\bBIG-\d{3,}\b", t)) == 200
+    assert '<p id="board-more">Showing 200 tickets; more exist.</p>' in t
+
+
+def test_ac_80_no_form_works_a_ticket(client, store, new_user, new_agent,
+                                      new_project, new_ticket):
+    s = scene(client, store, new_user, new_agent, new_project, new_ticket)
+    member = s["member"]
+    texts = []
+    r = client.get("/ui/login", follow_redirects=False)
+    assert r.status_code == 200
+    texts.append(r.text)
+    texts.append(page(client, member, "/ui/activity"))
+    texts.append(page(client, member, "/ui/tickets"))
+    texts.append(page(client, member, "/ui/tickets", layout="board"))
+    texts.append(page(client, member, "/ui/fragments/activity"))
+    texts.append(page(client, member, "/ui/fragments/tickets"))
+    combined = "\n".join(texts)
+    for form in re.findall(r"<form[^>]*>", combined):
+        if 'method="post"' in form:
+            assert 'action="/ui/login"' in form or 'action="/ui/logout"' in form, form
+    for attr in ("action", "hx-post", "hx-put", "hx-delete", "formaction"):
+        for value in re.findall(attr + r'="([^"]*)"', combined):
+            assert not re.search(r"claim|complete|fail|heartbeat|usage", value), \
+                (attr, value)
+    assert "hx-post" not in combined
+
+
+def test_ac_80_roles_can_watch(client, store, new_user, new_agent,
+                               new_project, new_ticket):
+    s = scene(client, store, new_user, new_agent, new_project, new_ticket)
+    vis_refs = {"VIS-001", "VIS-002", "VIS-003", "VIS-004", "VIS-005"}
+    viewer = new_user(role="viewer")
+    t = page(client, viewer, "/ui/tickets")
+    assert refs(element(t, "tickets")) == vis_refs
+    outsider = new_user(role="none")
+    with store.transaction("system") as tx:
+        tx.insert("project_permissions", {
+            "project_id": s["projects"]["VIS"]["id"],
+            "user_id": outsider["id"],
+            "role": "viewer",
+        })
+    t = page(client, outsider, "/ui/tickets")
+    assert refs(element(t, "tickets")) == vis_refs
+    t = page(client, outsider, "/ui/activity")
+    assert refs(t) <= vis_refs
+    assert "VIS-001" in refs(t)

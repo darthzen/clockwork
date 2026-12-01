@@ -1741,6 +1741,7 @@ def test_ac_86_users_page_and_forms(client, store, new_user, new_agent,
                     json={"email": "new@example.com",
                           "password": "correct-horse-battery"})
     assert r.status_code == 200, r.text[:300]
+    login_token = r.json()["token"]
     r = client.get("/api/v1/users", headers=admin["headers"])
     assert r.status_code == 200, r.text[:300]
     created = [row for row in r.json()["items"]
@@ -1765,7 +1766,12 @@ def test_ac_86_users_page_and_forms(client, store, new_user, new_agent,
     created = [row for row in r.json()["items"]
                if row["email"] == "new@example.com"][0]
     assert created["is_active"] is False
-    tok = r_new_token(client, "new@example.com")
+    # A session token minted while the user was active: the login above (line
+    # 1741) returned one, and /api/v1/auth/me rechecks is_active at request time
+    # (clockwork/auth.py principal_from_token), so the 401 below is what
+    # deactivation must cause. The helper cannot re-log in here: login itself
+    # requires is_active (clockwork/services/users.py:18).
+    tok = login_token
     r = client.get("/api/v1/auth/me",
                    headers={"Authorization": "Bearer " + tok})
     assert r.status_code == 401, (r.status_code, r.text[:300])

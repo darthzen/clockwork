@@ -6,7 +6,10 @@ pages are checked as status, headers and strings, no browser.
 import base64
 import hashlib
 import html
+import concurrent.futures
 import re
+import threading
+import urllib.parse
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -679,3 +682,157 @@ def test_ac_80_roles_can_watch(client, store, new_user, new_agent,
     t = page(client, outsider, "/ui/activity")
     assert refs(t) <= vis_refs
     assert "VIS-001" in refs(t)
+
+
+# --- AC-81: fragments, hidden projects, locks ---------------------------------
+
+def test_ac_81_activity_fragment_is_the_page_markup(client, store, new_user,
+                                                    new_agent, new_project,
+                                                    new_ticket):
+    s = scene(client, store, new_user, new_agent, new_project, new_ticket)
+    member = s["member"]
+    clock.set_for_tests(T0 + timedelta(seconds=90))
+    full = page(client, member, "/ui/activity")
+    frag = page(client, member, "/ui/fragments/activity")
+    assert frag.strip() != ""
+    assert frag.strip() in full
+    assert "VIS-001" in frag
+    for section_id in ("running", "review", "attention", "events"):
+        assert '<section id="' + section_id + '">' in frag, section_id
+    for needle in ("<html", "<nav", "<form", "<script"):
+        assert needle not in frag, needle
+    assert re.search(
+        r'<div id="activity" hx-get="/ui/fragments/activity" '
+        r'hx-trigger="every 10s" hx-swap="innerHTML">', full)
+
+
+def test_ac_81_tickets_fragment_is_the_page_markup(client, store, new_user,
+                                                   new_agent, new_project,
+                                                   new_ticket):
+    s = scene(client, store, new_user, new_agent, new_project, new_ticket)
+    member = s["member"]
+    for params in ({},
+                   {"layout": "board"},
+                   {"project": "VIS", "status": "open"},
+                   {"project": "VIS", "layout": "board", "priority": "high"}):
+        full = page(client, member, "/ui/tickets", **params)
+        frag = page(client, member, "/ui/fragments/tickets", **params)
+        assert frag.strip() != ""
+        assert frag.strip() in full
+        assert refs(frag) == refs(element(full, "tickets"))
+        for needle in ("<form", "<nav", "<html"):
+            assert needle not in frag, needle
+        tag = re.search(r'<div id="tickets"[^>]*>', full).group(0)
+        hx = html.unescape(re.search(r'hx-get="([^"]*)"', tag).group(1))
+        assert "?" in hx, hx
+        got = urllib.parse.parse_qs(hx.split("?", 1)[1])
+        assert got == {k: [v] for k, v in params.items()}, (got, params)
+        assert 'hx-trigger="every 30s"' in tag
+        assert 'hx-swap="innerHTML"' in tag
+
+
+def test_ac_81_hidden_project_never_appears(client, store, new_user, new_agent,
+                                             new_project, new_ticket):
+    s = scene(client, store, new_user, new_agent, new_project, new_ticket)
+    member = s["member"]
+    label(store, s["tickets"]["HID-005"], ["alpha"])
+    label(store, s["tickets"]["VIS-005"], ["alpha"])
+    hid_id = s["projects"]["HID"]["id"]
+    param_sets = [
+        {"layout": "board"},
+        {"project": "HID"},
+        {"project": hid_id},
+        {"label": "alpha"},
+        {"status": "needs_human"},
+        {"type": "bug"},
+    ]
+    for url in ("/ui/activity", "/ui/fragments/activity", "/ui/tickets",
+                "/ui/fragments/tickets"):
+        t = page(client, member, url)
+        assert "HID" not in t, (url, t[:300])
+    for params in param_sets:
+        for url in ("/ui/tickets", "/ui/fragments/tickets"):
+            t = page(client, member, url, **params)
+            assert "HID" not in t, (url, params, t[:300])
+    with store.transaction("system") as tx:
+        tx.delete("project_permissions", {
+            "project_id": hid_id,
+            "user_id": member["id"],
+        })
+    t = page(client, member, "/ui/tickets", project="HID")
+    assert refs(element(t, "tickets")) == {
+        "HID-001", "HID-002", "HID-003", "HID-004", "HID-005"}
+    t = page(client, member, "/ui/activity")
+    assert "HID-001" in t
+
+
+def test_ac_81_fragments_need_a_session(client, store, new_user, new_agent,
+                                        new_project, new_ticket):
+    scene(client, store, new_user, new_agent, new_project, new_ticket)
+    r = client.get("/ui/fragments/tickets", params={"layout": "board"},
+                   follow_redirects=False)
+    to_login(r)
+    assert "VIS" not in r.text
+    r = client.get("/ui/tickets", params={"project": "VIS"},
+                   follow_redirects=False)
+    to_login(r)
+    assert "VIS" not in r.text
+
+
+def test_ac_81_pages_take_no_row_lock(client, store, new_user, new_agent,
+                                      new_project, new_ticket):
+    s = scene(client, store, new_user, new_agent, new_project, new_ticket)
+    member = s["member"]
+    ticket_id = s["tickets"]["VIS-001"]["id"]
+    run_id = s["runs"]["VIS-001"]["id"]
+    locked = threading.Event()
+    release = threading.Event()
+
+    def worker():
+        with store.transaction("system") as tx:
+            tx.get("tickets", {"id": ticket_id}, for_update=True)
+            tx.get("runs", {"id": run_id}, for_update=True)
+            locked.set()
+            assert release.wait(timeout=10)
+
+    with concurrent.futures.ThreadPoolExecutor(1) as pool:
+        future = pool.submit(worker)
+        assert locked.wait(timeout=10)
+        t = page(client, member, "/ui/activity")
+        assert "VIS-001" in t
+        t = page(client, member, "/ui/tickets")
+        assert "VIS-001" in t
+        t = page(client, member, "/ui/tickets", layout="board")
+        assert "VIS-001" in t
+        t = page(client, member, "/ui/fragments/activity")
+        assert "VIS-001" in t
+        t = page(client, member, "/ui/fragments/tickets")
+        assert "VIS-001" in t
+        assert not future.done()
+        release.set()
+        future.result(timeout=30)
+
+
+def test_ac_81_pages_write_nothing(client, store, new_user, new_agent,
+                                   new_project, new_ticket):
+    s = scene(client, store, new_user, new_agent, new_project, new_ticket)
+    member = s["member"]
+    r = client.get("/api/v1/events", params={"after": "latest"},
+                   headers=member["headers"])
+    assert r.status_code == 200, r.text[:300]
+    n = r.json()["next_after"]
+    r = client.get("/api/v1/tickets/VIS-001", headers=member["headers"])
+    assert r.status_code == 200, r.text[:300]
+    u = r.json()["updated_at"]
+    page(client, member, "/ui/activity")
+    page(client, member, "/ui/tickets")
+    page(client, member, "/ui/tickets", layout="board")
+    page(client, member, "/ui/fragments/activity")
+    page(client, member, "/ui/fragments/tickets")
+    r = client.get("/api/v1/events", params={"after": "latest"},
+                   headers=member["headers"])
+    assert r.status_code == 200, r.text[:300]
+    assert r.json()["next_after"] == n
+    r = client.get("/api/v1/tickets/VIS-001", headers=member["headers"])
+    assert r.status_code == 200, r.text[:300]
+    assert r.json()["updated_at"] == u

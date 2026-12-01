@@ -1112,3 +1112,58 @@ def test_s63_record_check_result_then_verdict(client, mcp_port, new_user,
             run_id=run_id2, passed=True, score=90)
     mcp_err(mcp_port, bearer(runner), "record_check_result",
             "not_in_review", run_id=run_id, exit_code=0)
+
+
+# --- 6.2: visibility through the tools ----------------------------------------
+
+
+def test_s62_hidden_project_through_every_reader(client, mcp_port, new_user,
+                                                 new_project):
+    w = world(client, new_user, new_project)
+    member, worker, hid, vis = w["member"], w["worker"], w["hid"], w["vis"]
+    mcp_err(mcp_port, bearer(member), "get_ticket", "not_found",
+            ticket_id=w["hid_open"]["ref"])
+    mcp_err(mcp_port, bearer(member), "get_run", "not_found",
+            run_id=w["hid_run"])
+    mcp_err(mcp_port, bearer(member), "add_comment", "not_found",
+            ticket_id=w["hid_open"]["ref"], body="x")
+    mcp_err(mcp_port, bearer(member), "create_ticket", "not_found",
+            project_id=hid["key"], title="x",
+            acceptance_criteria="y")
+    # the same four on the visible project succeed
+    out = mcp_ok(mcp_port, member, "get_ticket",
+                 ticket_id=w["vis_open"]["ref"])
+    assert out["id"] == w["vis_open"]["id"]
+    out = mcp_ok(mcp_port, member, "get_run", run_id=w["vis_run"])
+    assert out["id"] == w["vis_run"]
+    out = mcp_ok(mcp_port, member, "add_comment",
+                 ticket_id=w["vis_open"]["ref"], body="x")
+    assert out["body"] == "x"
+    out = mcp_ok(mcp_port, member, "create_ticket", project_id=vis["key"],
+                 title="x", acceptance_criteria="y")
+    assert out["project_key"] == vis["key"]
+    # agents see every project
+    out = mcp_ok(mcp_port, worker, "get_ticket",
+                 ticket_id=w["hid_open"]["ref"])
+    assert out["id"] == w["hid_open"]["id"]
+    out = mcp_ok(mcp_port, worker, "get_run", run_id=w["hid_run"])
+    assert out["id"] == w["hid_run"]
+
+
+def test_s62_tool_acts_as_the_token(client, mcp_port, new_user, new_project):
+    owner = new_user(role="owner")
+    project = new_project()
+    w1 = api_agent(client, owner)
+    w2 = api_agent(client, owner)
+    t = api_ticket(client, owner, project)
+    out = mcp_ok(mcp_port, w1, "claim_ticket", ticket_id=t["ref"])
+    run_id = out["run"]["id"]
+    me1 = mcp_ok(mcp_port, w1, "whoami")
+    assert me1["principal"] == w1["ref"]
+    me2 = mcp_ok(mcp_port, w2, "whoami")
+    assert me2["principal"] == w2["ref"]
+    mcp_err(mcp_port, bearer(w2), "complete_run", "forbidden",
+            run_id=run_id, result_summary="not my run")
+    out = mcp_ok(mcp_port, w1, "complete_run", run_id=run_id,
+                 result_summary="did it")
+    assert out["run"]["id"] == run_id

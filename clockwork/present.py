@@ -84,6 +84,16 @@ def event(row: dict, ticket_ref: str) -> dict:
     out["ticket_ref"] = ticket_ref
     return out
 
+def check_result(row: dict) -> dict:
+    """3.11: the check_results row in column order, datetimes via ts."""
+    return {k: ts(v) if k.endswith("_at") else v for k, v in row.items()}
+
+
+def verdict(row: dict) -> dict:
+    """3.11: the verdicts row in column order, datetimes via ts."""
+    return {k: ts(v) if k.endswith("_at") else v for k, v in row.items()}
+
+
 def run(row: dict, ticket_ref: str, agent_name: str, extras: dict) -> dict:
     """5.5: the runs row in column order, datetimes via ts, with
     ticket_ref, agent_name, check_result and verdict as the last keys.
@@ -92,13 +102,9 @@ def run(row: dict, ticket_ref: str, agent_name: str, extras: dict) -> dict:
     out["ticket_ref"] = ticket_ref
     out["agent_name"] = agent_name
     check = extras.get("check_result")
-    out["check_result"] = ({k: ts(v) if k.endswith("_at") else v
-                            for k, v in check.items()}
-                           if check is not None else None)
+    out["check_result"] = check_result(check) if check is not None else None
     verdict = extras.get("verdict")
-    out["verdict"] = ({k: ts(v) if k.endswith("_at") else v
-                       for k, v in verdict.items()}
-                      if verdict is not None else None)
+    out["verdict"] = verdict(verdict) if verdict is not None else None
     return out
 
 

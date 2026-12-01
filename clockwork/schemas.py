@@ -3,7 +3,8 @@
 from datetime import datetime
 from typing import Annotated
 
-from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, field_validator
+from pydantic import (BaseModel, BeforeValidator, ConfigDict, Field, StrictBool,
+                      StrictInt, field_validator)
 
 import json
 
@@ -320,3 +321,36 @@ class ReleaseBody(_Base):
 class BlockBody(_Base):
     reason: str = Field(min_length=1, max_length=4000)
     usage: UsageBody | None = None
+
+
+class ArtifactItem(_Base):
+    """2.10 line 188: each member a string of 1 to 2000 characters."""
+    label: str = Field(min_length=1, max_length=2000)
+    url: str = Field(min_length=1, max_length=2000)
+
+
+class CompleteBody(_Base):
+    """5.5 line 157: result_summary required; artifacts and usage or null."""
+    result_summary: str = Field(min_length=1, max_length=20000)
+    artifacts: list[ArtifactItem] | None = Field(default=None, max_length=20)
+    usage: UsageBody | None = None
+
+
+class FailBody(_Base):
+    """5.5 line 158: error required; result_summary and usage or null."""
+    error: str = Field(min_length=1, max_length=4000)
+    result_summary: str | None = Field(default=None, max_length=20000)
+    usage: UsageBody | None = None
+
+
+class CheckResultBody(_Base):
+    """5.6 line 206: exit_code a strict integer; output_tail or null."""
+    exit_code: StrictInt
+    output_tail: str | None = None
+
+
+class VerdictBody(_Base):
+    """5.6 line 207: passed a strict boolean; score 0 to 100; notes or null."""
+    passed: StrictBool
+    score: float = Field(ge=0, le=100)
+    notes: str | None = Field(default=None, max_length=4000)

@@ -161,3 +161,111 @@ def events(store, seeded):
     with store.transaction("system") as tx:
         return tx.find("ticket_events", {"ticket_id": seeded["ticket"]["id"]},
                        order_by="seq", descending=False)
+
+
+def _compute_costs(run, endpoint, price):
+    from clockwork.services.costs import compute_costs
+    return compute_costs(run, endpoint, price)
+
+
+# 8.3 price dict for the pure-function tests.
+PRICE_DICT_83 = price_dict("vendor/model-x", 0.50, 1.50, 0.05)
+
+
+def test_ac_32_cloud_example_8_3(store):
+    result = _compute_costs(run_dict(), endpoint_dict("cloud"), PRICE_DICT_83)
+    assert set(result) == {"cost_computed_usd", "throughput_tps",
+                           "shadow_cost_per_mtok", "cost_usd", "model_used"}
+    assert result["cost_computed_usd"] == pytest.approx(0.01145, abs=1e-8)
+    assert result["throughput_tps"] is None
+    assert result["shadow_cost_per_mtok"] is None
+    # no reported cost: cost_usd is the computed one.
+    assert result["cost_usd"] == pytest.approx(0.01145, abs=1e-8)
+
+
+def test_ac_32_cost_usd_prefers_verified_over_reported(store):
+    run = run_dict(cost_reported_usd=0.01145, cost_verified_usd=0.01161)
+    result = _compute_costs(run, endpoint_dict("cloud"), PRICE_DICT_83)
+    # 8.2 line 115: verified wins.
+    assert result["cost_usd"] == pytest.approx(0.01161, abs=1e-8)
+    assert result["cost_computed_usd"] == pytest.approx(0.01145, abs=1e-8)
+
+
+def test_ac_32_cost_usd_reported_when_no_verified(store):
+    run = run_dict(cost_reported_usd=0.02)
+    result = _compute_costs(run, endpoint_dict("cloud"), PRICE_DICT_83)
+    assert result["cost_usd"] == pytest.approx(0.02, abs=1e-8)
+    assert result["cost_computed_usd"] == pytest.approx(0.01145, abs=1e-8)
+
+
+def test_ac_32_cost_usd_zero_reported_is_a_value(store):
+    run = run_dict(cost_reported_usd=0.0)
+    result = _compute_costs(run, endpoint_dict("cloud"), PRICE_DICT_83)
+    # zero is a value, not "missing": it wins over the computed cost.
+    assert result["cost_usd"] == pytest.approx(0.0, abs=1e-8)
+    assert result["cost_computed_usd"] == pytest.approx(0.01145, abs=1e-8)
+
+
+def test_ac_32_local_example_8_4(store):
+    run = run_dict(inference_time_s=90)
+    endpoint = endpoint_dict("local", per_gpu_hour_usd=0.35, gpu_count=1)
+    result = _compute_costs(run, endpoint, None)
+    assert result["cost_computed_usd"] == pytest.approx(0.00875, abs=1e-8)
+    assert result["throughput_tps"] == pytest.approx(174.4444, abs=1e-8)
+    assert result["shadow_cost_per_mtok"] == pytest.approx(0.55732484, abs=1e-8)
+    assert result["cost_usd"] == pytest.approx(0.00875, abs=1e-8)
+
+
+def test_ac_32_local_two_gpus(store):
+    run = run_dict(inference_time_s=90)
+    endpoint = endpoint_dict("local", per_gpu_hour_usd=0.35, gpu_count=2)
+    result = _compute_costs(run, endpoint, None)
+    assert result["cost_computed_usd"] == pytest.approx(0.0175, abs=1e-8)
+    assert result["throughput_tps"] == pytest.approx(174.4444, abs=1e-8)
+    assert result["shadow_cost_per_mtok"] == pytest.approx(1.11464968, abs=1e-8)
+
+
+def test_ac_32_local_no_inference_time(store):
+    endpoint = endpoint_dict("local", per_gpu_hour_usd=0.35, gpu_count=1)
+    for seconds in (None, 0):
+        run = run_dict(inference_time_s=seconds)
+        result = _compute_costs(run, endpoint, None)
+        assert result["cost_computed_usd"] is None
+        assert result["throughput_tps"] is None
+        assert result["shadow_cost_per_mtok"] is None
+        assert result["cost_usd"] == pytest.approx(0.0, abs=1e-8)
+
+
+def test_ac_32_local_no_tokens_moved(store):
+    run = run_dict(tokens_input=0, tokens_output=0, tokens_cache_read=0,
+                   inference_time_s=90)
+    endpoint = endpoint_dict("local", per_gpu_hour_usd=0.35, gpu_count=1)
+    result = _compute_costs(run, endpoint, None)
+    assert result["cost_computed_usd"] == pytest.approx(0.00875, abs=1e-8)
+    assert result["throughput_tps"] is None
+    assert result["shadow_cost_per_mtok"] is None
+
+
+def test_ac_32_model_used_falls_back_down_the_chain(store):
+    endpoint = endpoint_dict("cloud")
+    # verified wins.
+    run = run_dict(model_used_verified="v/model", model_used_reported="r/model",
+                   model_requested="q/model")
+    assert _compute_costs(run, endpoint, None)["model_used"] == "v/model"
+    # then reported.
+    run = run_dict(model_used_reported="r/model", model_requested="q/model")
+    assert _compute_costs(run, endpoint, None)["model_used"] == "r/model"
+    # then requested.
+    run = run_dict(model_requested="q/model")
+    assert _compute_costs(run, endpoint, None)["model_used"] == "q/model"
+    # none set.
+    run = run_dict()
+    run["model_requested"] = None
+    assert _compute_costs(run, endpoint, None)["model_used"] is None
+
+
+def test_ac_32_cloud_zero_tokens_computes_zero(store):
+    run = run_dict(tokens_input=0, tokens_output=0, tokens_cache_read=0)
+    result = _compute_costs(run, endpoint_dict("cloud"), PRICE_DICT_83)
+    assert result["cost_computed_usd"] == pytest.approx(0.0, abs=1e-8)
+    assert result["cost_computed_usd"] is not None

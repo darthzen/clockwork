@@ -497,3 +497,412 @@ def rest_error(client, who, method, path, body=None):
 
 
 N = "/ui/tickets/VIS-001"
+
+
+def test_ac_83_comment(client, store, new_user, new_agent, new_project,
+                       new_ticket):
+    s = story(client, store, new_user, new_agent, new_project, new_ticket)
+    member = s["member"]
+    r = post(client, member, N + "/comments", body="via <form>", next=N)
+    went(r, N)
+    r = api(client, member, "GET", "/tickets/VIS-001/comments")
+    assert r.status_code == 200, r.text[:300]
+    items = r.json()["items"]
+    assert items[0]["body"] == "via <form>"
+    assert items[0]["created_by"] == member["ref"]
+    t = page(client, member, "/ui/tickets/VIS-001")
+    assert "via &lt;form&gt;" in t
+
+
+def test_ac_83_block_and_unblock(client, store, new_user, new_agent,
+                                 new_project, new_ticket):
+    s = story(client, store, new_user, new_agent, new_project, new_ticket)
+    member = s["member"]
+    vis = s["projects"]["VIS"]
+    t = new_ticket(vis, title="to block")
+    r = post(client, member, "/ui/tickets/{}/block".format(t["ref"]),
+             reason="waiting on <x>", next=N)
+    went(r, N)
+    tj = ticket_json(client, member, t["ref"])
+    assert tj["status"] == "blocked"
+    assert tj["blocked_reason"] == "waiting on <x>"
+    r = post(client, member, "/ui/tickets/{}/unblock".format(t["ref"]),
+             next=N)
+    went(r, N)
+    tj = ticket_json(client, member, t["ref"])
+    assert tj["status"] == "open"
+    assert tj["blocked_reason"] is None
+
+
+def test_ac_83_cancel_and_reopen(client, store, new_user, new_agent,
+                                 new_project, new_ticket):
+    s = story(client, store, new_user, new_agent, new_project, new_ticket)
+    member = s["member"]
+    vis = s["projects"]["VIS"]
+    t = new_ticket(vis, title="to cancel")
+    r = post(client, member, "/ui/tickets/{}/cancel".format(t["ref"]), next=N)
+    went(r, N)
+    assert ticket_json(client, member, t["ref"])["status"] == "cancelled"
+    r = post(client, member, "/ui/tickets/{}/reopen".format(t["ref"]), next=N)
+    went(r, N)
+    tj = ticket_json(client, member, t["ref"])
+    assert tj["status"] == "open"
+    assert tj["attempt_count"] == 0
+    t2 = new_ticket(vis, title="to cancel running")
+    agent = new_agent()
+    run = claim(client, agent, t2)
+    r = post(client, member, "/ui/tickets/{}/cancel".format(t2["ref"]), next=N)
+    went(r, N)
+    assert ticket_json(client, member, t2["ref"])["status"] == "cancelled"
+    r = api(client, member, "GET", "/runs/{}".format(run["id"]))
+    assert r.status_code == 200, r.text[:300]
+    assert r.json()["state"] == "released"
+
+
+def test_ac_83_release_run(client, store, new_user, new_agent, new_project,
+                           new_ticket):
+    s = story(client, store, new_user, new_agent, new_project, new_ticket)
+    member = s["member"]
+    vis = s["projects"]["VIS"]
+    t = new_ticket(vis, title="to release")
+    agent = new_agent()
+    run = claim(client, agent, t)
+    r = post(client, member, "/ui/runs/{}/release".format(run["id"]),
+             reason="stuck", next=N)
+    went(r, N)
+    r = api(client, member, "GET", "/runs/{}".format(run["id"]))
+    assert r.status_code == 200, r.text[:300]
+    assert r.json()["state"] == "released"
+    assert r.json()["release_reason"] == "stuck"
+    tj = ticket_json(client, member, t["ref"])
+    assert tj["status"] == "open"
+    assert tj["attempt_count"] == 0
+    t2 = new_ticket(vis, title="to release empty")
+    agent2 = new_agent()
+    run2 = claim(client, agent2, t2)
+    r = post(client, member, "/ui/runs/{}/release".format(run2["id"]),
+             reason="", next=N)
+    went(r, N)
+
+
+def test_ac_83_verdict(client, store, new_user, new_agent, new_project,
+                       new_ticket):
+    s = story(client, store, new_user, new_agent, new_project, new_ticket)
+    member = s["member"]
+    vis = s["projects"]["VIS"]
+    r = post(client, member, "/ui/runs/{}/verdict".format(s["run_b"]),
+             passed="yes", score="85", notes="fine <ok>", next=N)
+    went(r, N)
+    tj = ticket_json(client, member, "VIS-001")
+    assert tj["status"] == "done"
+    r = api(client, member, "GET", "/runs/{}".format(s["run_b"]))
+    assert r.status_code == 200, r.text[:300]
+    v = r.json()["verdict"]
+    assert v["passed"] is True
+    assert v["score"] == 85
+    assert v["notes"] == "fine <ok>"
+    assert v["created_by"] == member["ref"]
+    t2, run2 = in_review(client, new_agent, new_ticket, vis,
+                         machine_check_command=None, title="no check")
+    r = post(client, member, "/ui/runs/{}/verdict".format(run2["id"]),
+             passed="no", score="10", notes="", next=N)
+    went(r, N)
+    tj = ticket_json(client, member, t2["ref"])
+    assert tj["status"] == "open"
+    assert tj["attempt_count"] == 1
+    r = api(client, member, "GET", "/runs/{}".format(run2["id"]))
+    assert r.status_code == 200, r.text[:300]
+    assert r.json()["result"] == "rejected"
+    assert r.json()["verdict"]["notes"] is None
+
+
+def test_ac_83_check_result(client, store, new_user, new_agent, new_project,
+                            new_ticket):
+    s = story(client, store, new_user, new_agent, new_project, new_ticket)
+    member = s["member"]
+    vis = s["projects"]["VIS"]
+    t, run = in_review(client, new_agent, new_ticket, vis,
+                       machine_check_command="make test",
+                       title="check one")
+    r = post(client, member, "/ui/runs/{}/check-result".format(run["id"]),
+             exit_code="1", output_tail="2 failed", next=N)
+    went(r, N)
+    r = api(client, member, "GET", "/runs/{}".format(run["id"]))
+    assert r.status_code == 200, r.text[:300]
+    c = r.json()["check_result"]
+    assert c["exit_code"] == 1
+    assert c["passed"] is False
+    assert c["output_tail"] == "2 failed"
+    assert ticket_json(client, member, t["ref"])["status"] == "open"
+    t2, run2 = in_review(client, new_agent, new_ticket, vis,
+                         machine_check_command="make test",
+                         title="check two")
+    r = post(client, member, "/ui/runs/{}/check-result".format(run2["id"]),
+             exit_code="0", output_tail="", next=N)
+    went(r, N)
+    r = api(client, member, "GET", "/runs/{}".format(run2["id"]))
+    assert r.status_code == 200, r.text[:300]
+    assert r.json()["check_result"]["passed"] is True
+    assert ticket_json(client, member, t2["ref"])["status"] == "in_review"
+
+
+def test_ac_83_service_error_comes_back(client, store, new_user, new_agent,
+                                         new_project, new_ticket):
+    s = story(client, store, new_user, new_agent, new_project, new_ticket)
+    member = s["member"]
+    r = post(client, member, N + "/unblock", next=N)
+    e = refused(r, N)
+    assert e == rest_error(client, member, "POST", "/tickets/VIS-001/unblock",
+                           {})
+    r = client.get(r.headers["location"], headers=ui(member),
+                   follow_redirects=False)
+    assert r.status_code == 200, r.text[:300]
+    assert 'id="error-banner"' in r.text
+    assert html.escape(e) in r.text
+    r = post(client, member,
+             "/ui/runs/{}/check-result".format(s["run_b"]),
+             exit_code="0", output_tail="", next=N)
+    e = refused(r, N)
+    assert e == rest_error(client, member, "POST",
+                           "/runs/{}/check-result".format(s["run_b"]),
+                           {"exit_code": 0, "output_tail": ""})
+    r = post(client, member,
+             "/ui/runs/{}/release".format(s["run_b"]),
+             reason="again", next=N)
+    refused(r, N)
+
+
+def test_ac_83_bad_fields_are_refused_not_422(client, store, new_user,
+                                              new_agent, new_project,
+                                              new_ticket):
+    s = story(client, store, new_user, new_agent, new_project, new_ticket)
+    member = s["member"]
+    vis = s["projects"]["VIS"]
+    t = new_ticket(vis, title="bad fields")
+    url = "/ui/tickets/{}/block".format(t["ref"])
+    before = ticket_json(client, member, t["ref"])
+    n = seq(client, member)
+    for fields in ({"reason": "", "next": N},
+                   {"reason": "x" * 4001, "next": N}):
+        r = post(client, member, url, **fields)
+        refused(r, t["ref"])
+        assert ticket_json(client, member, t["ref"]) == before
+        assert seq(client, member) == n
+    r = post(client, member, "/ui/tickets/{}/comments".format(t["ref"]),
+             body="", next=N)
+    refused(r, t["ref"])
+    assert ticket_json(client, member, t["ref"]) == before
+    assert seq(client, member) == n
+    for fields in ({"score": "abc", "passed": "yes", "next": N},
+                   {"score": "101", "passed": "yes", "next": N},
+                   {"score": "50", "passed": "maybe", "next": N},
+                   {"score": "50", "next": N}):
+        r = post(client, member,
+                 "/ui/runs/{}/verdict".format(s["run_b"]), **fields)
+        refused(r, N)
+    t2, run2 = in_review(client, new_agent, new_ticket, vis,
+                         machine_check_command="make test",
+                         title="bad check")
+    for fields in ({"exit_code": "zero", "next": N},
+                   {"exit_code": "", "next": N},
+                   {"exit_code": "1.5", "next": N}):
+        r = post(client, member,
+                 "/ui/runs/{}/check-result".format(run2["id"]), **fields)
+        refused(r, t2["ref"])
+    before2 = ticket_json(client, member, t2["ref"])
+    assert ticket_json(client, member, t2["ref"]) == before2
+    assert seq(client, member) == n
+
+
+def test_ac_83_next_field(client, store, new_user, new_agent, new_project,
+                          new_ticket):
+    s = story(client, store, new_user, new_agent, new_project, new_ticket)
+    member = s["member"]
+    r = post(client, member, N + "/comments", body="a",
+             next="/ui/activity")
+    went(r, "/ui/activity")
+    r = post(client, member, N + "/comments", body="b",
+             next="/ui/tickets?status=open")
+    went(r, "/ui/tickets?status=open")
+    for nxt in ("https://evil.example/", "//evil.example/ui/",
+                "/api/v1/tickets", "ui/tickets"):
+        r = post(client, member, N + "/comments", body="c", next=nxt)
+        went(r, "/ui/activity")
+    r = post(client, member, N + "/comments", body="d")
+    went(r, "/ui/activity")
+    r = post(client, member, N + "/comments", body="",
+             next="/ui/tickets?status=open")
+    assert r.status_code == 303, (r.status_code, r.text[:300])
+    path, _, query = r.headers["location"].partition("?")
+    assert path == "/ui/tickets", r.headers["location"]
+    q = urllib.parse.parse_qs(query)
+    assert q["status"] == ["open"]
+    assert q.get("error"), r.headers["location"]
+
+
+def test_ac_83_edit_form(client, store, new_user, new_agent, new_project,
+                         new_ticket):
+    s = story(client, store, new_user, new_agent, new_project, new_ticket)
+    member = s["member"]
+    vis = s["projects"]["VIS"]
+    t = page(client, member, N + "/edit")
+    assert N + "/edit" in forms(t)
+    for name in ("title", "acceptance_criteria", "description", "type",
+                 "priority", "parent_id", "due_at", "estimate", "labels",
+                 "depends_on", "assignee_agent_id", "machine_check_command",
+                 "requires_verdict", "min_tier", "max_attempts",
+                 "metadata"):
+        assert 'name="{}"'.format(name) in t, name
+    assert 'value="Fix &lt;em&gt;login&lt;/em&gt;"' in t
+    assert "pytest -q" in t
+    t2 = new_ticket(vis, title="the dependency")
+    n0 = seq(client, member)
+    r = post(client, member, N + "/edit",
+             title="New title", acceptance_criteria="still works",
+             description="d2", type="bug", priority="low", parent_id="",
+             due_at="2026-12-24T00:00:00Z", estimate="2.5",
+             labels="beta, alpha", depends_on="VIS-002",
+             assignee_agent_id="", machine_check_command="",
+             requires_verdict="false", min_tier="3", max_attempts="7",
+             metadata='{"k": 1}', next=N)
+    went(r, N)
+    tj = ticket_json(client, member, "VIS-001")
+    assert tj["title"] == "New title"
+    assert tj["type"] == "bug"
+    assert tj["priority"] == "low"
+    assert tj["due_at"] == "2026-12-24T00:00:00.000Z"
+    assert tj["estimate"] == 2.5
+    assert sorted(tj["labels"]) == ["alpha", "beta"]
+    assert tj["depends_on"] == [t2["id"]]
+    assert tj["machine_check_command"] is None
+    assert tj["requires_verdict"] is False
+    assert tj["min_tier"] == 3
+    assert tj["max_attempts"] == 7
+    assert tj["metadata"] == {"k": 1}
+    assert tj["status"] == "in_review"
+    n1 = seq(client, member)
+    assert n1 == n0 + 1
+    r = post(client, member, N + "/edit",
+             title="New title", acceptance_criteria="still works",
+             description="d2", type="bug", priority="low", parent_id="",
+             due_at="2026-12-24T00:00:00Z", estimate="2.5",
+             labels="beta, alpha", depends_on="VIS-002",
+             assignee_agent_id="", machine_check_command="",
+             requires_verdict="false", min_tier="3", max_attempts="7",
+             metadata='{"k": 1}', next=N)
+    went(r, N)
+    assert seq(client, member) == n1
+
+
+def test_ac_83_edit_errors(client, store, new_user, new_agent, new_project,
+                           new_ticket):
+    s = story(client, store, new_user, new_agent, new_project, new_ticket)
+    member = s["member"]
+    before = ticket_json(client, member, "VIS-001")
+    n = seq(client, member)
+    base = {"title": "t", "acceptance_criteria": "a", "description": "d",
+            "type": "task", "priority": "medium", "parent_id": "",
+            "due_at": "", "estimate": "", "labels": "", "depends_on": "",
+            "assignee_agent_id": "", "machine_check_command": "",
+            "requires_verdict": "true", "min_tier": "2", "max_attempts": "3",
+            "metadata": "{}", "next": N}
+    bad = ({"title": ""}, {"metadata": "not json"}, {"min_tier": "9"},
+           {"labels": "Bad Label"}, {"depends_on": "OTH-001"},
+           {"due_at": "tomorrow"})
+    for one in bad:
+        fields = dict(base)
+        fields.update(one)
+        r = post(client, member, N + "/edit", **fields)
+        refused(r, N)
+        assert ticket_json(client, member, "VIS-001") == before
+        assert seq(client, member) == n
+
+
+def test_ac_83_new_form(client, store, new_user, new_agent, new_project,
+                        new_ticket):
+    s = story(client, store, new_user, new_agent, new_project, new_ticket)
+    member = s["member"]
+    vis = s["projects"]["VIS"]
+    t = page(client, member, "/ui/tickets/new", project="VIS")
+    assert "/ui/tickets/new" in forms(t)
+    assert 'name="project"' in t
+    for name in ("title", "acceptance_criteria", "description", "type",
+                 "priority", "parent_id", "due_at", "estimate", "labels",
+                 "depends_on", "assignee_agent_id", "machine_check_command",
+                 "requires_verdict", "min_tier", "max_attempts",
+                 "metadata"):
+        assert 'name="{}"'.format(name) in t, name
+    t = page(client, s["outsider"], "/ui/tickets/new", project="OTH")
+    assert "OTH" in t
+    assert "VIS" not in t
+    assert "HID" not in t
+    r = post(client, member, "/ui/tickets/new", project="VIS",
+             title="Made in <UI>", acceptance_criteria="works")
+    assert r.status_code == 303, (r.status_code, r.text[:300])
+    m = re.match(r"^/ui/tickets/VIS-\d{3}$", r.headers["location"])
+    assert m, r.headers["location"]
+    ref = m.group(0).split("/")[-1]
+    r = api(client, member, "GET", "/projects/VIS")
+    assert r.status_code == 200, r.text[:300]
+    default_verdict = r.json()["default_requires_verdict"]
+    tj = ticket_json(client, member, ref)
+    assert tj["title"] == "Made in <UI>"
+    assert tj["status"] == "open"
+    assert tj["created_by"] == member["ref"]
+    assert tj["type"] == "task"
+    assert tj["priority"] == "medium"
+    assert tj["labels"] == []
+    assert tj["requires_verdict"] == default_verdict
+    r = api(client, member, "GET", "/tickets/{}/events".format(tj["id"]))
+    assert r.status_code == 200, r.text[:300]
+    events = r.json()["items"]
+    assert len(events) == 1
+    assert events[0]["kind"] == "created"
+
+
+def test_ac_83_new_errors(client, store, new_user, new_agent, new_project,
+                          new_ticket):
+    s = story(client, store, new_user, new_agent, new_project, new_ticket)
+    owner, member = s["owner"], s["member"]
+    vis, oth = s["projects"]["VIS"], s["projects"]["OTH"]
+
+    def count():
+        r = api(client, owner, "GET",
+                "/projects/{}/tickets?limit=200".format(vis["id"]))
+        assert r.status_code == 200, r.text[:300]
+        return len(r.json()["items"])
+
+    def lists():
+        out = {}
+        for p in (vis, oth):
+            r = api(client, owner, "GET",
+                    "/projects/{}/tickets?limit=200".format(p["id"]))
+            assert r.status_code == 200, r.text[:300]
+            out[p["key"]] = [i["id"] for i in r.json()["items"]]
+        return out
+
+    c0 = count()
+    l0 = lists()
+    r = post(client, member, "/ui/tickets/new", project="VIS", title="",
+             acceptance_criteria="works")
+    refused(r, "/ui/tickets/new")
+    path, _, query = r.headers["location"].partition("?")
+    assert urllib.parse.parse_qs(query).get("project") == ["VIS"], \
+        r.headers["location"]
+    assert count() == c0
+    for key in ("VIS", "HID"):
+        r = post(client, s["outsider"], "/ui/tickets/new", project=key,
+                 title="x", acceptance_criteria="y")
+        e = refused(r, "/ui/tickets/new")
+        assert e == "No such resource."
+    assert lists() == l0
+    r = post(client, member, "/ui/tickets/new", project="",
+             title="x", acceptance_criteria="y")
+    refused(r, "/ui/tickets/new")
+    r = api(client, owner, "PATCH", "/projects/{}".format(oth["id"]),
+            {"status": "archived"})
+    assert r.status_code == 200, r.text[:300]
+    r = post(client, member, "/ui/tickets/new", project="OTH",
+             title="x", acceptance_criteria="y")
+    refused(r, "/ui/tickets/new")
+    assert count() == c0

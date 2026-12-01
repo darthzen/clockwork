@@ -1080,7 +1080,7 @@ def test_ac_52_fail_validation(client, store, new_user, new_project):
     r = run_action(client, W, run_id, "fail",
                    {"error": "boom", "usage": {"bogus": 1}})
     body = expect_error(r, 422, "validation_failed")
-    assert "usage" in named_fields(body)
+    assert "usage.bogus" in named_fields(body)
     # an unknown field
     r = run_action(client, W, run_id, "fail",
                    {"error": "boom", "mystery": 1})

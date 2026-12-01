@@ -1,14 +1,18 @@
-"""WP-08: the claim endpoints of 5.5."""
+"""WP-08: the claim endpoints and the run lifecycle of 5.5."""
 
-from fastapi import APIRouter, Depends, Response
+from fastapi import APIRouter, Depends, Query, Response
 
 from clockwork import runtime
 from clockwork.api.deps import get_principal
 from clockwork.auth import Principal
-from clockwork.schemas import ClaimNextBody, EmptyBody
+from clockwork.schemas import (ClaimNextBody, EmptyBody, HeartbeatBody,
+                               ReleaseBody, RunUsageBody)
 from clockwork.services import runs as service
 
 router = APIRouter(prefix="/api/v1", tags=["runs"])
+
+RUN_STATE = r"^(running|completed|failed|released|abandoned)$"
+VERIFICATION_STATE = r"^(pending|verified|failed|not_applicable)$"
 
 
 @router.post("/tickets/{ticket}/claim", status_code=201)
@@ -25,3 +29,46 @@ def claim_next(body: ClaimNextBody,
     if out is None:
         return Response(status_code=204)
     return out
+
+
+@router.get("/runs")
+def list_runs(principal: Principal = Depends(get_principal),
+              ticket_id: str | None = None,
+              project_id: str | None = None,
+              agent_id: str | None = None,
+              state: str | None = Query(None, pattern=RUN_STATE),
+              verification_state: str | None = Query(None,
+                                                     pattern=VERIFICATION_STATE),
+              mismatch: bool | None = None,
+              limit: int = Query(50, ge=1, le=200),
+              cursor: str | None = None) -> dict:
+    return service.list_runs(runtime.get_store(), principal,
+                             ticket_id, project_id, agent_id, state,
+                             verification_state, mismatch, limit, cursor)
+
+
+@router.get("/runs/{run_id}")
+def get_run(run_id: str, principal: Principal = Depends(get_principal)) -> dict:
+    return service.get_run(runtime.get_store(), principal, run_id)
+
+
+@router.post("/runs/{run_id}/heartbeat")
+def heartbeat(run_id: str, body: HeartbeatBody,
+              principal: Principal = Depends(get_principal)) -> dict:
+    return service.heartbeat(runtime.get_store(), principal, run_id,
+                             body.model_dump()["usage"])
+
+
+@router.post("/runs/{run_id}/usage")
+def report_usage(run_id: str, body: RunUsageBody,
+                 principal: Principal = Depends(get_principal)) -> dict:
+    return service.report_usage(runtime.get_store(), principal, run_id,
+                                body.model_dump()["usage"])
+
+
+@router.post("/runs/{run_id}/release")
+def release_run(run_id: str, body: ReleaseBody,
+                principal: Principal = Depends(get_principal)) -> dict:
+    return service.release_run(runtime.get_store(), principal, run_id,
+                               body.model_dump()["reason"],
+                               body.model_dump()["usage"])

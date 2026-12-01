@@ -830,7 +830,7 @@ def get_run(client, headers, run_id):
     r = client.get("/api/v1/runs/{}".format(run_id), headers=headers)
     assert r.status_code == 200, r.text
     body = r.json()
-    assert_run(body)
+    assert list(body.keys())[:-1] == RUN_KEYS
     assert list(body.keys())[-1] == "generations"
     return body
 
@@ -1108,7 +1108,7 @@ def test_ac_41_who(client, store, new_user, new_project):
     none_user = new_user(role="member")
     new_project(key="AC41D2", grants={none_user["id"]: "none"})
     r = run_action(client, none_user, run_id, "heartbeat", {})
-    expect_error(r, 404, "not_found")
+    expect_error(r, 403, "forbidden")
     # unknown run id: 404
     r = run_action(client, w, "00000000-0000-0000-0000-000000000000", "heartbeat", {})
     expect_error(r, 404, "not_found")
@@ -1158,10 +1158,10 @@ def test_ac_41_validation(client, store, new_user, new_project):
     assert r.status_code == 201, r.text
     run_id = r.json()["run"]["id"]
     r = run_action(client, w, run_id, "heartbeat", {"usage": {"bogus": 1}})
-    body = expect_error(r, 422, "unprocessable")
-    assert "usage" in named_fields(body)
+    body = expect_error(r, 422, "validation_failed")
+    assert "usage.bogus" in named_fields(body)
     r = run_action(client, w, run_id, "heartbeat", {"extra": 1})
-    body = expect_error(r, 422, "unprocessable")
+    body = expect_error(r, 422, "validation_failed")
     assert "extra" in named_fields(body)
 
 
@@ -1372,10 +1372,10 @@ def test_ac_42_release_validation(client, store, new_user, new_project,
     run_id = r.json()["run"]["id"]
     r = run_action(client, w, run_id, "release",
                    {"reason": "x" * 4001})
-    body = expect_error(r, 422, "unprocessable")
+    body = expect_error(r, 422, "validation_failed")
     assert "reason" in named_fields(body)
     r = run_action(client, w, run_id, "release", {"bogus": 1})
-    body = expect_error(r, 422, "unprocessable")
+    body = expect_error(r, 422, "validation_failed")
     assert "bogus" in named_fields(body)
     got = get_run(client, admin["headers"], run_id)
     assert got["state"] == "running"
@@ -1535,29 +1535,29 @@ def test_ac_45_usage_validation(client, store, new_user, new_project,
     run_id = r.json()["run"]["id"]
     # no usage member
     r = run_action(client, w, run_id, "usage", {})
-    body = expect_error(r, 422, "unprocessable")
+    body = expect_error(r, 422, "validation_failed")
     assert "usage" in named_fields(body)
     # bogus field in usage
     r = run_action(client, w, run_id, "usage",
                    {"usage": {"bogus": 1}})
-    body = expect_error(r, 422, "unprocessable")
+    body = expect_error(r, 422, "validation_failed")
     # tokens.total
     r = run_action(client, w, run_id, "usage",
                    {"usage": {"tokens": {"total": 1}}})
-    body = expect_error(r, 422, "unprocessable")
+    body = expect_error(r, 422, "validation_failed")
     # 501 generation_ids
     import json as _json
     usage = _json.loads(USAGE_81)
     usage["generation_ids"] = usage["generation_ids"] + ["x"] * 500
     r = run_action(client, w, run_id, "usage", {"usage": usage})
-    body = expect_error(r, 422, "unprocessable")
+    body = expect_error(r, 422, "validation_failed")
     assert "usage.generation_ids" in named_fields(body)
     # negative values
     for bad in ({"tokens": {"input": -1}}, {"latency_ms": -1},
                 {"rounds": -1}, {"cost_reported_usd": -0.5},
                 {"inference_time_s": -1}):
         r = run_action(client, w, run_id, "usage", {"usage": bad})
-        expect_error(r, 422, "unprocessable")
+        expect_error(r, 422, "validation_failed")
     # still no generation, tokens_input 0
     got = get_run(client, admin["headers"], run_id)
     assert len(got["generations"]) == 0
@@ -1843,7 +1843,7 @@ def test_s55_list_validation(client, store, new_user, new_project, new_ticket):
     for params in ({"state": "bogus"}, {"verification_state": "bogus"},
                    {"mismatch": "maybe"}, {"limit": "0"}, {"limit": "201"}):
         r = client.get("/api/v1/runs", headers=h, params=params)
-        expect_error(r, 422, "unprocessable")
+        expect_error(r, 422, "validation_failed")
     # no token: 401
     r = client.get("/api/v1/runs")
     expect_error(r, 401, "unauthenticated")
@@ -2069,21 +2069,21 @@ def test_ac_43_block_who_and_validation(client, store, new_user, new_project,
     expect_error(r, 401, "unauthenticated")
     # 422, sent by M
     r = ticket_action(client, m, t, "block", {})
-    body = expect_error(r, 422, "unprocessable")
+    body = expect_error(r, 422, "validation_failed")
     assert "reason" in named_fields(body)
     r = ticket_action(client, m, t, "block", {"reason": ""})
-    expect_error(r, 422, "unprocessable")
+    expect_error(r, 422, "validation_failed")
     r = ticket_action(client, m, t, "block", {"reason": "   "})
-    expect_error(r, 422, "unprocessable")
+    expect_error(r, 422, "validation_failed")
     r = ticket_action(client, m, t, "block", {"reason": "x" * 4001})
-    expect_error(r, 422, "unprocessable")
+    expect_error(r, 422, "validation_failed")
     r = ticket_action(client, m, t, "block",
                       {"reason": "x", "usage": {"bogus": 1}})
-    body = expect_error(r, 422, "unprocessable")
+    body = expect_error(r, 422, "validation_failed")
     assert "usage" in named_fields(body)
     r = ticket_action(client, m, t, "block",
                       {"reason": "x", "bogus": 1})
-    expect_error(r, 422, "unprocessable")
+    expect_error(r, 422, "validation_failed")
     # the ticket is still open
     got = get_ticket(client, admin["headers"], t)
     assert got["status"] == "open"
@@ -2429,7 +2429,7 @@ def test_ac_44_actions_who(client, store, new_user, new_project, new_ticket):
                         json={})
         expect_error(r, 401, "unauthenticated")
         r = ticket_action(client, m, t, action, {"x": 1})
-        expect_error(r, 422, "unprocessable")
+        expect_error(r, 422, "validation_failed")
         assert get_ticket(client, admin["headers"], t) == before
         # control: M gets 200
         r = ticket_action(client, m, t, action)

@@ -1,4 +1,4 @@
-from clockwork import auth, canonical
+from clockwork import auth, canonical, present
 from clockwork.services.costs import compute_costs
 
 
@@ -51,7 +51,10 @@ def apply_usage(tx, run: dict, usage: dict) -> dict:
 from clockwork import canonical, ids, present
 from clockwork.errors import ApiError
 from clockwork.services import tickets
-from clockwork.services.projects import require_project
+from clockwork.present import generation as present_generation
+from clockwork.present import page
+from clockwork.services.projects import find_project, require_project
+from clockwork.services.verification import rollup_verification
 
 
 def run_objects(tx, rows: list[dict]) -> list[dict]:
@@ -167,3 +170,133 @@ def claim_next(store, principal, project_id: str | None, ticket_type: str | None
         if row is None:
             return None
         return _start_run(tx, row, agent)
+
+# --- B2: read runs, heartbeat, usage, release (5.5, 4.9, 8.1, 8.5) -----------
+
+RUN_STATES = ("running", "completed", "failed", "released", "abandoned")
+VERIFICATION_STATES = ("pending", "verified", "failed", "not_applicable")
+
+
+def _load_run_locked(tx, run_id: str, principal, minimum: str) -> tuple[dict, dict]:
+    """4.9: the run is read without a lock for its ticket_id, then the ticket
+    is locked, then the run is read again with a lock and only that row is used.
+    minimum is the caller's right, checked before anything in the run is used."""
+    row = tx.get("runs", {"id": run_id})
+    if row is None:
+        raise ApiError("not_found", "No such resource.")
+    ticket = tx.get("tickets", {"id": row["ticket_id"]}, for_update=True)
+    auth.require_project_role(tx, principal, ticket["project_id"], minimum)
+    run = tx.get("runs", {"id": run_id}, for_update=True)
+    return ticket, run
+
+
+def _is_run_agent(principal, run: dict) -> bool:
+    return principal.kind == "agent" and principal.id == run["agent_id"]
+
+
+def get_run(store, principal, run_id: str) -> dict:
+    """GET /runs/{id} (5.5 line 154): the run object plus generations last."""
+    with store.transaction(principal.ref) as tx:
+        ticket, run = _load_run_locked(tx, run_id, principal, "viewer")
+        out = run_objects(tx, [run])[0]
+        gens = tx.find("run_generations", {"run_id": run["id"]}, order_by="id",
+                       descending=False)
+        out["generations"] = [present_generation(g) for g in gens]
+        return out
+
+
+def list_runs(store, principal, ticket_id: str | None, project_id: str | None,
+              agent_id: str | None, state: str | None,
+              verification_state: str | None, mismatch: bool | None,
+              limit: int, cursor: str | None) -> dict:
+    """GET /runs (5.5 line 153): runs of projects the caller can see, id desc."""
+    with store.transaction(principal.ref) as tx:
+        filters: dict = {}
+        if ticket_id is not None:
+            t = tickets.find_ticket(tx, ticket_id)
+            if t is not None:
+                filters["ticket_id"] = t["id"]
+            else:
+                return {"items": [], "next_cursor": None}
+        if project_id is not None:
+            p = find_project(tx, project_id)
+            if p is not None:
+                filters["project_id"] = p["id"]
+            else:
+                return {"items": [], "next_cursor": None}
+        if agent_id == "me":
+            if principal.kind == "agent":
+                filters["agent_id"] = principal.id
+            else:
+                return {"items": [], "next_cursor": None}
+        elif agent_id is not None:
+            filters["agent_id"] = agent_id
+        if state is not None:
+            filters["state"] = state
+        if verification_state is not None:
+            filters["verification_state"] = verification_state
+        if mismatch is not None:
+            filters["mismatch"] = mismatch
+        if principal.kind == "user":
+            filters["project_ids"] = tx.visible_project_ids(principal.row)
+        rows = tx.find_runs(filters, limit=limit + 1, before=cursor)
+        return page(rows, limit, lambda r: run_objects(tx, [r])[0])
+
+
+def heartbeat(store, principal, run_id: str, usage: dict | None) -> dict:
+    """POST /runs/{id}/heartbeat (5.5 line 155, 4.7). Only the run's agent;
+    a running run; sets last_heartbeat_at and merges usage; no event."""
+    with store.transaction(principal.ref) as tx:
+        ticket, run = _load_run_locked(tx, run_id, principal, "viewer")
+        if not _is_run_agent(principal, run):
+            raise ApiError("forbidden", "The caller may not do this.")
+        if run["state"] != "running":
+            raise ApiError("run_not_running", "The run is not running.",
+                           {"state": run["state"]})
+        if usage is not None:
+            run = apply_usage(tx, run, usage)
+        tx.update("runs", {"id": run["id"]}, {"last_heartbeat_at": tx.now})
+        return {"ok": True}
+
+
+def report_usage(store, principal, run_id: str, usage: dict) -> dict:
+    """POST /runs/{id}/usage (5.5 line 156, 8.5). Only the run's agent; every
+    state; the roll-up runs again when the run is not running."""
+    with store.transaction(principal.ref) as tx:
+        ticket, run = _load_run_locked(tx, run_id, principal, "viewer")
+        if not _is_run_agent(principal, run):
+            raise ApiError("forbidden", "The caller may not do this.")
+        run = apply_usage(tx, run, usage)
+        if run["state"] != "running":
+            run = rollup_verification(tx, ticket, run)
+        return run_objects(tx, [run])[0]
+
+
+def release_run(store, principal, run_id: str, reason: str | None,
+                usage: dict | None) -> dict:
+    """POST /runs/{id}/release (5.5 line 157, 4.3, 4.7). The run's agent or a
+    member of the project; the writes go in the order of sweep_once."""
+    with store.transaction(principal.ref) as tx:
+        ticket, run = _load_run_locked(tx, run_id, principal, "viewer")
+        if principal.kind == "agent":
+            if not _is_run_agent(principal, run):
+                raise ApiError("forbidden", "The caller may not do this.")
+        else:
+            auth.require_project_role(tx, principal, ticket["project_id"], "member")
+        if run["state"] != "running":
+            raise ApiError("run_not_running", "The run is not running.",
+                           {"state": run["state"]})
+        if usage is not None:
+            run = apply_usage(tx, run, usage)
+        run = tx.update("runs", {"id": run["id"]},
+                        {"state": "released", "finished_at": tx.now,
+                         "release_reason": reason})
+        updated = tx.update("tickets", {"id": ticket["id"]},
+                            {"status": "open", "claimant_run_id": None})
+        run = rollup_verification(tx, updated, run)
+        tx.append_event(updated, "released", run_id=run["id"],
+                        detail={"reason": reason,
+                                "status_from": ticket["status"],
+                                "status_to": "open"})
+        return {"ticket": tickets.ticket_object(tx, updated),
+                "run": run_objects(tx, [run])[0]}

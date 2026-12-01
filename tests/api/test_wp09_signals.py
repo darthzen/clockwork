@@ -2349,3 +2349,28 @@ def test_ac_57_check_result_who(client, store, new_user, new_project):
     r = check(client, R, run2, exit_code=0)
     assert r.status_code == 201, r.text
     assert assert_ticket(r.json()["ticket"])["status"] == "in_review"
+
+
+# --- AC-53: the fifth counted failure escalates (D14) -----------------------
+
+
+def fail_times(client, worker, ticket, n):
+    """n times claim then fail; return the n response bodies of fail."""
+    bodies = []
+    for _ in range(n):
+        r = claim(client, worker, ticket)
+        assert r.status_code == 201, r.text
+        run_id = r.json()["run"]["id"]
+        r = fail(client, worker, run_id)
+        assert r.status_code == 200, r.text
+        bodies.append(r.json())
+    return bodies
+
+
+def awaiting(client, headers, kind, **params):
+    """GET /runs?awaiting=kind; return the SET of the items' ids."""
+    query = {"awaiting": kind, "limit": 200}
+    query.update(params)
+    r = client.get("/api/v1/runs", headers=headers, params=query)
+    assert r.status_code == 200, r.text
+    return {item["id"] for item in r.json()["items"]}

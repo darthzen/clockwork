@@ -179,17 +179,21 @@ RUN_STATES = ("running", "completed", "failed", "released", "abandoned")
 VERIFICATION_STATES = ("pending", "verified", "failed", "not_applicable")
 
 
-def _load_run_locked(tx, run_id: str, principal, minimum: str) -> tuple[dict, dict]:
+def _load_run_locked(tx, run_id: str, principal, minimum: str,
+                     for_update: bool = True) -> tuple[dict, dict]:
     """4.9: the run is read without a lock for its ticket_id, then the ticket
     is locked, then the run is read again with a lock and only that row is used.
     minimum is the caller's right, checked before anything in the run is used.
     For a USER the project check is the 404 of D16 (a hidden project), so the
     role is checked by hand here, as in claim_ticket; agents pass minimum
-    "viewer" (D13) and get their write rights from the caller."""
+    "viewer" (D13) and get their write rights from the caller. for_update=False
+    reads both rows without a lock: a reader must not wait behind heartbeats
+    (4.9: locks are for transactions that change)."""
     row = tx.get("runs", {"id": run_id})
     if row is None:
         raise ApiError("not_found", "No such resource.")
-    ticket = tx.get("tickets", {"id": row["ticket_id"]}, for_update=True)
+    ticket = (tx.get("tickets", {"id": row["ticket_id"]}, for_update=True)
+              if for_update else tx.get("tickets", {"id": row["ticket_id"]}))
     if principal.kind == "agent":
         if minimum != "viewer":
             raise ApiError("forbidden", "Agents cannot do this.")
@@ -199,7 +203,8 @@ def _load_run_locked(tx, run_id: str, principal, minimum: str) -> tuple[dict, di
             raise ApiError("not_found", "No such resource.")   # hidden project (D16)
         if auth.RANK[role] < auth.RANK[minimum]:
             raise ApiError("forbidden", f"This needs the role {minimum} in the project.")
-    run = tx.get("runs", {"id": run_id}, for_update=True)
+    run = (tx.get("runs", {"id": run_id}, for_update=True)
+           if for_update else tx.get("runs", {"id": run_id}))
     return ticket, run
 
 
@@ -210,7 +215,8 @@ def _is_run_agent(principal, run: dict) -> bool:
 def get_run(store, principal, run_id: str) -> dict:
     """GET /runs/{id} (5.5 line 154): the run object plus generations last."""
     with store.transaction(principal.ref) as tx:
-        ticket, run = _load_run_locked(tx, run_id, principal, "viewer")
+        ticket, run = _load_run_locked(tx, run_id, principal, "viewer",
+                                       for_update=False)
         out = run_objects(tx, [run])[0]
         gens = tx.find("run_generations", {"run_id": run["id"]}, order_by="id",
                        descending=False)

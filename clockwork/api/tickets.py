@@ -5,7 +5,8 @@ from fastapi import APIRouter, Depends, Query
 from clockwork import runtime
 from clockwork.api.deps import get_principal
 from clockwork.auth import Principal
-from clockwork.schemas import (CommentBody, TicketCreateBody, TicketPatchBody)
+from clockwork.schemas import (BlockBody, CommentBody, EmptyBody,
+                             TicketCreateBody, TicketPatchBody)
 from clockwork.services import events as events_service
 from clockwork.services import tickets as service
 from clockwork.schemas import (LABEL_PATTERN, PRIORITY_PATTERN, TYPE_PATTERN)
@@ -93,6 +94,31 @@ def list_comments(ticket: str,
                   cursor: str | None = None) -> dict:
     return service.list_comments(runtime.get_store(), principal, ticket,
                                  limit, cursor)
+
+
+@router.post("/tickets/{ticket}/block", status_code=200)
+def block_ticket(ticket: str, body: BlockBody,
+                 principal: Principal = Depends(get_principal)) -> dict:
+    return service.block_ticket(runtime.get_store(), principal, ticket,
+                                body.reason, body.model_dump()["usage"])
+
+
+@router.post("/tickets/{ticket}/unblock", status_code=200)
+def unblock_ticket(ticket: str, body: EmptyBody,
+                   principal: Principal = Depends(get_principal)) -> dict:
+    return service.unblock_ticket(runtime.get_store(), principal, ticket)
+
+
+@router.post("/tickets/{ticket}/cancel", status_code=200)
+def cancel_ticket(ticket: str, body: EmptyBody,
+                  principal: Principal = Depends(get_principal)) -> dict:
+    return service.cancel_ticket(runtime.get_store(), principal, ticket)
+
+
+@router.post("/tickets/{ticket}/reopen", status_code=200)
+def reopen_ticket(ticket: str, body: EmptyBody,
+                  principal: Principal = Depends(get_principal)) -> dict:
+    return service.reopen_ticket(runtime.get_store(), principal, ticket)
 
 
 @router.get("/tickets/{ticket}/events")

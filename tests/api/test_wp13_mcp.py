@@ -724,3 +724,199 @@ def test_ac_76_conflict_codes(client, mcp_port, new_user, new_project):
                    "run_not_running", run_id=run_id,
                    result_summary="again")
     assert len(text.split(": ", 2)[2]) > 0
+
+
+# --- 6.3: the reading tools against REST --------------------------------------
+
+
+def rest(client, caller, path, **params):
+    """GET /api/v1<path> as the caller; assert 200 and return the JSON."""
+    r = client.get("/api/v1" + path, headers=caller["headers"], params=params)
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+def world(client, new_user, new_project):
+    """The standing world of 6.3: two projects, two tickets each, three agents."""
+    owner = new_user(role="owner")
+    member = new_user(role="member")
+    vis = new_project(key="VIS", grants={member["id"]: "member"})
+    hid = new_project(key="HID", grants={member["id"]: "none"})
+    r = client.post("/api/v1/projects/{}/permissions".format(vis["id"]),
+                    headers=owner["headers"],
+                    json={"user_id": member["id"], "role": "member"})
+    assert r.status_code in (200, 201), r.text
+    r = client.post("/api/v1/projects/{}/permissions".format(hid["id"]),
+                    headers=owner["headers"],
+                    json={"user_id": member["id"], "role": "none"})
+    assert r.status_code in (200, 201), r.text
+    worker = api_agent(client, owner, role="worker")
+    verifier = api_agent(client, owner, role="verifier")
+    runner = api_agent(client, owner, role="runner")
+    vis_open = api_ticket(client, owner, vis)
+    vis_run = in_review(client, worker, policy_ticket(client, owner, vis))
+    hid_open = api_ticket(client, owner, hid)
+    hid_run = in_review(client, worker, policy_ticket(client, owner, hid))
+    return {"owner": owner, "member": member, "vis": vis, "hid": hid,
+            "worker": worker, "verifier": verifier, "runner": runner,
+            "vis_open": vis_open, "vis_run": vis_run,
+            "hid_open": hid_open, "hid_run": hid_run}
+
+
+def test_s63_list_projects(client, mcp_port, new_user, new_project):
+    w = world(client, new_user, new_project)
+    member, worker = w["member"], w["worker"]
+    out = mcp_ok(mcp_port, member, "list_projects")
+    assert out == rest(client, member, "/projects")
+    assert [p["key"] for p in out["items"]] == ["VIS"]
+    out = mcp_ok(mcp_port, worker, "list_projects")
+    assert out == rest(client, worker, "/projects")
+    assert sorted(p["key"] for p in out["items"]) == ["HID", "VIS"]
+    out = mcp_ok(mcp_port, worker, "list_projects", status="paused")
+    assert out == rest(client, worker, "/projects", status="paused")
+    assert out["items"] == []
+
+
+def test_s63_list_tickets(client, mcp_port, new_user, new_project):
+    w = world(client, new_user, new_project)
+    member, worker, vis = w["member"], w["worker"], w["vis"]
+    out = mcp_ok(mcp_port, member, "list_tickets")
+    assert out == rest(client, member, "/tickets")
+    assert len(out["items"]) == 2
+    assert all(t["project_key"] != "HID" for t in out["items"])
+    out = mcp_ok(mcp_port, worker, "list_tickets")
+    assert out == rest(client, worker, "/tickets")
+    assert len(out["items"]) == 4
+    cases = [
+        {"project_id": vis["key"]},
+        {"status": "open,in_review"},
+        {"ready": True},
+        {"type": "task"},
+        {"priority": "medium"},
+        {"limit": 1},
+        {"limit": 1, "cursor": None},
+    ]
+    for params in cases:
+        m = {k: v for k, v in params.items() if v is not None}
+        p = {k: (str(v).lower() if isinstance(v, bool) else v)
+             for k, v in m.items()}
+        out = mcp_ok(mcp_port, worker, "list_tickets", **m)
+        assert out == rest(client, worker, "/tickets", **p), m
+        if m.get("limit") == 1:
+            assert len(out["items"]) <= 1
+            if m.get("cursor") is None:
+                # the second page holds the other ticket
+                out2 = mcp_ok(mcp_port, worker, "list_tickets",
+                              limit=1, cursor=out["next_cursor"])
+                assert out2 == rest(client, worker, "/tickets",
+                                    limit=1, cursor=out["next_cursor"])
+                assert len(out2["items"]) == 1
+                assert out2["items"][0]["id"] != out["items"][0]["id"]
+    # one ticket gets the label through PATCH; the filter finds only it
+    t = w["vis_open"]
+    r = client.patch("/api/v1/tickets/{}".format(t["id"]),
+                     headers=w["owner"]["headers"],
+                     json={"labels": ["backend"]})
+    assert r.status_code == 200, r.text
+    out = mcp_ok(mcp_port, worker, "list_tickets", label="backend")
+    assert out == rest(client, worker, "/tickets", label="backend")
+    assert len(out["items"]) == 1
+    assert out["items"][0]["labels"] == ["backend"]
+
+
+def test_s63_get_ticket(client, mcp_port, new_user, new_project):
+    w = world(client, new_user, new_project)
+    owner = w["owner"]
+    for ticket in (w["vis_open"], w["hid_open"]):
+        out = mcp_ok(mcp_port, owner, "get_ticket", ticket_id=ticket["ref"])
+        assert out == rest(client, owner, "/tickets/{}".format(ticket["id"]))
+        out = mcp_ok(mcp_port, owner, "get_ticket", ticket_id=ticket["id"])
+        assert out == rest(client, owner, "/tickets/{}".format(ticket["id"]))
+    ticket = rest(client, owner,
+                  "/tickets/{}".format(w["hid_open"]["id"]))
+    out = mcp_ok(mcp_port, owner, "get_ticket",
+                 ticket_id=w["hid_open"]["ref"])
+    assert out == ticket
+    # the in_review ticket's runs list has one run with state completed
+    t = w["vis_open"]
+    in_review_ticket = get_ticket(client, owner["headers"], t)
+    assert len(in_review_ticket["runs"]) == 1
+    assert in_review_ticket["runs"][0]["state"] == "completed"
+
+
+def test_s63_list_runs_and_get_run(client, mcp_port, new_user, new_project):
+    w = world(client, new_user, new_project)
+    member, worker, verifier = w["member"], w["worker"], w["verifier"]
+    out = mcp_ok(mcp_port, member, "list_runs")
+    assert out == rest(client, member, "/runs")
+    assert len(out["items"]) == 1
+    assert out["items"][0]["id"] == w["vis_run"]
+    out = mcp_ok(mcp_port, verifier, "list_runs", awaiting="verdict")
+    assert out == rest(client, verifier, "/runs", awaiting="verdict")
+    assert len(out["items"]) == 2
+    t = w["vis_open"]
+    out = mcp_ok(mcp_port, member, "list_runs",
+                 ticket_id=t["ref"], state="completed", limit=1)
+    assert out == rest(client, member, "/runs",
+                       ticket_id=t["ref"], state="completed", limit=1)
+    out = mcp_ok(mcp_port, worker, "list_runs", agent_id="me")
+    assert out == rest(client, worker, "/runs", agent_id="me")
+    assert len(out["items"]) == 2
+    out = mcp_ok(mcp_port, worker, "get_run", run_id=w["vis_run"])
+    assert out == rest(client, worker, "/runs/{}".format(w["vis_run"]))
+    assert list(out.keys())[-1] == "generations"
+
+
+def test_s63_list_events(client, mcp_port, new_user, new_project):
+    w = world(client, new_user, new_project)
+    member, worker = w["member"], w["worker"]
+    out = mcp_ok(mcp_port, member, "list_events")
+    assert out == rest(client, member, "/events")
+    assert all(e["project_id"] == w["vis"]["id"] for e in out["items"])
+    out = mcp_ok(mcp_port, worker, "list_events", after=2, limit=3)
+    assert out == rest(client, worker, "/events", after=2, limit=3)
+    assert len(out["items"]) == 3
+    assert out["items"][0]["seq"] == 3
+    assert out["next_after"] == 5
+    out = mcp_ok(mcp_port, member, "list_events",
+                 project_id=w["hid"]["key"])
+    assert out == rest(client, member, "/events",
+                       project_id=w["hid"]["key"])
+    assert out["items"] == []
+
+
+def test_s63_get_cost_report(client, mcp_port, new_user, new_project):
+    T = "2026-06-01T12:00:00.000Z"
+    clock.set_for_tests(datetime(2026, 6, 1, 12, 0, 0, tzinfo=timezone.utc))
+    try:
+        w = world(client, new_user, new_project)
+        member, worker, vis = w["member"], w["worker"], w["vis"]
+        date_from, date_to = "2026-06-01T11:00:00.000Z", "2026-06-01T13:00:00.000Z"
+        out = mcp_ok(mcp_port, member, "get_cost_report",
+                     group_by="project,agent",
+                     date_from=date_from, date_to=date_to)
+        assert out == rest(client, member, "/reports/cost", **{
+                           "group_by": "project,agent",
+                           "from": date_from, "to": date_to})
+        assert out["totals"]["runs"] == 1
+        assert out["from"] == date_from
+        out = mcp_ok(mcp_port, worker, "get_cost_report",
+                     group_by="project,agent",
+                     date_from=date_from, date_to=date_to)
+        assert out == rest(client, worker, "/reports/cost", **{
+                           "group_by": "project,agent",
+                           "from": date_from, "to": date_to})
+        assert out["totals"]["runs"] == 2
+        out = mcp_ok(mcp_port, worker, "get_cost_report",
+                     group_by="project,agent",
+                     date_from=date_from, date_to=date_to,
+                     project_id=vis["key"])
+        assert out == rest(client, worker, "/reports/cost", **{
+                           "group_by": "project,agent",
+                           "from": date_from, "to": date_to,
+                           "project_id": vis["key"]})
+        assert out["totals"]["runs"] == 1
+        mcp_err(mcp_port, bearer(worker), "get_cost_report",
+                "validation_failed", group_by="bogus")
+    finally:
+        clock.set_for_tests(None)

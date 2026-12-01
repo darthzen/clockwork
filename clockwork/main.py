@@ -1,4 +1,5 @@
 import logging
+import threading
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
@@ -6,6 +7,7 @@ from fastapi.exceptions import RequestValidationError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from clockwork import runtime
+from clockwork.jobs import start_jobs
 from clockwork.api.agents import router as agents_router
 from clockwork.api.auth import router as auth_router
 from clockwork.api.health import router as health_router
@@ -41,7 +43,16 @@ async def lifespan(app: FastAPI):
     runtime.configure(store, OpenRouterClient(settings.openrouter_base_url), settings)
     try:
         async with mcp_lifespan():
-            yield
+            stop = threading.Event()
+            threads = []
+            if settings.jobs_enabled:
+                threads = start_jobs(store, runtime.get_provider(), settings, stop)
+            try:
+                yield
+            finally:
+                stop.set()
+                for thread in threads:
+                    thread.join(timeout=5)
     finally:
         store.close()
 

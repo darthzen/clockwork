@@ -1,0 +1,40 @@
+<section id="running"><h2>Running</h2>
+  <table>
+    <thead><tr><th>Ticket</th><th>Agent</th><th>Model</th><th>Started</th><th>Heartbeat</th><th>Tokens</th><th>Cost</th></tr></thead>
+    <tbody>
+    {% for r in running %}
+    <tr><td><a href="/ui/tickets/{{ r.ref }}">{{ r.ref }}</a> {{ r.title }}</td><td>{{ r.agent }}</td><td>{{ r.model }}</td><td>{{ r.started | minute }}</td>{% if r.stale %}<td class="heartbeat stale">{{ r.age }}</td>{% else %}<td class="heartbeat">{{ r.age }}</td>{% endif %}<td>{{ r.tokens }}</td><td>{{ r.cost | usd }}</td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+</section>
+<section id="review"><h2>Waiting for review</h2>
+  <table>
+    <thead><tr><th>Ticket</th><th>Waiting on</th><th>Since</th></tr></thead>
+    <tbody>
+    {% for r in review %}
+    <tr><td><a href="/ui/tickets/{{ r.ref }}">{{ r.ref }}</a> {{ r.title }}</td><td class="waiting">{{ r.waiting }}</td><td>{{ r.since | minute }}</td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+</section>
+<section id="attention"><h2>Needs attention</h2>
+  <table>
+    <thead><tr><th>Ticket</th><th>Status</th><th>Reason</th><th>Since</th></tr></thead>
+    <tbody>
+    {% for r in attention %}
+    <tr><td><a href="/ui/tickets/{{ r.ref }}">{{ r.ref }}</a> {{ r.title }}</td><td>{{ r.status }}</td><td>{{ r.reason }}</td><td>{{ r.since | minute }}</td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+</section>
+<section id="events"><h2>Recent events</h2>
+  <table>
+    <thead><tr><th>Time</th><th>Ticket</th><th>Kind</th><th>Actor</th><th>Summary</th></tr></thead>
+    <tbody>
+    {% for r in events %}
+    <tr class="event"><td>{{ r.time | minute }}</td><td>{{ r.ref }}</td><td>{{ r.kind }}</td><td>{{ r.actor }}</td><td>{{ r.summary }}</td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+</section>

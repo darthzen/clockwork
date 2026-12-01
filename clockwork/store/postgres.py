@@ -267,6 +267,77 @@ ON CONFLICT (run_id, provider_generation_id) DO NOTHING;""",
             total += cur.rowcount
         return total
 
+    def select_next_ticket(self, agent: dict, project_id: str | None,
+                           ticket_type: str | None,
+                           min_tier_at_least: int | None) -> dict | None:
+        return self.conn.execute(
+            """SELECT t.*
+FROM tickets t
+JOIN projects p ON p.id = t.project_id
+WHERE t.status = 'open'
+  AND p.status = 'active'
+  AND t.min_tier <= %(agent_tier)s
+  AND (t.assignee_agent_id IS NULL OR t.assignee_agent_id = %(agent_id)s)
+  AND (%(project_id)s::text IS NULL OR t.project_id = %(project_id)s)
+  AND (%(ticket_type)s::text IS NULL OR t.type = %(ticket_type)s)
+  AND (%(min_tier_at_least)s::integer IS NULL OR t.min_tier >= %(min_tier_at_least)s)
+  AND NOT EXISTS (
+        SELECT 1
+        FROM ticket_dependencies d
+        JOIN tickets dt ON dt.id = d.depends_on_ticket_id
+        WHERE d.ticket_id = t.id AND dt.status <> 'done')
+ORDER BY CASE t.priority WHEN 'urgent' THEN 0 WHEN 'high' THEN 1
+                         WHEN 'medium' THEN 2 ELSE 3 END,
+         t.id
+LIMIT 1
+FOR UPDATE OF t SKIP LOCKED;""",
+            {"agent_tier": agent["tier"], "agent_id": agent["id"],
+             "project_id": project_id, "ticket_type": ticket_type,
+             "min_tier_at_least": min_tier_at_least}).fetchone()
+
+    def find_runs(self, filters: dict, limit: int | None = None,
+                  before: str | None = None) -> list[dict]:
+        parts: list[str] = []
+        params: list = []
+        if filters.get("project_ids") is not None:
+            parts.append("t.project_id = ANY(%s)")
+            params.append(filters["project_ids"])
+        if filters.get("project_id") is not None:
+            parts.append("t.project_id = %s")
+            params.append(filters["project_id"])
+        for key in ("ticket_id", "agent_id", "state", "verification_state"):
+            if filters.get(key) is not None:
+                parts.append("r.{} = %s".format(key))
+                params.append(filters[key])
+        if "mismatch" in filters and filters["mismatch"] is not None:
+            parts.append("r.mismatch = %s")
+            params.append(filters["mismatch"])
+        if before is not None:
+            parts.append("r.id < %s")
+            params.append(before)
+        query = ("SELECT r.* FROM runs r JOIN tickets t ON t.id = r.ticket_id"
+                 + (" WHERE " + " AND ".join(parts) if parts else "")
+                 + " ORDER BY r.id DESC"
+                 + (" LIMIT %s" if limit is not None else ""))
+        if limit is not None:
+            params.append(limit)
+        return self.conn.execute(query, params).fetchall()
+
+    def run_extras(self, run_ids: list[str]) -> dict:
+        if not run_ids:
+            return {}
+        checks = self.conn.execute(
+            "SELECT * FROM check_results WHERE run_id = ANY(%s)",
+            [run_ids]).fetchall()
+        verdicts = self.conn.execute(
+            "SELECT * FROM verdicts WHERE run_id = ANY(%s)",
+            [run_ids]).fetchall()
+        check_map = {r["run_id"]: r for r in checks}
+        verdict_map = {r["run_id"]: r for r in verdicts}
+        return {rid: {"check_result": check_map.get(rid),
+                      "verdict": verdict_map.get(rid)}
+                for rid in run_ids}
+
 
 class PostgresStore:
     def __init__(self, database_url: str, min_size: int = 2, max_size: int = 10):

@@ -1,0 +1,266 @@
+"""WP-06 services: tickets, comments and their events (5.4, 4.6 to 4.9)."""
+
+from datetime import datetime, timezone
+
+from clockwork import auth, ids
+from clockwork.errors import ApiError
+from clockwork.present import comment as present_comment, page, ticket as present_ticket, ts
+from clockwork.services.projects import find_project, require_project
+
+
+def creates_cycle(edges: list[tuple[str, str]], ticket_id: str, depends_on: list[str]) -> bool:
+    """edges: every (ticket_id, depends_on_ticket_id) pair of the project, without this ticket's own."""
+    graph: dict[str, list[str]] = {}
+    for src, dst in edges:
+        graph.setdefault(src, []).append(dst)
+    stack, seen = list(depends_on), set()
+    while stack:
+        node = stack.pop()
+        if node == ticket_id:
+            return True
+        if node in seen:
+            continue
+        seen.add(node)
+        stack.extend(graph.get(node, []))
+    return False
+
+
+def _validation(fields: list[tuple[str, str]]) -> None:
+    raise ApiError("validation_failed", "The request is not valid.",
+                   {"fields": [{"field": f, "message": m} for f, m in fields]})
+
+
+def find_ticket(tx, value: str) -> dict | None:
+    """2.2: a hyphenated value is a ref, matched by project key and number."""
+    if "-" in value:
+        key, _, num = value.rpartition("-")
+        if not num.isascii() or not num.isdigit() or len(num) > 9:
+            return None
+        project = tx.get("projects", {"key": key})
+        if project is None:
+            return None
+        return tx.get("tickets", {"project_id": project["id"], "number": int(num)})
+    return tx.get("tickets", {"id": value})
+
+
+def load_ticket(tx, principal, value: str, minimum: str,
+                for_update: bool = False) -> dict:
+    row = find_ticket(tx, value)
+    if row is None:
+        raise ApiError("not_found", "No such resource.")
+    auth.require_project_role(tx, principal, row["project_id"], minimum)
+    if for_update:
+        row = tx.get("tickets", {"id": row["id"]}, for_update=True)
+    return row
+
+
+def _present_tickets(tx, rows: list[dict]) -> list[dict]:
+    extras = tx.ticket_extras([r["id"] for r in rows])
+    keys = {r["id"]: r["project_id"] for r in rows}
+    key_names = {p["id"]: p["key"] for p in tx.find("projects")}
+    return [present_ticket(r, key_names[r["project_id"]], extras[r["id"]])
+            for r in rows]
+
+
+def _check_references(tx, project: dict, changes: dict) -> None:
+    fields = []
+    if "assignee_agent_id" in changes and changes["assignee_agent_id"] is not None:
+        agent = tx.get("agents", {"id": changes["assignee_agent_id"]})
+        if agent is None or agent["role"] != "worker":
+            fields.append(("assignee_agent_id", "an agent with role worker"))
+    if "parent_id" in changes and changes["parent_id"] is not None:
+        parent = find_ticket(tx, changes["parent_id"])
+        if parent is None or parent["project_id"] != project["id"]:
+            fields.append(("parent_id", "a ticket of this project"))
+    if "depends_on" in changes:
+        bad = []
+        for entry in changes["depends_on"]:
+            row = find_ticket(tx, entry)
+            if row is None or row["project_id"] != project["id"]:
+                bad.append(entry)
+        if bad:
+            fields.append(("depends_on",
+                           "tickets of this project: " + ", ".join(bad)))
+    if fields:
+        _validation(fields)
+
+
+def create_ticket(store, principal, project, body: dict) -> dict:
+    with store.transaction(principal.ref) as tx:
+        if principal.kind == "agent":
+            p = require_project(tx, principal, project, "viewer")
+            if principal.row["role"] != "worker":
+                raise ApiError("forbidden", "This needs the role worker.")
+        else:
+            p = require_project(tx, principal, project, "member")
+        _check_references(tx, p, body)
+        parent_id = (find_ticket(tx, body["parent_id"])["id"]
+                     if body["parent_id"] is not None else None)
+        depends_on = sorted({find_ticket(tx, entry)["id"]
+                             for entry in body["depends_on"]})
+        # 4.6: a dependency set or a parent that closes a cycle is 409
+        edges = tx.dependency_edges(p["id"], None)
+        if (creates_cycle(edges, "new", depends_on)
+                or (parent_id is not None
+                    and creates_cycle(edges + [("new", parent_id)], "new", []))):
+            raise ApiError("dependency_cycle", "The dependencies form a cycle.")
+        if p["status"] == "archived":
+            raise ApiError("project_not_active", "The project is archived.",
+                           {"status": "archived"})
+        number = tx.next_ticket_number(p["id"])
+        if principal.kind == "agent":
+            requires_verdict = True
+            min_tier = p["default_min_tier"]
+            max_attempts = p["default_max_attempts"]
+        else:
+            requires_verdict = body["requires_verdict"] if body["requires_verdict"] is not None \
+                else p["default_requires_verdict"]
+            min_tier = body["min_tier"] if body["min_tier"] is not None \
+                else p["default_min_tier"]
+            max_attempts = body["max_attempts"] if body["max_attempts"] is not None \
+                else p["default_max_attempts"]
+        labels = sorted(set(body["labels"]))
+        row = tx.insert("tickets", {
+            "id": ids.new_id(),
+            "project_id": p["id"],
+            "number": number,
+            "title": body["title"],
+            "description": body["description"],
+            "acceptance_criteria": body["acceptance_criteria"],
+            "type": body["type"],
+            "status": "open",
+            "priority": body["priority"],
+            "assignee_agent_id": body["assignee_agent_id"],
+            "parent_id": parent_id,
+            "due_at": body["due_at"],
+            "estimate": body["estimate"],
+            "machine_check_command": body["machine_check_command"],
+            "requires_verdict": requires_verdict,
+            "min_tier": min_tier,
+            "max_attempts": max_attempts,
+            "metadata": body["metadata"],
+        })
+        tx.replace_labels(row["id"], labels)
+        tx.replace_dependencies(row["id"], depends_on)
+        tx.append_event(row, "created", detail={"status_to": "open"})
+        return _present_tickets(tx, [row])[0]
+
+
+def get_ticket(store, principal, ticket: str) -> dict:
+    with store.transaction(principal.ref) as tx:
+        row = load_ticket(tx, principal, ticket, "viewer")
+        out = _present_tickets(tx, [row])[0]
+        out["runs"] = []
+        return out
+
+
+PATCHABLE = ("title", "description", "acceptance_criteria", "type", "priority",
+             "assignee_agent_id",
+             "parent_id", "due_at", "estimate",
+             "machine_check_command", "requires_verdict", "min_tier",
+             "max_attempts", "metadata")
+
+
+def _project_of(tx, row: dict) -> dict:
+    project = tx.get("projects", {"id": row["project_id"]})
+    if project is None:
+        raise ApiError("not_found", "No such resource.")
+    return project
+
+
+def _archived(tx, row: dict) -> None:
+    if _project_of(tx, row)["status"] == "archived":
+        raise ApiError("project_not_active", "The project is archived.",
+                       {"status": "archived"})
+
+
+def patch_ticket(store, principal, ticket, changes: dict) -> dict:
+    with store.transaction(principal.ref) as tx:
+        row = load_ticket(tx, principal, ticket, "member", for_update=True)
+        _check_references(tx, _project_of(tx, row), changes)
+        _archived(tx, row)
+        extras = tx.ticket_extras([row["id"]])[row["id"]]
+        updates: dict = {}
+        event: dict = {}
+        for field in PATCHABLE:
+            if field not in changes:
+                continue
+            new = changes[field]
+            if field == "parent_id" and new is not None:
+                new = find_ticket(tx, new)["id"]
+            if field == "due_at" and isinstance(new, datetime):
+                new = new.astimezone(timezone.utc)
+            if new != row[field]:
+                updates[field] = new
+                event[field] = [row[field], new]
+        labels = sorted(set(changes["labels"])) if "labels" in changes else None
+        if labels is not None and labels != extras["labels"]:
+            event["labels"] = [extras["labels"], labels]
+            tx.replace_labels(row["id"], labels)
+        depends_on = (sorted({find_ticket(tx, t)["id"]
+                              for t in changes["depends_on"]})
+                      if "depends_on" in changes else None)
+        if depends_on is not None and depends_on != extras["depends_on"]:
+            if creates_cycle(tx.dependency_edges(row["project_id"], row["id"]),
+                             row["id"], depends_on):
+                raise ApiError("dependency_cycle", "The dependencies form a cycle.")
+            event["depends_on"] = [extras["depends_on"], depends_on]
+            tx.replace_dependencies(row["id"], depends_on)
+        if "parent_id" in changes and changes["parent_id"] is not None:
+            cursor = find_ticket(tx, changes["parent_id"])["id"]
+            while cursor is not None:
+                if cursor == row["id"]:
+                    raise ApiError("dependency_cycle", "The dependencies form a cycle.")
+                cursor = tx.get("tickets", {"id": cursor})["parent_id"]
+        if not updates and not event:
+            return _present_tickets(tx, [row])[0]
+        if updates:
+            row = tx.update("tickets", {"id": row["id"]}, updates)
+        detail = {"changes": {f: [ts(o) if isinstance(o, datetime) else o,
+                              ts(n) if isinstance(n, datetime) else n]
+                             for f, (o, n) in event.items()}}
+        tx.append_event(row, "updated", detail=detail)
+        return _present_tickets(tx, [row])[0]
+
+
+
+def list_tickets(store, principal, filters: dict, limit: int, cursor: str | None,
+                 project: str | None = None) -> dict:
+    with store.transaction(principal.ref) as tx:
+        if project is not None:
+            require_project(tx, principal, project, "viewer")
+        else:
+            filters["project_ids"] = (tx.visible_project_ids(principal.row)
+                                      if principal.kind == "user" else None)
+        if "project_id" in filters and filters["project_id"] is not None:
+            p = find_project(tx, filters.pop("project_id"))
+            if p is None:
+                return {"items": [], "next_cursor": None}
+            filters["project_id"] = p["id"]
+        if "parent_id" in filters and filters["parent_id"] is not None:
+            t = find_ticket(tx, filters.pop("parent_id"))
+            if t is None:
+                return {"items": [], "next_cursor": None}
+            filters["parent_id"] = t["id"]
+        rows = tx.find_tickets(filters, limit + 1, cursor)
+        return page(rows[:limit + 1], limit,
+                    lambda r: _present_tickets(tx, [r])[0])
+
+
+def add_comment(store, principal, ticket, body: str) -> dict:
+    with store.transaction(principal.ref) as tx:
+        minimum = "member" if principal.kind == "user" else "viewer"
+        row = load_ticket(tx, principal, ticket, minimum, for_update=True)
+        _archived(tx, row)
+        comment = tx.insert("ticket_comments", {
+            "id": ids.new_id(), "ticket_id": row["id"], "body": body})
+        tx.append_event(row, "commented", detail={"comment_id": comment["id"]})
+        return present_comment(comment)
+
+
+def list_comments(store, principal, ticket, limit: int, cursor: str | None) -> dict:
+    with store.transaction(principal.ref) as tx:
+        row = load_ticket(tx, principal, ticket, "viewer")
+        rows = tx.find("ticket_comments", {"ticket_id": row["id"]},
+                       limit=limit + 1, before=cursor)
+        return page(rows, limit, present_comment)

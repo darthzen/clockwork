@@ -2027,9 +2027,11 @@ def test_ac_43_agent_cannot_block_ticket_it_does_not_hold(client, store,
     expect_error(r, 403, "forbidden")
     r = ticket_action(client, w, t3, "block", {"reason": "x"})
     expect_error(r, 403, "forbidden")
-    # W releases t4, then tries it again: 403
+    # the block already released run4 (4.2), so a release is 409 (4.3);
+    # then W tries to block again: 403 (no run holds the ticket)
     r = run_action(client, w, run4, "release", {})
-    assert r.status_code == 200, r.text
+    body = expect_error(r, 409, "run_not_running")
+    assert body["error"]["details"] == {"state": "released"}
     r = ticket_action(client, w, t4, "block", {"reason": "x"})
     expect_error(r, 403, "forbidden")
     # t1 unchanged, its run still running
@@ -2051,9 +2053,7 @@ def test_ac_43_block_from_status_that_does_not_allow(client, store, new_user,
     assert r.status_code == 201, r.text
     run1 = r.json()["run"]["id"]
     to_in_review(store, t1["id"], run1)
-    t2 = new_ticket(proj)
-    r = ticket_action(client, m, t2, "block", {"reason": "x"})
-    assert r.status_code == 200, r.text
+    t2 = new_ticket(proj, status="blocked", blocked_reason="already")
     t3 = new_ticket(proj, status="done")
     t4 = new_ticket(proj, status="needs_human")
     t5 = new_ticket(proj, status="cancelled")
@@ -2063,7 +2063,8 @@ def test_ac_43_block_from_status_that_does_not_allow(client, store, new_user,
         body = expect_error(r, 409, "invalid_transition")
         assert body["error"]["details"] == {"status": status}
         got = get_ticket(client, admin["headers"], t)
-        assert got["blocked_reason"] is None
+        assert got["blocked_reason"] == (
+            "already" if t["id"] == t2["id"] else None)
 
 
 def test_ac_43_block_who_and_validation(client, store, new_user, new_project,
@@ -2072,15 +2073,18 @@ def test_ac_43_block_who_and_validation(client, store, new_user, new_project,
     admin = new_user(role="admin")
     m = new_user(role="member")
     proj = new_project(key="AC43F", grants={m["id"]: "member"})
-    viewer = new_user(role="member")
-    new_project(key="AC43F2", grants={viewer["id"]: "viewer"})
-    none_user = new_user(role="member")
-    new_project(key="AC43F3", grants={none_user["id"]: "none"})
+    viewer = new_user(role="viewer")
+    new_project(key="AC43F2", grants={viewer["id"]: "viewer"})   # not proj
+    # none_user's global role is none: the grant in the other project does
+    # not apply in proj (11.3), so the effective role in proj is none.
+    none_user = new_user(role="none")
+    new_project(key="AC43F3", grants={none_user["id"]: "none"})   # not proj
     t = new_ticket(proj)
     # a project viewer: 403
     r = ticket_action(client, viewer, t, "block", {"reason": "x"})
     expect_error(r, 403, "forbidden")
-    # a user with a none grant: 404
+    # a user with a none grant: 404 (D16: effective role none hides the
+    # project, and a resource the caller cannot see is always 404, never 403)
     r = ticket_action(client, none_user, t, "block", {"reason": "x"})
     expect_error(r, 404, "not_found")
     # an unknown ref: 404
@@ -2104,7 +2108,7 @@ def test_ac_43_block_who_and_validation(client, store, new_user, new_project,
     r = ticket_action(client, m, t, "block",
                       {"reason": "x", "usage": {"bogus": 1}})
     body = expect_error(r, 422, "validation_failed")
-    assert "usage" in named_fields(body)
+    assert "usage.bogus" in named_fields(body)
     r = ticket_action(client, m, t, "block",
                       {"reason": "x", "bogus": 1})
     expect_error(r, 422, "validation_failed")
@@ -2428,10 +2432,12 @@ def test_ac_44_actions_who(client, store, new_user, new_project, new_ticket):
     admin = new_user(role="admin")
     m = new_user(role="member")
     proj = new_project(key="AC44K", grants={m["id"]: "member"})
-    viewer = new_user(role="member")
-    new_project(key="AC44K2", grants={viewer["id"]: "viewer"})
-    none_user = new_user(role="member")
-    new_project(key="AC44K3", grants={none_user["id"]: "none"})
+    viewer = new_user(role="viewer")
+    new_project(key="AC44K2", grants={viewer["id"]: "viewer"})   # not proj
+    # none_user's global role is none: the grant in the other project does
+    # not apply in proj (11.3), so the effective role in proj is none.
+    none_user = new_user(role="none")
+    new_project(key="AC44K3", grants={none_user["id"]: "none"})   # not proj
     w = api_agent(client, admin)
     verifier = api_agent(client, admin, role="verifier")
     unknown = {"id": "00000000-0000-0000-0000-000000000000"}

@@ -8,6 +8,8 @@ from clockwork import present
 from clockwork.present import comment as present_comment, page, run as present_run, ticket as present_ticket, ts
 from clockwork.services.projects import find_project, require_project
 
+from clockwork.services.verification import rollup_verification
+
 
 def creates_cycle(edges: list[tuple[str, str]], ticket_id: str, depends_on: list[str]) -> bool:
     """edges: every (ticket_id, depends_on_ticket_id) pair of the project, without this ticket's own."""
@@ -279,6 +281,126 @@ def add_comment(store, principal, ticket, body: str) -> dict:
             "id": ids.new_id(), "ticket_id": row["id"], "body": body})
         tx.append_event(row, "commented", detail={"comment_id": comment["id"]})
         return present_comment(comment)
+
+
+
+
+def block_ticket(store, principal, ticket, reason: str, usage: dict | None) -> dict:
+    """POST /tickets/{id}/block (5.4 line 99, 4.2, 4.7, 4.9). One transaction.
+    A user needs member; an agent may block only the ticket it holds. The
+    writes go in the order of sweep_once: run, ticket, roll-up, event."""
+    from clockwork.services import runs as runs_service
+
+    with store.transaction(principal.ref) as tx:
+        row = load_ticket(tx, principal, ticket, "viewer", for_update=True)
+        run = None
+        if principal.kind == "agent":
+            # 11.4: an agent may block only the ticket it holds, whatever the
+            # status; it is never 409.
+            if row["status"] == "in_progress":
+                run = tx.get("runs", {"id": row["claimant_run_id"]},
+                             for_update=True)
+            if run is None or run["agent_id"] != principal.id:
+                raise ApiError("forbidden", "The caller may not do this.")
+        else:
+            auth.require_project_role(tx, principal, row["project_id"], "member")
+            # 4.7: ticket actions by people, in every status.
+            _archived(tx, row)
+        if row["status"] == "in_progress":
+            if run is None:
+                run = tx.get("runs", {"id": row["claimant_run_id"]},
+                             for_update=True)
+            if usage is not None:
+                run = runs_service.apply_usage(tx, run, usage)
+            run = tx.update("runs", {"id": run["id"]},
+                            {"state": "released", "finished_at": tx.now,
+                             "release_reason": "blocked: " + reason})
+            updated = tx.update("tickets", {"id": row["id"]},
+                                {"status": "blocked",
+                                 "blocked_reason": reason,
+                                 "claimant_run_id": None})
+            rollup_verification(tx, updated, run)
+            tx.append_event(updated, "blocked", run_id=run["id"],
+                            detail={"reason": reason,
+                                    "status_from": "in_progress",
+                                    "status_to": "blocked"})
+        elif row["status"] == "open":
+            # the idle case: usage is ignored (5.4 line 144)
+            updated = tx.update("tickets", {"id": row["id"]},
+                                {"status": "blocked",
+                                 "blocked_reason": reason})
+            tx.append_event(updated, "blocked",
+                            detail={"reason": reason,
+                                    "status_from": "open",
+                                    "status_to": "blocked"})
+        else:
+            raise ApiError("invalid_transition",
+                           "The ticket is not in a status this action starts from.",
+                           {"status": row["status"]})
+        return ticket_object(tx, updated)
+
+
+def _load_member_ticket(tx, principal, ticket: str,
+                        from_statuses: tuple[str, ...]) -> tuple[dict, dict]:
+    """unblock, cancel and reopen (4.2, 4.7, 4.9): member+ only, never an
+    agent; the ticket is locked and the project is not archived."""
+    row = load_ticket(tx, principal, ticket, "member", for_update=True)
+    _archived(tx, row)
+    if row["status"] not in from_statuses:
+        raise ApiError("invalid_transition",
+                       "The ticket is not in a status this action starts from.",
+                       {"status": row["status"]})
+    return row, {"status_from": row["status"]}
+
+
+def unblock_ticket(store, principal, ticket) -> dict:
+    """POST /tickets/{id}/unblock (5.4 line 100, 4.2): blocked -> open."""
+    with store.transaction(principal.ref) as tx:
+        row, detail = _load_member_ticket(tx, principal, ticket, ("blocked",))
+        updated = tx.update("tickets", {"id": row["id"]},
+                            {"status": "open", "blocked_reason": None})
+        detail["status_to"] = "open"
+        tx.append_event(updated, "unblocked", detail=detail)
+        return ticket_object(tx, updated)
+
+
+def cancel_ticket(store, principal, ticket) -> dict:
+    """POST /tickets/{id}/cancel (5.4 line 101, 4.2): a running run becomes
+    released; a run in any other state is not touched."""
+    with store.transaction(principal.ref) as tx:
+        row, detail = _load_member_ticket(
+            tx, principal, ticket,
+            ("open", "in_progress", "in_review", "blocked", "needs_human"))
+        run_id = None
+        if row["claimant_run_id"] is not None:
+            run = tx.get("runs", {"id": row["claimant_run_id"]}, for_update=True)
+            if run["state"] == "running":
+                run = tx.update("runs", {"id": run["id"]},
+                                {"state": "released", "finished_at": tx.now,
+                                 "release_reason": "cancelled"})
+                run_id = run["id"]
+        updated = tx.update("tickets", {"id": row["id"]},
+                            {"status": "cancelled", "claimant_run_id": None})
+        if run_id is not None:
+            rollup_verification(tx, updated, run)
+        detail["status_to"] = "cancelled"
+        tx.append_event(updated, "cancelled", run_id=run_id, detail=detail)
+        return ticket_object(tx, updated)
+
+
+def reopen_ticket(store, principal, ticket) -> dict:
+    """POST /tickets/{id}/reopen (5.4 line 102, 4.2): the counters and
+    completed_at are cleared, min_tier and started_at stay; no run is touched."""
+    with store.transaction(principal.ref) as tx:
+        row, detail = _load_member_ticket(tx, principal, ticket,
+                                          ("done", "needs_human", "cancelled"))
+        updated = tx.update("tickets", {"id": row["id"]},
+                            {"status": "open", "attempt_count": 0,
+                             "timeout_count": 0, "completed_at": None,
+                             "claimant_run_id": None})
+        detail["status_to"] = "open"
+        tx.append_event(updated, "reopened", detail=detail)
+        return ticket_object(tx, updated)
 
 
 def list_comments(store, principal, ticket, limit: int, cursor: str | None) -> dict:

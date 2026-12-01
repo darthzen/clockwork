@@ -11,6 +11,7 @@ from psycopg.types.json import Jsonb
 from psycopg_pool import ConnectionPool
 
 from clockwork import clock
+from clockwork import ids
 
 TABLES = {
     "users", "projects", "project_permissions", "model_endpoints", "model_prices",
@@ -250,6 +251,21 @@ WHERE t.id = ANY(%(ticket_ids)s)
             params.append(limit)
         return self.conn.execute(query, params).fetchall()
 
+    def add_generations(self, run_id: str, generation_ids: list[str]) -> int:
+        total = 0
+        for generation_id in generation_ids:
+            cur = self.conn.execute("""-- add_generations
+INSERT INTO run_generations
+    (id, run_id, provider_generation_id, state, attempts, next_attempt_at,
+     created_by, created_at, updated_by, updated_at)
+VALUES (%(id)s, %(run_id)s, %(generation_id)s, 'pending', 0, %(now)s,
+        %(actor)s, %(now)s, %(actor)s, %(now)s)
+ON CONFLICT (run_id, provider_generation_id) DO NOTHING;""",
+                {"id": ids.new_id(), "run_id": run_id,
+                 "generation_id": generation_id,
+                 "now": self.now, "actor": self.actor})
+            total += cur.rowcount
+        return total
 
 class PostgresStore:
     def __init__(self, database_url: str, min_size: int = 2, max_size: int = 10):

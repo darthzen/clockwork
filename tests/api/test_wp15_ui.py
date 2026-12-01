@@ -27,7 +27,9 @@ def ui(user):
 
 
 def page(client, user, url, **params):
-    r = client.get(url, headers=ui(user), params=params,
+    list_params = params.pop("params", None)
+    r = client.get(url, headers=ui(user),
+                   params=list_params if list_params is not None else params,
                    follow_redirects=False)
     assert r.status_code == 200, r.text[:300]
     assert r.headers["content-type"].startswith("text/html"), \

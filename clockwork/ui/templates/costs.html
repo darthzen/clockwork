@@ -1,0 +1,65 @@
+{% extends "base.html" %}
+{% block body %}
+<div id="presets">
+  {% for q, query in preset_links %}
+  <a class="preset" href="/ui/costs?{{ query }}">{{ q }}</a>
+  {% endfor %}
+</div>
+<form method="get" action="/ui/costs" id="report-form">
+  {% for dim in dimensions %}
+  <select name="group_by">
+    <option value=""></option>
+    {% for d in dimensions %}
+    <option value="{{ d }}"{% if d in dims %} selected{% endif %}>{{ d }}</option>
+    {% endfor %}
+  </select>
+  {% endfor %}
+  <input name="from" value="{{ from_ }}">
+  <input name="to" value="{{ to }}">
+  <input name="project_id" value="{{ project_id }}">
+  <input name="agent_id" value="{{ agent_id }}">
+  <input name="endpoint_id" value="{{ endpoint_id }}">
+  <input name="model" value="{{ model }}">
+  <select name="type">
+    <option value=""></option>
+    {% for v in ["task", "bug"] %}
+    <option value="{{ v }}"{% if v == type_ %} selected{% endif %}>{{ v }}</option>
+    {% endfor %}
+  </select>
+  <button>Report</button>
+</form>
+{% if report_error %}
+<div id="error-banner">{{ report_error }}</div>
+{% else %}
+<table id="report">
+  <tr>
+    {% for g in dims %}
+    <th>{{ g }}</th>
+    {% endfor %}
+    <th>cost</th>
+    {% for m in metric_names %}
+    <th>{{ m }}</th>
+    {% endfor %}
+  </tr>
+  {% for r in rows %}
+  <tr class="group">
+    {% for g in r.groups %}
+    <td>{{ g }}</td>
+    {% endfor %}
+    <td><div class="bar" style="width: {{ r.bar }}"></div></td>
+    {% for c in r.cells %}
+    <td>{{ c }}</td>
+    {% endfor %}
+  </tr>
+  {% endfor %}
+  <tr id="totals">
+    {% for c in totals %}
+    <td>{{ c }}</td>
+    {% endfor %}
+  </tr>
+</table>
+{% if report and report.truncated %}
+<p id="truncated">Showing the first 1000 groups.</p>
+{% endif %}
+{% endif %}
+{% endblock %}

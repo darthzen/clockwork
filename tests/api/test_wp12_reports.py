@@ -3,6 +3,8 @@
 import pytest
 from datetime import datetime, timedelta, timezone
 from clockwork import clock, ids
+from concurrent.futures import ThreadPoolExecutor
+from clockwork import canonical
 from tests.store.conftest import make_agent, make_project, make_run, make_ticket
 
 @pytest.fixture(autouse=True)
@@ -525,3 +527,36 @@ def test_ac_70_order_and_unknown_model(client, store, new_user):
     assert body2["rows"][0]["metrics"]["cost_usd"] == pytest.approx(1.0, abs=1e-8)
     assert body2["rows"][1]["metrics"]["cost_usd"] == pytest.approx(1.0, abs=1e-8)
     assert body2["rows"][0]["group"]["project"] < body2["rows"][1]["group"]["project"]
+def expect_error(response, status, code):
+    assert response.status_code == status
+    body = response.json()
+    assert body["error"]["code"] == code
+    return body
+
+
+def named_fields(body):
+    return [f["field"] for f in body["error"]["details"]["fields"]]
+
+EMPTY_TOTALS = {
+    "runs": 0, "runs_completed": 0, "runs_failed": 0, "runs_released": 0,
+    "runs_abandoned": 0, "runs_passed": 0, "runs_rejected": 0,
+    "pass_rate": None, "checks_recorded": 0, "checks_passed": 0,
+    "check_pass_rate": None, "verdicts_recorded": 0, "verdicts_passed": 0,
+    "verdict_pass_rate": None, "verdict_score_avg": None, "cost_usd": 0,
+    "cost_per_run_usd": None, "cost_per_pass_usd": None, "tokens_input": 0,
+    "tokens_output": 0, "tokens_cache_read": 0, "cost_per_mtok": None,
+    "latency_p50_ms": None, "latency_p95_ms": None, "mismatch_count": 0,
+    "runs_verified": 0, "runs_unverified": 0,
+}
+
+def hide(store, project_id, user):
+    with store.transaction("system") as tx:
+        tx.insert("project_permissions", {
+            "project_id": project_id, "user_id": user["id"], "role": "none"})
+
+def three_projects(store, user):
+    prj = seed_96(store)
+    oth = seed_other(store, "OTH")
+    hid = seed_other(store, "HID")
+    hide(store, hid["project"]["id"], user)
+    return prj, oth, hid

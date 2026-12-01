@@ -419,7 +419,7 @@ def test_ac_84_forms_follow_the_status(client, store, new_user, new_agent,
     vis = s["projects"]["VIS"]
     expected = {
         "open": {"block", "cancel", "comments"},
-        "in_progress": {"block", "cancel", "comments"},
+        "in_progress": {"block", "cancel", "comments", "release"},
         "in_review": {"cancel", "comments", "verdict", "check-result"},
         "blocked": {"unblock", "cancel", "comments"},
         "needs_human": {"cancel", "reopen", "comments"},
@@ -442,9 +442,7 @@ def test_ac_84_forms_follow_the_status(client, store, new_user, new_agent,
                 tx.update("tickets", {"id": t["id"]},
                           {"status": "open", "claimant_run_id": None})
             run = claim(client, agent, t)
-            if status == "in_progress":
-                release(client, agent, run)   # 4.7: run released, ticket back to open
-            else:
+            if status == "in_review":
                 complete(client, agent, run)
         p = page(client, s["member"], "/ui/tickets/{}".format(t["ref"]))
         assert 'href="/ui/tickets/{}/edit"'.format(t["ref"]) in p
@@ -732,13 +730,13 @@ def test_ac_83_bad_fields_are_refused_not_422(client, store, new_user,
     t2, run2 = in_review(client, new_agent, new_ticket, vis,
                          machine_check_command="make test",
                          title="bad check")
+    before2 = ticket_json(client, member, t2["ref"])
     for fields in ({"exit_code": "zero", "next": N},
                    {"exit_code": "", "next": N},
                    {"exit_code": "1.5", "next": N}):
         r = post(client, member,
                  "/ui/runs/{}/check-result".format(run2["id"]), **fields)
         refused(r, N)
-    before2 = ticket_json(client, member, t2["ref"])
     assert ticket_json(client, member, t2["ref"]) == before2
     # in_review() (claim + complete) appends the 2 events after n; the 3
     # refused check-result POSTs record none (07-web-ui.md 7.4 step 1-3),
@@ -1591,6 +1589,10 @@ def test_ac_86_endpoint_pages_and_forms(client, store, new_user, new_agent,
     ep = {"name": r.json()["endpoint_name"], "id": r.json()["endpoint_id"]}
     t = page(client, viewer, "/ui/endpoints/" + ep["name"])
     assert forms(t) == ["/ui/logout"]
+    t = page(client, admin, "/ui/endpoints/" + ep["name"])
+    for action in ("/ui/endpoints/{}/edit".format(ep["name"]),
+                   "/ui/endpoints/{}/prices".format(ep["name"])):
+        assert action in forms(t), action
     r = post(client, admin, "/ui/endpoints/{}/edit".format(ep["name"]),
              per_gpu_hour_usd="0.75", gpu_count="2",
              next="/ui/endpoints/" + ep["name"])
@@ -1889,7 +1891,17 @@ def test_ac_86_no_secret_and_no_work_form_on_any_page(client, store, new_user,
         assert "hx-post" not in r.text
         for attr in ("src", "href", "action", "hx-get"):
             for value in re.findall(attr + r'="([^"]+)"', r.text):
-                if value.startswith("/ui/"):
-                    continue
-                assert value.startswith("/artifacts/") or \
-                    value.startswith("/artifact"), (url, attr, value)
+                assert value.startswith("/ui/"), (url, attr, value)
+
+
+def test_ac_83_form_offers_priorities_and_edit_is_member_only(
+        client, store, new_user, new_agent, new_project, new_ticket):
+    s = story(client, store, new_user, new_agent, new_project, new_ticket)
+    for url in ("/ui/tickets/new", "/ui/tickets/VIS-001/edit"):
+        t = page(client, s["member"], url)
+        for priority in ("urgent", "high", "medium", "low"):
+            assert '<option value="{}"'.format(priority) in t, (url, priority)
+    r = client.get("/ui/tickets/VIS-001/edit", headers=ui(s["viewer"]),
+                   follow_redirects=False)
+    assert r.status_code == 403, (r.status_code, r.text[:300])
+    assert r.json()["error"]["code"] == "forbidden"

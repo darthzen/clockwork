@@ -1,0 +1,6 @@
+{% extends "base.html" %}
+{% block body %}
+<div id="activity" hx-get="/ui/fragments/activity" hx-trigger="every 10s" hx-swap="innerHTML">
+  {% include "fragments/activity.html" %}
+</div>
+{% endblock %}

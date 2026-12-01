@@ -99,3 +99,104 @@ def logout(request: Request):
     response = RedirectResponse("/ui/login", status_code=303)
     response.delete_cookie("cwk_session", path="/")
     return response
+
+
+def _activity(principal: Principal) -> dict:
+    store = runtime.get_store()
+    running_runs = run_service.list_runs(store, principal, None, None, None,
+                                         "running", None, None, None, 200,
+                                         None)["items"]
+    in_progress = ticket_service.list_tickets(store, principal,
+                                              {"statuses": ["in_progress"]},
+                                              200, None)["items"]
+    in_review = ticket_service.list_tickets(store, principal,
+                                            {"statuses": ["in_review"]}, 200,
+                                            None)["items"]
+    awaiting_check = run_service.list_runs(store, principal, None, None, None,
+                                           None, None, None, "check", 200,
+                                           None)["items"]
+    awaiting_verdict = run_service.list_runs(store, principal, None, None,
+                                             None, None, None, None, "verdict",
+                                             200, None)["items"]
+    attention = ticket_service.list_tickets(store, principal,
+                                            {"statuses": ["needs_human",
+                                                          "blocked"]}, 200,
+                                            None)["items"]
+    top = event_service.list_events(store, principal, "latest", None, 1)
+    n = top["next_after"]
+    window = event_service.list_events(store, principal,
+                                       str(max(n - 200, 0)), None, 200)["items"]
+
+    titles = {t["id"]: t["title"] for t in in_progress}
+    running = []
+    for run in reversed(running_runs):
+        age = int((clock.now() - datetime.fromisoformat(
+            run["last_heartbeat_at"])).total_seconds())
+        running.append({
+            "ref": run["ticket_ref"],
+            "title": titles.get(run["ticket_id"], ""),
+            "agent": run["agent_name"],
+            "model": run["model_used"] or run["model_requested"] or "",
+            "started": run["started_at"],
+            "age": age,
+            "stale": age > 60,
+            "tokens": run["tokens_input"] + run["tokens_output"],
+            "cost": run["cost_usd"],
+        })
+
+    check_ids = {r["ticket_id"] for r in awaiting_check}
+    verdict_ids = {r["ticket_id"] for r in awaiting_verdict}
+    review = []
+    for t in in_review:
+        if t["id"] in check_ids:
+            waiting = ("check, verdict" if t["requires_verdict"] else "check")
+        elif t["id"] in verdict_ids:
+            waiting = "verdict"
+        else:
+            waiting = ""
+        review.append({"ref": t["ref"], "title": t["title"],
+                       "since": t["updated_at"], "waiting": waiting})
+
+    newest_by_ref = {}
+    for e in window:
+        newest_by_ref[e["ticket_ref"]] = e
+    attention_rows = []
+    for t in attention:
+        reason = t["blocked_reason"]
+        if reason is None:
+            e = newest_by_ref.get(t["ref"])
+            reason = e["kind"] if e is not None else ""
+        attention_rows.append({"ref": t["ref"], "title": t["title"],
+                               "status": t["status"],
+                               "since": t["updated_at"], "reason": reason})
+
+    events = []
+    for e in reversed(window[-50:]):
+        events.append({
+            "time": e["created_at"],
+            "ref": e["ticket_ref"],
+            "kind": e["kind"],
+            "actor": e["created_by"],
+            "summary": ", ".join("{}={}".format(k, v)
+                                 for k, v in sorted(e["detail"].items()))[:120],
+        })
+
+    return {"running": running, "review": review,
+            "attention": attention_rows, "events": events}
+
+
+@router.get("/activity")
+def activity(request: Request):
+    principal = _session(request)
+    if principal is None:
+        return _to_login()
+    return _render(request, principal, "activity.html", **_activity(principal))
+
+
+@router.get("/fragments/activity")
+def activity_fragment(request: Request):
+    principal = _session(request)
+    if principal is None:
+        return _to_login()
+    return _render(request, principal, "fragments/activity.html",
+                   **_activity(principal))

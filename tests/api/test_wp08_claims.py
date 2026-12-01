@@ -1559,3 +1559,281 @@ def test_ac_45_usage_validation(client, store, new_user, new_project,
     assert r.status_code == 200, r.text
     got = get_run(client, admin["headers"], run_id)
     assert len(got["generations"]) == 500
+
+
+# --- 5.5: GET /runs and GET /runs/{id} ----------------------------------------
+
+# A shared setup for the s55 list tests: two projects, two workers, four runs.
+# R1: W1 on PRJ-1, released.  R2: W1 on PRJ-1 again, running.
+# R3: W2 on PRJ-2, running.   R4: W2 on OTH-1, released with {} (failed).
+
+
+def _setup_s55(client, store, new_user, new_project, new_ticket):
+    admin = new_user(role="admin")
+    m = new_user(role="member")
+    prj = new_project(key="PRJ", grants={m["id"]: "member"})
+    oth = new_project(key="OTH", grants={m["id"]: "member"})
+    w1 = api_agent(client, admin)
+    w2 = openrouter_worker(client, admin)
+    t1 = new_ticket(prj)
+    t2 = new_ticket(prj)
+    t3 = new_ticket(prj)
+    t4 = new_ticket(oth)
+    # R1: W1 on PRJ-1, released
+    r = claim(client, w1, t1)
+    assert r.status_code == 201, r.text
+    r1 = r.json()["run"]["id"]
+    r = run_action(client, w1, r1, "release", {})
+    assert r.status_code == 200, r.text
+    # R2: W1 on PRJ-1 again, running
+    r = claim(client, w1, t1)
+    assert r.status_code == 201, r.text
+    r2 = r.json()["run"]["id"]
+    # R3: W2 on PRJ-2, running
+    r = claim(client, w2, t2)
+    assert r.status_code == 201, r.text
+    r3 = r.json()["run"]["id"]
+    # R4: W2 on OTH-1, released with {} (failed)
+    r = claim(client, w2, t3)
+    assert r.status_code == 201, r.text
+    r4 = r.json()["run"]["id"]
+    r = run_action(client, w2, r4, "release", {})
+    assert r.status_code == 200, r.text
+    return {"admin": admin, "m": m, "prj": prj, "oth": oth,
+            "w1": w1, "w2": w2,
+            "t1": t1, "t2": t2, "t3": t3, "t4": t4,
+            "r1": r1, "r2": r2, "r3": r3, "r4": r4}
+
+
+def _list_runs(client, headers, **params):
+    r = client.get("/api/v1/runs", headers=headers, params=params)
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+def test_s55_get_run_detail(client, store, new_user, new_project, new_ticket):
+    """5.5 line 151: GET /runs/{id} returns RUN_KEYS plus generations last."""
+    from clockwork import ids
+    s = _setup_s55(client, store, new_user, new_project, new_ticket)
+    admin = s["admin"]
+    run_id = s["r1"]
+    # basic: RUN_KEYS + generations last
+    got = get_run(client, admin["headers"], run_id)
+    assert list(got.keys())[-1] == "generations"
+    assert list(got.keys())[:-1] == RUN_KEYS
+    # insert check_results and verdicts rows
+    with store.transaction("system") as tx:
+        check_row = {"id": ids.new_id(), "run_id": run_id,
+                     "exit_code": 0, "passed": True}
+        tx.insert("check_results", check_row)
+        verdict_row = {"id": ids.new_id(), "run_id": run_id,
+                       "passed": True, "score": 90}
+        tx.insert("verdicts", verdict_row)
+    got = get_run(client, admin["headers"], run_id)
+    cr = assert_check_result(got["check_result"])
+    assert cr["run_id"] == run_id
+    assert cr["created_at"].endswith("Z")
+    v = assert_verdict(got["verdict"])
+    assert v["run_id"] == run_id
+    assert v["created_at"].endswith("Z")
+    # who: a project viewer gets 200
+    viewer = new_user(role="member")
+    new_project(key="S55A1", grants={viewer["id"]: "viewer"})
+    r = client.get("/api/v1/runs/{}".format(run_id),
+                   headers=viewer["headers"])
+    assert r.status_code == 200, r.text
+    # any agent gets 200
+    r = client.get("/api/v1/runs/{}".format(run_id),
+                   headers=s["w1"]["headers"])
+    assert r.status_code == 200, r.text
+    # none grant: 404
+    none_user = new_user(role="member")
+    new_project(key="S55A2", grants={none_user["id"]: "none"})
+    r = client.get("/api/v1/runs/{}".format(run_id),
+                   headers=none_user["headers"])
+    expect_error(r, 404, "not_found")
+    # unknown id: 404 (control first)
+    r = client.get("/api/v1/runs/00000000-0000-0000-0000-000000000000",
+                   headers=admin["headers"])
+    expect_error(r, 404, "not_found")
+    # no token: 401
+    r = client.get("/api/v1/runs/{}".format(run_id))
+    expect_error(r, 401, "unauthenticated")
+
+
+def test_s55_list_filters(client, store, new_user, new_project, new_ticket):
+    """5.5 line 150: GET /runs filters, asked by A."""
+    s = _setup_s55(client, store, new_user, new_project, new_ticket)
+    admin = s["admin"]
+    h = admin["headers"]
+    r1, r2, r3, r4 = s["r1"], s["r2"], s["r3"], s["r4"]
+    all_ids = {r1, r2, r3, r4}
+    # no filter: all four
+    body = _list_runs(client, h)
+    assert {x["id"] for x in body["items"]} == all_ids
+    # ticket_id by id and by ref
+    body = _list_runs(client, h, ticket_id=s["t1"]["id"])
+    assert {x["id"] for x in body["items"]} == {r1, r2}
+    body = _list_runs(client, h, ticket_id=s["t1"]["ref"])
+    assert {x["id"] for x in body["items"]} == {r1, r2}
+    # project_id by id and by key
+    body = _list_runs(client, h, project_id=s["prj"]["id"])
+    assert {x["id"] for x in body["items"]} == {r1, r2, r3}
+    body = _list_runs(client, h, project_id=s["prj"]["key"])
+    assert {x["id"] for x in body["items"]} == {r1, r2, r3}
+    # agent_id
+    body = _list_runs(client, h, agent_id=s["w1"]["id"])
+    assert {x["id"] for x in body["items"]} == {r1, r2}
+    # state
+    body = _list_runs(client, h, state="running")
+    assert {x["id"] for x in body["items"]} == {r2, r3}
+    body = _list_runs(client, h, state="released")
+    assert {x["id"] for x in body["items"]} == {r1, r4}
+    # verification_state
+    body = _list_runs(client, h, verification_state="failed")
+    assert {x["id"] for x in body["items"]} == {r4}
+    body = _list_runs(client, h, verification_state="pending")
+    assert {x["id"] for x in body["items"]} == {r3}
+    body = _list_runs(client, h, verification_state="not_applicable")
+    assert {x["id"] for x in body["items"]} == {r1, r2}
+    # mismatch
+    store_update(store, "runs", r3, mismatch=True)
+    body = _list_runs(client, h, mismatch="true")
+    assert {x["id"] for x in body["items"]} == {r3}
+    body = _list_runs(client, h, mismatch="false")
+    assert {x["id"] for x in body["items"]} == {r1, r2, r4}
+    # ticket_id=PRJ-99: 200, no item (a hidden ticket in a project A cannot see)
+    hidden_proj = new_project(key="HIDDEN")
+    t99 = new_ticket(hidden_proj)
+    assert t99["ref"] == "HIDDEN-001"
+    body = _list_runs(client, h, ticket_id="HIDDEN-001")
+    assert body["items"] == []
+    # project_id=NOPE: 200, no item
+    body = _list_runs(client, h, project_id="NOPE")
+    assert body["items"] == []
+    # project_id=OTH: R4 only
+    body = _list_runs(client, h, project_id=s["oth"]["key"])
+    assert {x["id"] for x in body["items"]} == {r4}
+    # combined: agent_id=W2 & project_id=PRJ: R3 only
+    body = _list_runs(client, h, agent_id=s["w2"]["id"],
+                      project_id=s["prj"]["key"])
+    assert {x["id"] for x in body["items"]} == {r3}
+
+
+def test_s55_agent_id_me(client, store, new_user, new_project, new_ticket):
+    """12.1 line 31: agent_id=me returns the calling agent's runs."""
+    s = _setup_s55(client, store, new_user, new_project, new_ticket)
+    # W1 with state=running: exactly R2
+    body = _list_runs(client, s["w1"]["headers"], agent_id="me",
+                      state="running")
+    assert {x["id"] for x in body["items"]} == {s["r2"]}
+    # W2: R3, R4
+    body = _list_runs(client, s["w2"]["headers"], agent_id="me")
+    assert {x["id"] for x in body["items"]} == {s["r3"], s["r4"]}
+    # A (a user): 200, no item
+    body = _list_runs(client, s["admin"]["headers"], agent_id="me")
+    assert body["items"] == []
+
+
+def test_s55_paging(client, store, new_user, new_project, new_ticket):
+    """5.5 line 150: GET /runs paging with limit and cursor."""
+    s = _setup_s55(client, store, new_user, new_project, new_ticket)
+    admin = s["admin"]
+    h = admin["headers"]
+    r1, r2, r3, r4 = s["r1"], s["r2"], s["r3"], s["r4"]
+    body = _list_runs(client, h, limit=2)
+    items = body["items"]
+    assert len(items) == 2
+    # descending id order
+    assert items[0]["id"] > items[1]["id"]
+    # next_cursor is the id of the last item
+    assert body["next_cursor"] == items[-1]["id"]
+    page1_ids = [x["id"] for x in items]
+    # each item has RUN_KEYS and no generations
+    for item in items:
+        assert list(item.keys()) == RUN_KEYS
+        assert "generations" not in item
+    # ticket_ref and agent_name are right
+    for item in items:
+        rid = item["id"]
+        if rid in (r1, r2):
+            assert item["agent_name"] == s["w1"]["name"]
+        elif rid in (r3, r4):
+            assert item["agent_name"] == s["w2"]["name"]
+    # page 2
+    body2 = _list_runs(client, h, limit=2, cursor=body["next_cursor"])
+    items2 = body2["items"]
+    assert len(items2) == 2
+    assert body2["next_cursor"] is None
+    page2_ids = [x["id"] for x in items2]
+    # no id twice
+    assert set(page1_ids).isdisjoint(set(page2_ids))
+    # all four accounted for
+    assert set(page1_ids) | set(page2_ids) == {r1, r2, r3, r4}
+
+
+def test_s55_visibility(client, store, new_user, new_project, new_ticket):
+    """5.5 line 150: GET /runs shows only projects the caller can see."""
+    s = _setup_s55(client, store, new_user, new_project, new_ticket)
+    admin = s["admin"]
+    # control: A gets four
+    body = _list_runs(client, admin["headers"])
+    assert len(body["items"]) == 4
+    # a member with a none grant on OTH gets R1, R2, R3 and not R4
+    restricted = new_user(role="member")
+    new_project(key="S55E", grants={restricted["id"]: "none"})
+    # also grant them access to PRJ so they see R1-R3
+    with store.transaction("system") as tx:
+        tx.insert("project_permissions", {
+            "project_id": s["prj"]["id"],
+            "user_id": restricted["id"],
+            "role": "member",
+        })
+    body = _list_runs(client, restricted["headers"])
+    got_ids = {x["id"] for x in body["items"]}
+    assert got_ids == {s["r1"], s["r2"], s["r3"]}
+    # project_id=OTH gives that member 200 and no item
+    body = _list_runs(client, restricted["headers"],
+                      project_id=s["oth"]["key"])
+    assert body["items"] == []
+    # an agent gets all four
+    body = _list_runs(client, s["w1"]["headers"])
+    assert len(body["items"]) == 4
+    # a user whose global role is none: 200, no item
+    none_global = new_user(role="member")
+    # make them a global none by giving them no project grants at all
+    # (the new_user fixture creates a user with role=member by default;
+    #  we need a user with global role none)
+    from clockwork import auth, ids as _ids
+    from tests.store.conftest import make_user
+    with store.transaction("system") as tx:
+        email = "none-global-{}@example.com".format(_ids.new_id()[:8].lower())
+        u = make_user(tx, email=email, role="none")
+        token = auth.new_token()
+        tx.update("users", {"id": u["id"]},
+                  {"password_hash": auth.hash_password("x"),
+                   "is_active": True})
+        tx.insert("api_tokens", {
+            "id": _ids.new_id(),
+            "token_hash": auth.hash_token(token),
+            "kind": "api",
+            "principal": "user:{}".format(u["id"]),
+            "name": "fixture",
+        })
+    h_none = {"Authorization": "Bearer " + token}
+    body = _list_runs(client, h_none)
+    assert body["items"] == []
+
+
+def test_s55_list_validation(client, store, new_user, new_project, new_ticket):
+    """5.5 line 150: GET /runs parameter validation."""
+    s = _setup_s55(client, store, new_user, new_project, new_ticket)
+    admin = s["admin"]
+    h = admin["headers"]
+    for params in ({"state": "bogus"}, {"verification_state": "bogus"},
+                   {"mismatch": "maybe"}, {"limit": "0"}, {"limit": "201"}):
+        r = client.get("/api/v1/runs", headers=h, params=params)
+        expect_error(r, 422, "unprocessable")
+    # no token: 401
+    r = client.get("/api/v1/runs")
+    expect_error(r, 401, "unauthenticated")

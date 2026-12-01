@@ -995,3 +995,76 @@ def test_ac_65_c_the_real_client_without_a_key(client, store, new_user,
     assert g["attempts"] == 1
     assert g["error"] == "provider key not configured"
     assert calls == []
+
+
+# --- AC-66: the model mismatch -------------------------------------------------
+
+
+def _ac66_setup(client, store, new_user, new_project):
+    at(0)
+    A = new_user(role="admin")
+    M = new_user(role="member")
+    proj = new_project(key="PRJ", grants={M["id"]: "member"})
+    t, run_id, w = finished(client, A, M, proj, usage=U81)
+    return t, run_id, w, M
+
+
+def _list_runs(client, headers, **params):
+    r = client.get("/api/v1/runs", headers=headers, params=params)
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+def test_ac_66_a_the_reported_model_is_absent(client, store, new_user,
+                                              new_project):
+    t, run_id, w, M = _ac66_setup(client, store, new_user, new_project)
+    mapping = {k: rec(v, model="vendor/model-y")
+               for k, v in [("gen-aaa", 0.00310), ("gen-bbb", 0.00295),
+                            ("gen-ccc", 0.00286), ("gen-ddd", 0.00270)]}
+    R = Recorder(fake(mapping))
+    at(0)
+    assert drain(store, R) == 4
+    got = get_run(client, M["headers"], run_id)
+    assert got["verification_state"] == "verified"
+    assert got["mismatch"] is True
+    assert got["mismatch_reasons"] == ["model"]
+    assert got["model_used_verified"] == "vendor/model-y"
+    assert got["models_verified"] == ["vendor/model-y"]
+    assert got["model_used"] == "vendor/model-y"
+    assert got["model_used_reported"] == "vendor/model-x"
+    assert got["cost_usd"] == pytest.approx(0.01161, abs=1e-8)
+    cv = cost_events(client, M["headers"], t)
+    assert len(cv) == 1
+    assert cv[0]["detail"] == {"verification_state": "verified",
+                               "mismatch": True, "mismatch_reasons": ["model"]}
+    body = _list_runs(client, M["headers"], mismatch="true")
+    assert {x["id"] for x in body["items"]} == {run_id}
+    body = _list_runs(client, M["headers"], mismatch="false",
+                      verification_state="verified")
+    assert body["items"] == []
+
+
+def test_ac_66_b_present_among_several(client, store, new_user, new_project):
+    t, run_id, w, M = _ac66_setup(client, store, new_user, new_project)
+    mapping = {"gen-aaa": rec(0.00310), "gen-bbb": rec(0.00295),
+               "gen-ccc": rec(0.00286, model="vendor/model-y"),
+               "gen-ddd": rec(0.00270, model="vendor/model-y")}
+    R = Recorder(fake(mapping))
+    at(0)
+    assert drain(store, R) == 4
+    got = get_run(client, M["headers"], run_id)
+    assert got["mismatch"] is False
+    assert got["mismatch_reasons"] == []
+    assert got["models_verified"] == ["vendor/model-x", "vendor/model-y"]
+    assert got["model_used_verified"] == "vendor/model-x"
+
+
+def test_ac_66_c_both_reasons(client, store, new_user, new_project):
+    t, run_id, w, M = _ac66_setup(client, store, new_user, new_project)
+    mapping = {k: rec(0.005, model="vendor/model-y")
+               for k in ("gen-aaa", "gen-bbb", "gen-ccc", "gen-ddd")}
+    R = Recorder(fake(mapping))
+    at(0)
+    assert drain(store, R) == 4
+    got = get_run(client, M["headers"], run_id)
+    assert got["mismatch_reasons"] == ["model", "cost"]

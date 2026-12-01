@@ -4,7 +4,8 @@ from datetime import datetime, timezone
 
 from clockwork import auth, ids
 from clockwork.errors import ApiError
-from clockwork.present import comment as present_comment, page, ticket as present_ticket, ts
+from clockwork import present
+from clockwork.present import comment as present_comment, page, run as present_run, ticket as present_ticket, ts
 from clockwork.services.projects import find_project, require_project
 
 
@@ -52,6 +53,32 @@ def load_ticket(tx, principal, value: str, minimum: str,
     if for_update:
         row = tx.get("tickets", {"id": row["id"]}, for_update=True)
     return row
+
+
+def ticket_object(tx, row: dict) -> dict:
+    """5.2: the ticket object (no runs key) for one ticket row."""
+    return _present_tickets(tx, [row])[0]
+
+
+def run_objects(tx, rows: list[dict]) -> list[dict]:
+    """5.5: run objects for run rows, in the given order. One extras,
+    agents and projects lookup; one ticket fetch per distinct ticket."""
+    extras = tx.run_extras([r["id"] for r in rows])
+    agent_names = {a["id"]: a["name"] for a in tx.find("agents")}
+    project_keys = {p["id"]: p["key"] for p in tx.find("projects")}
+    tickets_by_id: dict = {}
+    for r in rows:
+        if r["ticket_id"] not in tickets_by_id:
+            tickets_by_id[r["ticket_id"]] = tx.get("tickets", {"id": r["ticket_id"]})
+    out = []
+    for r in rows:
+        ticket = tickets_by_id[r["ticket_id"]]
+        out.append(present_run(r,
+                               present.ticket_ref(project_keys[ticket["project_id"]],
+                                                  ticket["number"]),
+                               agent_names[r["agent_id"]],
+                               extras[r["id"]]))
+    return out
 
 
 def _present_tickets(tx, rows: list[dict]) -> list[dict]:
@@ -143,7 +170,9 @@ def get_ticket(store, principal, ticket: str) -> dict:
     with store.transaction(principal.ref) as tx:
         row = load_ticket(tx, principal, ticket, "viewer")
         out = _present_tickets(tx, [row])[0]
-        out["runs"] = []
+        rows = tx.find("runs", {"ticket_id": row["id"]},
+                       descending=False)
+        out["runs"] = run_objects(tx, rows)
         return out
 
 

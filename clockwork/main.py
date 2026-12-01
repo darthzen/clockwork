@@ -19,6 +19,7 @@ from clockwork.config import Settings
 from clockwork.provider import OpenRouterClient
 from clockwork.errors import ApiError, error_response
 from clockwork.services import users as user_service
+from clockwork.mcp_server import build_mcp_app, mcp_lifespan
 from clockwork.store.postgres import PostgresStore
 
 
@@ -36,7 +37,8 @@ async def lifespan(app: FastAPI):
         raise
     runtime.configure(store, OpenRouterClient(settings.openrouter_base_url), settings)
     try:
-        yield
+        async with mcp_lifespan():
+            yield
     finally:
         store.close()
 
@@ -76,6 +78,7 @@ def create_app() -> FastAPI:
     app.include_router(events_router)
     app.include_router(runs_router)
     app.include_router(reports_router)
+    app.mount("/mcp", build_mcp_app())
     return app
 
 

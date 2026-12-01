@@ -639,7 +639,7 @@ def test_ac_83_verdict(client, store, new_user, new_agent, new_project,
     r = api(client, member, "GET", "/runs/{}".format(run2["id"]))
     assert r.status_code == 200, r.text[:300]
     assert r.json()["result"] == "rejected"
-    assert r.json()["verdict"]["notes"] is None
+    assert r.json()["verdict"]["notes"] == ""
 
 
 def test_ac_83_check_result(client, store, new_user, new_agent, new_project,
@@ -711,12 +711,12 @@ def test_ac_83_bad_fields_are_refused_not_422(client, store, new_user,
     for fields in ({"reason": "", "next": N},
                    {"reason": "x" * 4001, "next": N}):
         r = post(client, member, url, **fields)
-        refused(r, t["ref"])
+        refused(r, N)
         assert ticket_json(client, member, t["ref"]) == before
         assert seq(client, member) == n
     r = post(client, member, "/ui/tickets/{}/comments".format(t["ref"]),
              body="", next=N)
-    refused(r, t["ref"])
+    refused(r, N)
     assert ticket_json(client, member, t["ref"]) == before
     assert seq(client, member) == n
     for fields in ({"score": "abc", "passed": "yes", "next": N},
@@ -734,10 +734,13 @@ def test_ac_83_bad_fields_are_refused_not_422(client, store, new_user,
                    {"exit_code": "1.5", "next": N}):
         r = post(client, member,
                  "/ui/runs/{}/check-result".format(run2["id"]), **fields)
-        refused(r, t2["ref"])
+        refused(r, N)
     before2 = ticket_json(client, member, t2["ref"])
     assert ticket_json(client, member, t2["ref"]) == before2
-    assert seq(client, member) == n
+    # in_review() (claim + complete) appends the 2 events after n; the 3
+    # refused check-result POSTs record none (07-web-ui.md 7.4 step 1-3),
+    # so no further events may appear.
+    assert seq(client, member) == n + 2
 
 
 def test_ac_83_next_field(client, store, new_user, new_agent, new_project,
@@ -1016,6 +1019,17 @@ def posts_for(client, who, s, ten):
     ]
 
 
+def post_fail_urls():
+    """The fail target of each of the ten posts of 7.4, in order.
+
+    Every action form redirects back to its next field (spec
+    07-web-ui.md 7.3), which the test always posts as N, except the
+    new-ticket form, which returns to the new page keeping the chosen
+    project (brief Step 3).
+    """
+    return [N] * 6 + ["/ui/tickets/new"] + [N] * 3
+
+
 def test_ac_84_viewer_posts_are_refused(client, store, new_user, new_agent,
                                         new_project, new_ticket):
     s = story(client, store, new_user, new_agent, new_project, new_ticket)
@@ -1031,8 +1045,9 @@ def test_ac_84_viewer_posts_are_refused(client, store, new_user, new_agent,
     assert r.status_code == 200, r.text[:300]
     c0 = len(r.json()["items"])
     pairs = posts_for(client, viewer, s, ten)
+    fails = post_fail_urls()
     for i, (do, rest) in enumerate(pairs):
-        e = refused(do(), N)
+        e = refused(do(), fails[i])
         assert e != "No such resource."
         if i == 0:
             assert e == rest()
@@ -1064,8 +1079,9 @@ def test_ac_84_hidden_project_posts_are_404_first(client, store, new_user,
     assert r.status_code == 200, r.text[:300]
     c0 = len(r.json()["items"])
     pairs = posts_for(client, outsider, s, ten)
-    for do, rest in pairs:
-        e = refused(do(), N)
+    fails = post_fail_urls()
+    for i, (do, rest) in enumerate(pairs):
+        e = refused(do(), fails[i])
         assert e == "No such resource."
     for i, ref in enumerate(refs):
         assert ticket_json(client, member, ref) == before[i]

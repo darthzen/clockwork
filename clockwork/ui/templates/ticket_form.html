@@ -1,0 +1,77 @@
+{% extends "base.html" %}
+{% block body %}
+<h1>{% if ticket_ref %}Edit {{ ticket_ref }}{% else %}New ticket{% endif %}</h1>
+<form method="post" action="{{ action }}">
+  <label>Project
+    <select name="project">
+      <option value="">(none)</option>
+      {% for p in projects %}
+      <option value="{{ p.key }}" {% if p.key == project_key %}selected{% endif %}>{{ p.key }}</option>
+      {% endfor %}
+    </select>
+  </label>
+  <label>Title
+    <input type="text" name="title" value="{{ form.get('title', '') }}">
+  </label>
+  <label>Acceptance criteria
+    <textarea name="acceptance_criteria">{{ form.get('acceptance_criteria', '') }}</textarea>
+  </label>
+  <label>Description
+    <textarea name="description">{{ form.get('description', '') }}</textarea>
+  </label>
+  <label>Type
+    <input type="text" name="type" value="{{ form.get('type', '') }}">
+  </label>
+  <label>Priority
+    <select name="priority">
+      <option value="">(default)</option>
+      {% for priority in priorities %}
+      <option value="{{ priority }}" {% if form.get('priority', '') == priority %}selected{% endif %}>{{ priority }}</option>
+      {% endfor %}
+    </select>
+  </label>
+  <label>Requires verdict
+    <select name="requires_verdict">
+      <option value="">(default)</option>
+      <option value="yes" {% if form.get('requires_verdict', '') == 'yes' %}selected{% endif %}>yes</option>
+      <option value="no" {% if form.get('requires_verdict', '') == 'no' %}selected{% endif %}>no</option>
+    </select>
+  </label>
+  <label>Min tier
+    <input type="text" name="min_tier" value="{{ form.get('min_tier', '') }}">
+  </label>
+  <label>Max attempts
+    <input type="text" name="max_attempts" value="{{ form.get('max_attempts', '') }}">
+  </label>
+  <label>Parent ticket
+    <input type="text" name="parent_id" value="{{ form.get('parent_id', '') }}">
+  </label>
+  <label>Due at
+    <input type="text" name="due_at" value="{{ form.get('due_at', '') }}">
+  </label>
+  <label>Estimate
+    <input type="text" name="estimate" value="{{ form.get('estimate', '') }}">
+  </label>
+  <label>Assignee agent
+    <select name="assignee_agent_id">
+      <option value="">(none)</option>
+      {% for agent in agents %}
+      <option value="{{ agent.id }}" {% if form.get('assignee_agent_id', '') == agent.id %}selected{% endif %}>{{ agent.name }}</option>
+      {% endfor %}
+    </select>
+  </label>
+  <label>Machine check command
+    <input type="text" name="machine_check_command" value="{{ form.get('machine_check_command', '') }}">
+  </label>
+  <label>Labels (comma separated)
+    <input type="text" name="labels" value="{{ form.get('labels', '') }}">
+  </label>
+  <label>Depends on (comma separated)
+    <input type="text" name="depends_on" value="{{ form.get('depends_on', '') }}">
+  </label>
+  <label>Metadata (JSON)
+    <textarea name="metadata">{{ form.get('metadata', '') }}</textarea>
+  </label>
+  <button type="submit">Save</button>
+</form>
+{% endblock %}

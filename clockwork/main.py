@@ -20,6 +20,9 @@ from clockwork.provider import OpenRouterClient
 from clockwork.errors import ApiError, error_response
 from clockwork.services import users as user_service
 from clockwork.mcp_server import build_mcp_app, mcp_lifespan
+from starlette.staticfiles import StaticFiles
+from clockwork.ui.routes import router as ui_router
+from pathlib import Path
 from clockwork.store.postgres import PostgresStore
 
 
@@ -79,6 +82,8 @@ def create_app() -> FastAPI:
     app.include_router(runs_router)
     app.include_router(reports_router)
     app.mount("/mcp", build_mcp_app())
+    app.include_router(ui_router)
+    app.mount("/ui/static", StaticFiles(directory=str(Path(__file__).parent / "ui" / "static")), name="ui-static")
     return app
 
 

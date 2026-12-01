@@ -134,3 +134,9 @@ def delete_permission(store, principal, project_id: str, user_id: str) -> dict:
             raise ApiError("forbidden", "This needs a higher role in the project.")
         tx.delete("project_permissions", {"project_id": p["id"], "user_id": user_id})
         return {"deleted": True}
+
+
+def my_role(store, principal, project_id: str) -> str:
+    with store.transaction(principal.ref) as tx:
+        p = require_project(tx, principal, project_id, "viewer")
+        return auth.effective_role(tx, principal.row, p["id"])

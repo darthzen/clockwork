@@ -152,10 +152,9 @@ def test_contract_12_g_each_one_to_a_single_caller(store):
     with store.transaction("system") as tx:
         run = seed_run(tx, 8)
         tx.add_generations(run["id"], ["g-g1", "g-g2"])
-    a = lease_at(store, T)
-    with store.transaction("system") as tx1:
-        a = tx1.lease_pending_generation()
-        with ThreadPoolExecutor(max_workers=1) as pool:
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with store.transaction("system") as tx1:
+            a = tx1.lease_pending_generation()
             future = pool.submit(_worker_lease, store)
             b = future.result(timeout=10)
     assert a is not None
@@ -167,9 +166,9 @@ def test_contract_12_h_skip_locked_never_waits(store):
     with store.transaction("system") as tx:
         run = seed_run(tx, 9)
         tx.add_generations(run["id"], ["g-h1"])
-    with store.transaction("system") as tx1:
-        a = tx1.lease_pending_generation()
-        with ThreadPoolExecutor(max_workers=1) as pool:
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with store.transaction("system") as tx1:
+            a = tx1.lease_pending_generation()
             future = pool.submit(_worker_lease, store)
             b = future.result(timeout=10)
     assert a is not None

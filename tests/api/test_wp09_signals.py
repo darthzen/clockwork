@@ -2664,3 +2664,145 @@ def test_ac_53_g_a_pass_does_not_escalate(client, store, new_user,
     assert ticket["attempt_count"] == 0
     events = events_of(client, A["headers"], t)
     assert [e for e in events if e["kind"] == "escalated"] == []
+
+
+# --- AC-54: no higher tier: needs_human -------------------------------------
+
+
+def test_ac_54_a_no_higher_tier_is_needs_human(client, store, new_user,
+                                               new_project):
+    """4.4: when no higher tier has an active worker the ticket becomes
+    needs_human and the count is NOT reset."""
+    clock.set_for_tests(FIXED)
+    A = new_user(role="admin")
+    M = new_user(role="member")
+    W2 = api_agent(client, A, tier=2)
+    W2B = api_agent(client, A, tier=2)
+    proj = new_project(key="AC54A", grants={M["id"]: "member"})
+    t = policy_ticket(client, M, proj)
+    fail_times(client, W2, t, 4)
+    r = claim(client, W2, t)
+    assert r.status_code == 201, r.text
+    run5 = r.json()["run"]["id"]
+    r = fail(client, W2, run5)
+    assert r.status_code == 200, r.text
+    ticket = assert_ticket(r.json()["ticket"])
+    assert ticket["status"] == "needs_human"
+    assert ticket["attempt_count"] == 5
+    assert ticket["min_tier"] == 2
+    assert ticket["claimant_run_id"] is None
+    events = events_of(client, A["headers"], t)
+    failed = [e for e in events if e["kind"] == "run_failed"]
+    last_failed = assert_event(failed[-1])
+    assert last_failed["run_id"] == run5
+    assert last_failed["detail"] == {"error": "boom",
+                                     "status_from": "in_progress",
+                                     "status_to": "needs_human",
+                                     "attempt_count": 5}
+    assert [e for e in events if e["kind"] == "escalated"] == []
+    # a worker cannot claim a needs_human ticket
+    r = claim(client, W2, t)
+    body = expect_error(r, 409, "ticket_not_open")
+    assert body["error"]["details"] == {"status": "needs_human"}
+
+
+def test_ac_54_b_worked_example_steps_6_to_10(client, store, new_user,
+                                              new_project):
+    """4.4: the worked example, steps 6 to 10. Five failures at the higher
+    tier make the ticket needs_human."""
+    clock.set_for_tests(FIXED)
+    A = new_user(role="admin")
+    M = new_user(role="member")
+    W2 = api_agent(client, A, tier=2)
+    W4 = api_agent(client, A, tier=4)
+    proj = new_project(key="AC54B", grants={M["id"]: "member"})
+    t = policy_ticket(client, M, proj)
+    fail_times(client, W2, t, 5)
+    ticket = get_ticket(client, A["headers"], t)
+    assert ticket["min_tier"] == 4
+    assert ticket["attempt_count"] == 0
+    for expected in (1, 2, 3, 4):
+        bodies = fail_times(client, W4, t, 1)
+        t2 = assert_ticket(bodies[0]["ticket"])
+        assert t2["attempt_count"] == expected
+        assert t2["min_tier"] == 4
+        assert t2["status"] == "open"
+    r = claim(client, W4, t)
+    assert r.status_code == 201, r.text
+    run10 = r.json()["run"]["id"]
+    r = fail(client, W4, run10)
+    assert r.status_code == 200, r.text
+    ticket = assert_ticket(r.json()["ticket"])
+    assert ticket["status"] == "needs_human"
+    assert ticket["attempt_count"] == 5
+    assert ticket["min_tier"] == 4
+    events = events_of(client, A["headers"], t)
+    esc = [e for e in events if e["kind"] == "escalated"]
+    assert len(esc) == 1
+    assert assert_event(esc[0])["detail"] == {"min_tier_from": 2,
+                                              "min_tier_to": 4}
+
+
+def test_ac_54_c_an_inactive_higher_worker_does_not_help(client, store,
+                                                         new_user,
+                                                         new_project):
+    """10.3: a higher tier that has no ACTIVE worker does not help."""
+    clock.set_for_tests(FIXED)
+    A = new_user(role="admin")
+    M = new_user(role="member")
+    W2 = api_agent(client, A, tier=2)
+    api_agent(client, A, role="verifier", tier=4)
+    api_agent(client, A, role="runner", tier=3)
+    W4 = api_agent(client, A, tier=4)
+    proj = new_project(key="AC54C", grants={M["id"]: "member"})
+    t = policy_ticket(client, M, proj)
+    fail_times(client, W2, t, 4)
+    r = client.patch("/api/v1/agents/{}".format(W4["id"]),
+                     headers=A["headers"], json={"is_active": False})
+    assert r.status_code == 200, r.text
+    r = claim(client, W2, t)
+    assert r.status_code == 201, r.text
+    run5 = r.json()["run"]["id"]
+    r = fail(client, W2, run5)
+    assert r.status_code == 200, r.text
+    ticket = assert_ticket(r.json()["ticket"])
+    assert ticket["status"] == "needs_human"
+    assert ticket["attempt_count"] == 5
+    assert ticket["min_tier"] == 2
+
+
+def test_ac_54_d_the_store_reads_the_agents_now(client, store, new_user,
+                                                new_project):
+    """10.3: the store reads the agents as they are at the moment of the
+    failure: re-activating the tier-4 worker after the fourth failure lets
+    the fifth escalate."""
+    clock.set_for_tests(FIXED)
+    A = new_user(role="admin")
+    M = new_user(role="member")
+    W2 = api_agent(client, A, tier=2)
+    api_agent(client, A, role="verifier", tier=4)
+    api_agent(client, A, role="runner", tier=3)
+    W4 = api_agent(client, A, tier=4)
+    proj = new_project(key="AC54D", grants={M["id"]: "member"})
+    t = policy_ticket(client, M, proj)
+    fail_times(client, W2, t, 4)
+    r = client.patch("/api/v1/agents/{}".format(W4["id"]),
+                     headers=A["headers"], json={"is_active": False})
+    assert r.status_code == 200, r.text
+    r = client.patch("/api/v1/agents/{}".format(W4["id"]),
+                     headers=A["headers"], json={"is_active": True})
+    assert r.status_code == 200, r.text
+    r = claim(client, W2, t)
+    assert r.status_code == 201, r.text
+    run5 = r.json()["run"]["id"]
+    r = fail(client, W2, run5)
+    assert r.status_code == 200, r.text
+    ticket = assert_ticket(r.json()["ticket"])
+    assert ticket["status"] == "open"
+    assert ticket["attempt_count"] == 0
+    assert ticket["min_tier"] == 4
+    events = events_of(client, A["headers"], t)
+    esc = [e for e in events if e["kind"] == "escalated"]
+    assert len(esc) == 1
+    assert assert_event(esc[0])["detail"] == {"min_tier_from": 2,
+                                              "min_tier_to": 4}

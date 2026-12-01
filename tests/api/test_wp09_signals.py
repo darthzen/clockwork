@@ -1403,3 +1403,141 @@ def test_ac_49_verdict_who(client, store, new_user, new_project):
     r = verdict(client, V, run2, passed=True)
     assert r.status_code == 201, r.text
     assert assert_ticket(r.json()["ticket"])["status"] == "done"
+
+
+# --- AC-50: both signals required -------------------------------------------
+
+
+def test_ac_50_check_first(client, store, new_user, new_project):
+    """4.4: the passing check alone leaves it in_review; the verdict closes."""
+    from datetime import timedelta
+    clock.set_for_tests(FIXED)
+    A = new_user(role="admin")
+    M = new_user(role="member")
+    W = api_agent(client, A)
+    R = api_agent(client, A, role="runner")
+    V = api_agent(client, A, role="verifier")
+    proj = new_project(key="AC50A", grants={M["id"]: "member"})
+    t = policy_ticket(client, M, proj, check=True)
+    run_id = in_review(client, W, t)
+    clock.set_for_tests(FIXED + timedelta(hours=2))
+    r = check(client, R, run_id, exit_code=0)
+    assert r.status_code == 201, r.text
+    body = r.json()
+    assert list(body.keys()) == ["check_result", "ticket", "run"]
+    c = assert_check_result(body["check_result"])
+    assert c["run_id"] == run_id
+    assert c["passed"] is True
+    assert c["exit_code"] == 0
+    assert c["created_by"] == R["ref"]
+    assert assert_ticket(body["ticket"])["status"] == "in_review"
+    assert assert_ticket(body["ticket"])["completed_at"] is None
+    assert assert_run(body["run"])["result"] is None
+    assert body["run"]["check_result"] == c
+    events = events_of(client, A["headers"], t)
+    kinds = [e["kind"] for e in events]
+    assert kinds == ["created", "claimed", "run_completed",
+                     "check_recorded"]
+    ev = assert_event(events[-1])
+    assert ev["detail"] == {"check_result_id": c["id"], "passed": True,
+                            "status_from": "in_review",
+                            "status_to": "in_review", "attempt_count": 0}
+    # the verdict closes it, at the verdict's time
+    clock.set_for_tests(FIXED + timedelta(hours=3))
+    r = verdict(client, V, run_id, passed=True)
+    assert r.status_code == 201, r.text
+    body = r.json()
+    ticket = assert_ticket(body["ticket"])
+    assert ticket["status"] == "done"
+    assert ticket["completed_at"] == ts(FIXED + timedelta(hours=3))
+    assert assert_run(body["run"])["result"] == "passed"
+    kinds = [e["kind"] for e in events_of(client, A["headers"], t)]
+    assert kinds == ["created", "claimed", "run_completed",
+                     "check_recorded", "verdict_recorded"]
+
+
+def test_ac_50_verdict_first(client, store, new_user, new_project):
+    """4.4: the passing verdict alone leaves it in_review; the check closes."""
+    from datetime import timedelta
+    clock.set_for_tests(FIXED)
+    A = new_user(role="admin")
+    M = new_user(role="member")
+    W = api_agent(client, A)
+    R = api_agent(client, A, role="runner")
+    V = api_agent(client, A, role="verifier")
+    proj = new_project(key="AC50B", grants={M["id"]: "member"})
+    t = policy_ticket(client, M, proj, check=True)
+    run_id = in_review(client, W, t)
+    clock.set_for_tests(FIXED + timedelta(hours=2))
+    r = verdict(client, V, run_id, passed=True)
+    assert r.status_code == 201, r.text
+    assert assert_ticket(r.json()["ticket"])["status"] == "in_review"
+    assert assert_run(r.json()["run"])["result"] is None
+    clock.set_for_tests(FIXED + timedelta(hours=3))
+    r = check(client, R, run_id, exit_code=0)
+    assert r.status_code == 201, r.text
+    ticket = assert_ticket(r.json()["ticket"])
+    assert ticket["status"] == "done"
+    assert ticket["completed_at"] == ts(FIXED + timedelta(hours=3))
+    assert assert_run(r.json()["run"])["result"] == "passed"
+    events = events_of(client, A["headers"], t)
+    ev = assert_event(events[-1])
+    assert ev["kind"] == "check_recorded"
+    assert ev["detail"]["status_to"] == "done"
+
+
+def test_ac_50_check_only_closes(client, store, new_user, new_project):
+    """4.4: a check-only ticket is closed by the passing check alone."""
+    from datetime import timedelta
+    clock.set_for_tests(FIXED)
+    A = new_user(role="admin")
+    M = new_user(role="member")
+    W = api_agent(client, A)
+    R = api_agent(client, A, role="runner")
+    proj = new_project(key="AC50C", grants={M["id"]: "member"})
+    t = policy_ticket(client, M, proj, check=True, verdict=False)
+    run_id = in_review(client, W, t)
+    clock.set_for_tests(FIXED + timedelta(hours=2))
+    r = check(client, R, run_id, exit_code=0)
+    assert r.status_code == 201, r.text
+    ticket = assert_ticket(r.json()["ticket"])
+    assert ticket["status"] == "done"
+    assert ticket["completed_at"] == ts(FIXED + timedelta(hours=2))
+    run = assert_run(r.json()["run"])
+    assert run["result"] == "passed"
+    assert run["verdict"] is None
+
+
+def test_ac_50_an_unrequired_verdict_counts(client, store, new_user,
+                                           new_project):
+    """4.4 lines 82-83: a verdict on a run that does not require one counts
+    like a required one."""
+    from datetime import timedelta
+    clock.set_for_tests(FIXED)
+    A = new_user(role="admin")
+    M = new_user(role="member")
+    W = api_agent(client, A)
+    R = api_agent(client, A, role="runner")
+    V = api_agent(client, A, role="verifier")
+    proj = new_project(key="AC50D", grants={M["id"]: "member"})
+    # a passing unrequired verdict does not close; the check still must pass
+    t = policy_ticket(client, M, proj, check=True, verdict=False)
+    run_id = in_review(client, W, t)
+    clock.set_for_tests(FIXED + timedelta(hours=2))
+    r = verdict(client, V, run_id, passed=True)
+    assert r.status_code == 201, r.text
+    assert assert_ticket(r.json()["ticket"])["status"] == "in_review"
+    r = check(client, R, run_id, exit_code=0)
+    assert r.status_code == 201, r.text
+    assert assert_ticket(r.json()["ticket"])["status"] == "done"
+    # a failing unrequired verdict rejects, like a required one
+    t2 = policy_ticket(client, M, proj, check=True, verdict=False)
+    run2 = in_review(client, W, t2)
+    r = verdict(client, V, run2, passed=False)
+    assert r.status_code == 201, r.text
+    body = r.json()
+    assert assert_run(body["run"])["result"] == "rejected"
+    ticket = assert_ticket(body["ticket"])
+    assert ticket["status"] == "open"
+    assert ticket["attempt_count"] == 1
+    assert ticket["claimant_run_id"] is None

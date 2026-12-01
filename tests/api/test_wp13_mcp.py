@@ -920,3 +920,195 @@ def test_s63_get_cost_report(client, mcp_port, new_user, new_project):
                 "validation_failed", group_by="bogus")
     finally:
         clock.set_for_tests(None)
+
+
+# --- 6.3: the writing tools ----------------------------------------------------
+
+
+def test_s63_create_ticket(client, mcp_port, new_user, new_project):
+    owner = new_user(role="owner")
+    project = new_project()
+    worker = api_agent(client, owner)
+    verifier = api_agent(client, owner, role="verifier")
+    member = new_user(role="member")
+    r = client.post("/api/v1/projects/{}/permissions".format(project["id"]),
+                    headers=owner["headers"],
+                    json={"user_id": member["id"], "role": "member"})
+    assert r.status_code in (200, 201), r.text
+    viewer = new_user(role="viewer")
+    r = client.post("/api/v1/projects/{}/permissions".format(project["id"]),
+                    headers=owner["headers"],
+                    json={"user_id": viewer["id"], "role": "viewer"})
+    assert r.status_code in (200, 201), r.text
+    hid_member = new_user(role="member")
+    hid = new_project(key="HIDC", grants={hid_member["id"]: "none"})
+    # the three required arguments only
+    out = mcp_ok(mcp_port, worker, "create_ticket", project_id=project["key"],
+                 title="Follow-up", acceptance_criteria="works")
+    body = get_ticket(client, owner["headers"], out)
+    del body["runs"]
+    assert out == body
+    assert out["type"] == "task"
+    assert out["priority"] == "medium"
+    assert out["created_by"] == worker["ref"]
+    ev = events_of(client, owner["headers"], out)
+    assert ev[0]["kind"] == "created"
+    first = out
+    # all seven optional arguments
+    out = mcp_ok(mcp_port, worker, "create_ticket",
+                 project_id=project["key"],
+                 title="The full one", acceptance_criteria="works",
+                 description="because", type="bug", priority="high",
+                 parent_id=first["ref"],
+                 labels=["backend", "api"],
+                 depends_on=[first["ref"]],
+                 machine_check_command="pytest -q")
+    assert out["title"] == "The full one"
+    assert out["description"] == "because"
+    assert out["type"] == "bug"
+    assert out["priority"] == "high"
+    assert out["parent_id"] == first["id"]
+    assert out["labels"] == sorted(["backend", "api"])
+    assert out["depends_on"] == [first["id"]]
+    assert out["machine_check_command"] == "pytest -q"
+    assert out["ready"] is False
+    mcp_err(mcp_port, bearer(verifier), "create_ticket", "forbidden",
+            project_id=project["key"], title="x",
+            acceptance_criteria="y")
+    mcp_err(mcp_port, bearer(viewer), "create_ticket", "forbidden",
+            project_id=project["key"], title="x",
+            acceptance_criteria="y")
+    mcp_err(mcp_port, bearer(hid_member), "create_ticket", "not_found",
+            project_id=hid["key"], title="x",
+            acceptance_criteria="y")
+
+
+def test_s63_claim_ticket(client, mcp_port, new_user, new_project):
+    owner = new_user(role="owner")
+    project = new_project()
+    worker = api_agent(client, owner)
+    t = api_ticket(client, owner, project)
+    out = mcp_ok(mcp_port, worker, "claim_ticket", ticket_id=t["ref"])
+    assert list(out.keys()) == ["ticket", "run"]
+    rest_ticket = get_ticket(client, owner["headers"], t)
+    del rest_ticket["runs"]
+    assert out["ticket"] == rest_ticket
+    rest_run = get_run(client, owner["headers"], out["run"]["id"])
+    del rest_run["generations"]
+    assert out["run"] == rest_run
+    mcp_err(mcp_port, bearer(worker), "claim_ticket", "ticket_not_open",
+            ticket_id=t["ref"])
+    dep = api_ticket(client, owner, project)
+    child = api_ticket(client, owner, project, depends_on=[dep["ref"]])
+    mcp_err(mcp_port, bearer(worker), "claim_ticket", "dependencies_unmet",
+            ticket_id=child["ref"])
+
+
+def test_s63_fail_run(client, mcp_port, new_user, new_project):
+    owner = new_user(role="owner")
+    project = new_project()
+    worker = api_agent(client, owner)
+    verifier = api_agent(client, owner, role="verifier")
+    t = api_ticket(client, owner, project)
+    r = claim(client, worker, t)
+    assert r.status_code == 201, r.text
+    run_id = r.json()["run"]["id"]
+    out = mcp_ok(mcp_port, worker, "fail_run", run_id=run_id,
+                 error="tool crashed")
+    assert list(out.keys()) == ["ticket", "run"]
+    assert out["run"]["state"] == "failed"
+    assert out["run"]["error"] == "tool crashed"
+    assert out["run"]["result_summary"] is None
+    assert out["ticket"]["status"] == "open"
+    assert out["ticket"]["attempt_count"] == 1
+    t2 = api_ticket(client, owner, project)
+    r = claim(client, worker, t2)
+    assert r.status_code == 201, r.text
+    run_id2 = r.json()["run"]["id"]
+    out = mcp_ok(mcp_port, worker, "fail_run", run_id=run_id2,
+                 error="tool crashed", result_summary="half done")
+    assert out["run"]["result_summary"] == "half done"
+    mcp_err(mcp_port, bearer(verifier), "fail_run", "forbidden",
+            run_id=run_id2, error="not mine")
+
+
+def test_s63_release_run(client, mcp_port, new_user, new_project):
+    owner = new_user(role="owner")
+    project = new_project()
+    worker = api_agent(client, owner)
+    t = api_ticket(client, owner, project)
+    r = claim(client, worker, t)
+    assert r.status_code == 201, r.text
+    run_id = r.json()["run"]["id"]
+    out = mcp_ok(mcp_port, worker, "release_run", run_id=run_id,
+                 reason="gpu down")
+    after = get_run(client, owner["headers"], run_id)
+    del after["generations"]
+    assert out == after
+    assert out["state"] == "released"
+    assert out["release_reason"] == "gpu down"
+    assert out["ticket"]["status"] == "open"
+    t2 = api_ticket(client, owner, project)
+    r = claim(client, worker, t2)
+    assert r.status_code == 201, r.text
+    run_id2 = r.json()["run"]["id"]
+    out = mcp_ok(mcp_port, worker, "release_run", run_id=run_id2)
+    assert out["release_reason"] is None
+
+
+def test_s63_block_ticket(client, mcp_port, new_user, new_project):
+    owner = new_user(role="owner")
+    project = new_project()
+    worker = api_agent(client, owner)
+    worker2 = api_agent(client, owner)
+    t = api_ticket(client, owner, project)
+    r = claim(client, worker, t)
+    assert r.status_code == 201, r.text
+    out = mcp_ok(mcp_port, worker, "block_ticket", ticket_id=t["ref"],
+                 reason="needs the API key")
+    after = get_ticket(client, owner["headers"], t)
+    del after["runs"]
+    assert out == after
+    assert out["status"] == "blocked"
+    assert out["blocked_reason"] == "needs the API key"
+    run = get_run(client, owner["headers"], r.json()["run"]["id"])
+    assert run["state"] == "released"
+    t2 = api_ticket(client, owner, project)
+    r = claim(client, worker, t2)
+    assert r.status_code == 201, r.text
+    mcp_err(mcp_port, bearer(worker2), "block_ticket", "forbidden",
+            ticket_id=t2["ref"], reason="not mine")
+
+
+def test_s63_record_check_result_then_verdict(client, mcp_port, new_user,
+                                              new_project):
+    owner = new_user(role="owner")
+    project = new_project()
+    worker = api_agent(client, owner)
+    runner = api_agent(client, owner, role="runner")
+    verifier = api_agent(client, owner, role="verifier")
+    t = policy_ticket(client, owner, project, check=True)
+    run_id = in_review(client, worker, t)
+    out = mcp_ok(mcp_port, runner, "record_check_result", run_id=run_id,
+                 exit_code=0, output_tail="ok")
+    assert list(out.keys()) == ["check_result", "ticket", "run"]
+    assert out["check_result"]["passed"] is True
+    assert out["check_result"]["output_tail"] == "ok"
+    assert out["ticket"]["status"] == "in_review"
+    out = mcp_ok(mcp_port, verifier, "record_verdict", run_id=run_id,
+                 passed=True, score=87.5, notes="clean")
+    assert out["verdict"]["score"] == 87.5
+    assert out["verdict"]["notes"] == "clean"
+    assert out["ticket"]["status"] == "done"
+    assert out["run"]["result"] == "passed"
+    t2 = policy_ticket(client, owner, project, check=True)
+    run_id2 = in_review(client, worker, t2)
+    out = mcp_ok(mcp_port, runner, "record_check_result", run_id=run_id2,
+                 exit_code=2)
+    assert out["check_result"]["passed"] is False
+    assert out["run"]["result"] == "rejected"
+    assert out["ticket"]["status"] == "open"
+    mcp_err(mcp_port, bearer(runner), "record_verdict", "forbidden",
+            run_id=run_id2, passed=True, score=90)
+    mcp_err(mcp_port, bearer(runner), "record_check_result",
+            "not_in_review", run_id=run_id, exit_code=0)

@@ -1015,3 +1015,79 @@ def endpoint_delete_price(request: Request, name: str, price_id: str,
     def fn(store, principal):
         return agent_service.delete_price(store, principal, name, price_id)
     return _act(request, _next(next), "/ui/endpoints/" + name, fn)
+
+
+@router.get("/projects")
+def projects_page(request: Request):
+    principal = _session(request)
+    if principal is None:
+        return _to_login()
+    store = runtime.get_store()
+    projects = project_service.list_projects(store, principal, None, 200, None)
+    tickets = ticket_service.list_tickets(store, principal,
+                                          {"statuses": ["open", "in_progress"]},
+                                          200, None)
+    counts = {}
+    for t in tickets["items"]:
+        c = counts.setdefault(t["project_id"], {"open": 0, "in_progress": 0})
+        c[t["status"]] += 1
+    return _render(request, principal, "projects.html",
+                   projects=projects["items"], counts=counts,
+                   capped=tickets["next_cursor"] is not None)
+
+
+@router.get("/projects/{key}")
+def project_detail_page(request: Request, key: str):
+    principal = _session(request)
+    if principal is None:
+        return _to_login()
+    store = runtime.get_store()
+    project = project_service.get_project(store, principal, key)
+    role = project_service.my_role(store, principal, key)
+    is_admin = RANK[role] >= RANK["admin"]
+    permissions = []
+    if is_admin:
+        permissions = project_service.list_permissions(store, principal, key)["items"]
+    return _render(request, principal, "project_detail.html", p=project,
+                   role=role, is_admin=is_admin, permissions=permissions)
+
+
+@router.post("/projects/{key}/edit")
+def project_edit(request: Request, key: str, name: str = Form(""),
+                 description: str = Form(""), status: str = Form(""),
+                 default_requires_verdict: str = Form(""),
+                 default_min_tier: str = Form(""),
+                 default_max_attempts: str = Form(""),
+                 next: str = Form("")):
+    def fn(store, principal):
+        changes = {"description": description}
+        for field, value in (("name", name), ("status", status),
+                             ("default_min_tier", default_min_tier),
+                             ("default_max_attempts", default_max_attempts)):
+            if value != "":
+                changes[field] = value
+        if default_requires_verdict in ("true", "false"):
+            changes["default_requires_verdict"] = \
+                default_requires_verdict == "true"
+        body = ProjectPatchBody(**changes)
+        return project_service.patch_project(store, principal, key,
+                                             body.model_dump(exclude_unset=True))
+    return _act(request, _next(next), "/ui/projects/" + key, fn)
+
+
+@router.post("/projects/{key}/permissions")
+def project_set_permission(request: Request, key: str, user_id: str = Form(""),
+                           role: str = Form(""), next: str = Form("")):
+    def fn(store, principal):
+        body = PermissionBody(role=role)
+        return project_service.put_permission(store, principal, key, user_id,
+                                              body.role)
+    return _act(request, _next(next), "/ui/projects/" + key, fn)
+
+
+@router.post("/projects/{key}/permissions/{user_id}/delete")
+def project_delete_permission(request: Request, key: str, user_id: str,
+                              next: str = Form("")):
+    def fn(store, principal):
+        return project_service.delete_permission(store, principal, key, user_id)
+    return _act(request, _next(next), "/ui/projects/" + key, fn)

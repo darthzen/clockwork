@@ -234,3 +234,294 @@ def row_for(body, **group):
     matches = [r for r in body["rows"] if r["group"] == group]
     assert len(matches) == 1, (group, len(matches))
     return matches[0]
+
+
+# ---------------------------------------------------------------------------
+# AC-69: the request of 9.6 returns the expected rows and totals
+# ---------------------------------------------------------------------------
+
+def test_ac_69_rows_and_totals(client, store, new_user):
+    member = new_user(role="member")
+    d = seed_96(store)
+    other = seed_other(store, "HID")
+    with store.transaction("system") as tx:
+        tx.insert("project_permissions", {
+            "project_id": other["project"]["id"],
+            "user_id": member["id"],
+            "role": "none",
+        })
+    body = report(client, member, group_by="model", **RANGE)
+    assert len(body["rows"]) == 2
+    for i in range(2):
+        row = body["rows"][i]
+        assert row["group"] == EXPECTED_96["rows"][i]["group"]
+        assert list(row.keys()) == ["group", "metrics"]
+        same_metrics(row["metrics"], EXPECTED_96["rows"][i]["metrics"])
+    same_metrics(body["totals"], EXPECTED_96["totals"])
+
+
+def test_ac_69_shape(client, store, new_user):
+    member = new_user(role="member")
+    seed_96(store)
+    body = report(client, member, group_by="model", **RANGE)
+    assert body["group_by"] == ["model"]
+    assert body["from"] == "2026-11-28T00:00:00.000Z"
+    assert body["to"] == "2026-11-30T00:00:00.000Z"
+    assert body["labels"] == {}
+    assert body["truncated"] is False
+    for row in body["rows"]:
+        assert list(row["metrics"].keys()) == METRIC_KEYS
+    assert list(body["totals"].keys()) == METRIC_KEYS
+    qwen = row_for(body, model="qwen3.8-27b")
+    assert type(qwen["metrics"]["runs_verified"]) is int
+    assert type(qwen["metrics"]["tokens_cache_read"]) is int
+    assert isinstance(qwen["metrics"]["pass_rate"], float)
+
+
+def test_ac_69_project_filter(client, store, new_user):
+    member = new_user(role="member")
+    d = seed_96(store)
+    seed_other(store, "OTH")
+    # with project_id="PRJ": same as (a)
+    body = report(client, member, group_by="model", project_id="PRJ", **RANGE)
+    assert len(body["rows"]) == 2
+    for i in range(2):
+        row = body["rows"][i]
+        assert row["group"] == EXPECTED_96["rows"][i]["group"]
+        same_metrics(row["metrics"], EXPECTED_96["rows"][i]["metrics"])
+    same_metrics(body["totals"], EXPECTED_96["totals"])
+    # with project_id=<the PRJ project's id>: same
+    body2 = report(client, member, group_by="model",
+                   project_id=d["project"]["id"], **RANGE)
+    assert body2["totals"] == body["totals"]
+    # without project_id: 12 runs, cost 2.12175
+    body3 = report(client, member, group_by="model", **RANGE)
+    assert body3["totals"]["runs"] == 12
+    assert body3["totals"]["cost_usd"] == pytest.approx(2.12175, abs=1e-8)
+
+
+def test_ac_69_range_bounds(client, store, new_user):
+    owner = new_user(role="owner")
+    seed_96(store)
+    # from inclusive, to exclusive
+    body = report(client, owner, group_by="model",
+                  **{"from": "2026-11-28T10:00:00Z", "to": "2026-11-28T11:00:00Z"})
+    assert body["totals"]["runs"] == 1
+    assert body["totals"]["cost_usd"] == pytest.approx(0.02, abs=1e-8)
+    # to=11:00:00.001Z includes run 2
+    body2 = report(client, owner, group_by="model",
+                   **{"from": "2026-11-28T10:00:00Z", "to": "2026-11-28T11:00:00.001Z"})
+    assert body2["totals"]["runs"] == 2
+    # range after all data
+    body3 = report(client, owner, group_by="model",
+                   **{"from": "2026-12-01T00:00:00Z", "to": "2026-12-02T00:00:00Z"})
+    assert body3["totals"]["runs"] == 0
+    assert body3["rows"] == []
+    # running run 11 is in no report: widest range gives 10
+    body4 = report(client, owner, group_by="model",
+                   **{"from": "2026-01-01T00:00:00Z", "to": "2027-01-01T00:00:00Z"})
+    assert body4["totals"]["runs"] == 10
+
+
+def test_ac_69_default_range(client, store, new_user):
+    owner = new_user(role="owner")
+    seed_96(store)
+    # clock at 2026-11-30T00:00:00Z
+    clock.set_for_tests(datetime(2026, 11, 30, 0, 0, tzinfo=timezone.utc))
+    body = report(client, owner, group_by="model")
+    assert body["to"] == "2026-11-30T00:00:00.000Z"
+    assert body["from"] == "2026-10-31T00:00:00.000Z"
+    assert body["totals"]["runs"] == 10
+    # clock at 2026-11-29T09:30:00Z
+    clock.set_for_tests(datetime(2026, 11, 29, 9, 30, tzinfo=timezone.utc))
+    body2 = report(client, owner, group_by="model")
+    assert body2["totals"]["runs"] == 6
+    # clock at 2027-01-15
+    clock.set_for_tests(datetime(2027, 1, 15, tzinfo=timezone.utc))
+    body3 = report(client, owner, group_by="model")
+    assert body3["totals"]["runs"] == 0
+    # only from=2026-11-29T00:00:00Z, clock T0
+    clock.set_for_tests(T0)
+    body4 = report(client, owner, group_by="model",
+                   **{"from": "2026-11-29T00:00:00Z"})
+    assert body4["totals"]["runs"] == 5
+
+
+# ---------------------------------------------------------------------------
+# AC-70: the two further expected results of 9.6
+# ---------------------------------------------------------------------------
+
+def test_ac_70_type_filter(client, store, new_user):
+    owner = new_user(role="owner")
+    seed_96(store)
+    body = report(client, owner, group_by="model", type="bug", **RANGE)
+    assert len(body["rows"]) == 2
+    assert body["rows"][0]["group"]["model"] == "vendor/model-x"
+    assert body["rows"][0]["metrics"]["runs"] == 2
+    assert body["rows"][0]["metrics"]["cost_usd"] == pytest.approx(0.035, abs=1e-8)
+    assert body["rows"][1]["group"]["model"] == "qwen3.8-27b"
+    assert body["rows"][1]["metrics"]["runs"] == 2
+    assert body["rows"][1]["metrics"]["cost_usd"] == pytest.approx(0.008, abs=1e-8)
+    assert body["totals"]["runs"] == 4
+    assert body["totals"]["cost_usd"] == pytest.approx(0.043, abs=1e-8)
+    # type=task
+    body2 = report(client, owner, group_by="model", type="task", **RANGE)
+    assert body2["totals"]["runs"] == 6
+    # type=chore (no such ticket)
+    body3 = report(client, owner, group_by="model", type="chore", **RANGE)
+    assert body3["rows"] == []
+    assert body3["totals"]["runs"] == 0
+
+
+def test_ac_70_day(client, store, new_user):
+    owner = new_user(role="owner")
+    seed_96(store)
+    body = report(client, owner, group_by="day", **RANGE)
+    assert len(body["rows"]) == 2
+    assert body["rows"][0]["group"]["day"] == "2026-11-28"
+    assert body["rows"][0]["metrics"]["runs"] == 5
+    assert body["rows"][0]["metrics"]["cost_usd"] == pytest.approx(0.065, abs=1e-8)
+    assert body["rows"][0]["metrics"]["pass_rate"] == pytest.approx(0.25, abs=1e-8)
+    assert body["rows"][1]["group"]["day"] == "2026-11-29"
+    assert body["rows"][1]["metrics"]["runs"] == 5
+    assert body["rows"][1]["metrics"]["cost_usd"] == pytest.approx(0.05675, abs=1e-8)
+    assert body["rows"][1]["metrics"]["pass_rate"] == pytest.approx(1.0, abs=1e-8)
+
+
+def test_ac_70_every_dimension(client, store, new_user):
+    owner = new_user(role="owner")
+    d = seed_96(store)
+    # agent
+    body = report(client, owner, group_by="agent", **RANGE)
+    assert set(r["group"]["agent"] for r in body["rows"]) == {d["agent_x"]["id"], d["agent_q"]["id"]}
+    for r in body["rows"]:
+        assert r["metrics"]["runs"] == 5
+    # endpoint
+    body = report(client, owner, group_by="endpoint", **RANGE)
+    assert set(r["group"]["endpoint"] for r in body["rows"]) == {d["cloud"]["id"], d["local"]["id"]}
+    for r in body["rows"]:
+        assert r["metrics"]["runs"] == 5
+    # endpoint_kind
+    body = report(client, owner, group_by="endpoint_kind", **RANGE)
+    assert set(r["group"]["endpoint_kind"] for r in body["rows"]) == {"cloud", "local"}
+    for r in body["rows"]:
+        assert r["metrics"]["runs"] == 5
+    # tier
+    body = report(client, owner, group_by="tier", **RANGE)
+    assert set(r["group"]["tier"] for r in body["rows"]) == {"3", "2"}
+    for r in body["rows"]:
+        assert r["metrics"]["runs"] == 5
+    # project
+    body = report(client, owner, group_by="project", **RANGE)
+    assert len(body["rows"]) == 1
+    assert body["rows"][0]["group"]["project"] == d["project"]["id"]
+    assert body["rows"][0]["metrics"]["runs"] == 10
+    # ticket_type
+    body = report(client, owner, group_by="ticket_type", **RANGE)
+    assert len(body["rows"]) == 2
+    assert body["rows"][0]["group"]["ticket_type"] == "task"
+    assert body["rows"][0]["metrics"]["runs"] == 6
+    assert body["rows"][0]["metrics"]["cost_usd"] == pytest.approx(0.07875, abs=1e-8)
+    assert body["rows"][1]["group"]["ticket_type"] == "bug"
+    assert body["rows"][1]["metrics"]["runs"] == 4
+    assert body["rows"][1]["metrics"]["cost_usd"] == pytest.approx(0.043, abs=1e-8)
+    # parameters
+    body = report(client, owner, group_by="parameters", **RANGE)
+    assert len(body["rows"]) == 1
+    assert body["rows"][0]["group"]["parameters"] == "abc123"
+    assert body["rows"][0]["metrics"]["runs"] == 10
+    # each row's group has exactly the one requested key
+    for dim in ["agent", "endpoint", "endpoint_kind", "tier", "project", "ticket_type", "parameters"]:
+        b = report(client, owner, group_by=dim, **RANGE)
+        for r in b["rows"]:
+            assert list(r["group"].keys()) == [dim]
+
+
+def test_ac_70_two_and_three_dimensions(client, store, new_user):
+    owner = new_user(role="owner")
+    seed_96(store)
+    # group_by="ticket_type,model"
+    body = report(client, owner, group_by="ticket_type,model", **RANGE)
+    assert body["group_by"] == ["ticket_type", "model"]
+    assert len(body["rows"]) == 4
+    expected = [
+        ({"ticket_type": "task", "model": "vendor/model-x"}, 3, 0.065),
+        ({"ticket_type": "bug", "model": "vendor/model-x"}, 2, 0.035),
+        ({"ticket_type": "task", "model": "qwen3.8-27b"}, 3, 0.01375),
+        ({"ticket_type": "bug", "model": "qwen3.8-27b"}, 2, 0.008),
+    ]
+    for i, (grp, runs, cost) in enumerate(expected):
+        assert body["rows"][i]["group"] == grp
+        assert body["rows"][i]["metrics"]["runs"] == runs
+        assert body["rows"][i]["metrics"]["cost_usd"] == pytest.approx(cost, abs=1e-8)
+        assert list(body["rows"][i]["group"].keys()) == ["ticket_type", "model"]
+    # group_by="day,model,ticket_type"
+    body2 = report(client, owner, group_by="day,model,ticket_type", **RANGE)
+    total_runs = 0
+    prev_cost = None
+    for r in body2["rows"]:
+        assert list(r["group"].keys()) == ["day", "model", "ticket_type"]
+        total_runs += r["metrics"]["runs"]
+        if prev_cost is not None:
+            assert r["metrics"]["cost_usd"] <= prev_cost + 1e-9
+        prev_cost = r["metrics"]["cost_usd"]
+    assert total_runs == 10
+
+
+def test_ac_70_filters(client, store, new_user):
+    owner = new_user(role="owner")
+    d = seed_96(store)
+    # model filter
+    body = report(client, owner, group_by="model", model="qwen3.8-27b", **RANGE)
+    assert len(body["rows"]) == 1
+    assert body["totals"]["runs"] == 5
+    assert body["totals"]["cost_usd"] == pytest.approx(0.02175, abs=1e-8)
+    # agent_id by id and by name give the same body
+    body_id = report(client, owner, group_by="model",
+                     agent_id=d["agent_x"]["id"], **RANGE)
+    body_name = report(client, owner, group_by="model",
+                       agent_id="agent-x", **RANGE)
+    assert body_id["totals"] == body_name["totals"]
+    assert body_id["totals"]["runs"] == 5
+    assert body_id["totals"]["cost_usd"] == pytest.approx(0.1, abs=1e-8)
+    # endpoint_id by id and by name
+    body_ep_id = report(client, owner, group_by="model",
+                        endpoint_id=d["local"]["id"], **RANGE)
+    body_ep_name = report(client, owner, group_by="model",
+                          endpoint_id="local-a", **RANGE)
+    assert body_ep_id["totals"] == body_ep_name["totals"]
+    assert body_ep_id["totals"]["runs"] == 5
+    # two filters combine with AND
+    body_and = report(client, owner, group_by="model",
+                      agent_id="agent-x", type="bug", **RANGE)
+    assert body_and["totals"]["runs"] == 2
+    # a value that names nothing: 200, empty rows
+    for params in [
+        {"agent_id": "nobody"},
+        {"endpoint_id": "nowhere"},
+        {"model": "none/such"},
+    ]:
+        b = report(client, owner, group_by="model", **params, **RANGE)
+        assert b["rows"] == []
+        assert b["totals"]["runs"] == 0
+
+
+def test_ac_70_order_and_unknown_model(client, store, new_user):
+    owner = new_user(role="owner")
+    seed_other(store, "AAA", model="b-model", cost=0.5)
+    seed_other(store, "BBB", model="a-model", cost=0.5)
+    seed_other(store, "CCC", model=None, cost=0.1)
+    # group_by="model": a-model, b-model (equal cost: group value ascending), unknown
+    body = report(client, owner, group_by="model", **RANGE)
+    assert len(body["rows"]) == 3
+    assert body["rows"][0]["group"]["model"] == "a-model"
+    assert body["rows"][1]["group"]["model"] == "b-model"
+    assert body["rows"][2]["group"]["model"] == "unknown"
+    # group_by="project,model": first two rows have equal cost;
+    # their order is the order of the two project ids ascending
+    body2 = report(client, owner, group_by="project,model", **RANGE)
+    # AAA and BBB both have cost 1.0 (2 runs * 0.5), CCC has cost 0.2
+    # AAA and BBB should come first, ordered by project id ascending
+    assert body2["rows"][0]["metrics"]["cost_usd"] == pytest.approx(1.0, abs=1e-8)
+    assert body2["rows"][1]["metrics"]["cost_usd"] == pytest.approx(1.0, abs=1e-8)
+    assert body2["rows"][0]["group"]["project"] < body2["rows"][1]["group"]["project"]

@@ -265,3 +265,310 @@ def hold(client, admin, member, project, worker=None, **fields):
 
 def kinds(client, headers, ticket):
     return [e["kind"] for e in events_of(client, headers, ticket)]
+
+
+# --- AC-59 one timeout -------------------------------------------------------
+
+
+def test_ac_59_a_whole_effect(client, store, new_user, new_project):
+    """4.5: the sweep abandons the run, frees the ticket, appends the event."""
+    at(0)
+    A = new_user(role="admin")
+    M = new_user(role="member")
+    P = new_project(key="PRJ", grants={M["id"]: "member"})
+    ticket, run, W = hold(client, A, M, P)
+    at(121)
+    assert sweep(store) == 1
+    got = get_run(client, M["headers"], run["id"])
+    assert got["state"] == "abandoned"
+    assert got["finished_at"] == ts(FIXED + timedelta(seconds=121))
+    assert got["last_heartbeat_at"] == ts(FIXED)
+    assert got["result"] is None
+    assert got["success_claimed"] is None
+    assert got["release_reason"] is None
+    assert got["error"] is None
+    assert got["verification_state"] == "not_applicable"
+    assert got["updated_by"] == "system"
+    t = get_ticket(client, M["headers"], ticket)
+    assert t["status"] == "open"
+    assert t["claimant_run_id"] is None
+    assert t["timeout_count"] == 1
+    assert t["attempt_count"] == 0
+    assert t["min_tier"] == 2
+    assert t["started_at"] == ts(FIXED)
+    assert t["completed_at"] is None
+    assert t["ready"] is True
+    assert t["updated_by"] == "system"
+    assert len(t["runs"]) == 1
+    events = events_of(client, M["headers"], ticket)
+    assert [e["kind"] for e in events] == ["created", "claimed",
+                                           "run_abandoned"]
+    last = events[-1]
+    assert list(last.keys()) == EVENT_KEYS
+    assert last["run_id"] == run["id"]
+    assert last["created_by"] == "system"
+    assert last["detail"] == {"status_from": "in_progress",
+                              "status_to": "open", "timeout_count": 1}
+
+
+def test_ac_59_b_limit_is_older_than(client, store, new_user, new_project):
+    """4.5 line 169: at exactly the timeout the run is still fresh."""
+    at(0)
+    A = new_user(role="admin")
+    M = new_user(role="member")
+    P = new_project(key="PRJ", grants={M["id"]: "member"})
+    ticket, run, W = hold(client, A, M, P)
+    at(120)
+    assert sweep(store) == 0
+    assert get_run(client, M["headers"], run["id"])["state"] == "running"
+    assert get_ticket(client, M["headers"], ticket)["timeout_count"] == 0
+    assert len(events_of(client, M["headers"], ticket)) == 2
+    at(121)
+    assert sweep(store) == 1
+
+
+def test_ac_59_c_setting_is_used(client, store, new_user, new_project):
+    """4.5: the timeout comes from the settings, not from the default."""
+    at(0)
+    A = new_user(role="admin")
+    M = new_user(role="member")
+    P = new_project(key="PRJ", grants={M["id"]: "member"})
+    t1, r1, w1 = hold(client, A, M, P)
+    t2, r2, w2 = hold(client, A, M, P)
+    at(31)
+    assert sweep(store, timeout=300) == 0
+    assert sweep(store, timeout=30) == 2
+
+
+def test_ac_59_d_heartbeat_moves_limit(client, store, new_user, new_project):
+    """4.5: a heartbeat renews the run and pushes the limit out."""
+    at(0)
+    A = new_user(role="admin")
+    M = new_user(role="member")
+    P = new_project(key="PRJ", grants={M["id"]: "member"})
+    ticket, run, W = hold(client, A, M, P)
+    at(100)
+    r = run_action(client, W, run["id"], "heartbeat", {})
+    assert r.status_code == 200, r.text
+    at(220)
+    assert sweep(store) == 0
+    assert get_run(client, M["headers"], run["id"])["state"] == "running"
+    at(221)
+    assert sweep(store) == 1
+    assert get_run(client, M["headers"], run["id"])["last_heartbeat_at"] == ts(FIXED + timedelta(seconds=100))
+
+
+def test_ac_59_e_once_only(client, store, new_user, new_project):
+    """4.5: a later sweep finds nothing to abandon."""
+    at(0)
+    A = new_user(role="admin")
+    M = new_user(role="member")
+    P = new_project(key="PRJ", grants={M["id"]: "member"})
+    ticket, run, W = hold(client, A, M, P)
+    at(121)
+    assert sweep(store) == 1
+    assert sweep(store) == 0
+    at(5000)
+    assert sweep(store) == 0
+    events = events_of(client, M["headers"], ticket)
+    assert [e["kind"] for e in events] == ["created", "claimed",
+                                           "run_abandoned"]
+    assert get_ticket(client, M["headers"], ticket)["timeout_count"] == 1
+    assert get_run(client, M["headers"], run["id"])["finished_at"] == ts(FIXED + timedelta(seconds=121))
+
+
+def test_ac_59_f_every_project(client, store, new_user, new_project):
+    """4.5: the sweep spans every project."""
+    at(0)
+    A = new_user(role="admin")
+    M = new_user(role="member")
+    P = new_project(key="PRJ", grants={M["id"]: "member"})
+    O = new_project(key="OTH", grants={M["id"]: "member"})
+    t1, r1, w1 = hold(client, A, M, P)
+    t2, r2, w2 = hold(client, A, M, P)
+    t3, r3, w3 = hold(client, A, M, O)
+    at(121)
+    assert sweep(store) == 3
+    for rid in (r1["id"], r2["id"], r3["id"]):
+        assert get_run(client, M["headers"], rid)["state"] == "abandoned"
+    for tk in (t1, t2, t3):
+        got = get_ticket(client, M["headers"], tk)
+        assert got["status"] == "open"
+        assert got["timeout_count"] == 1
+
+
+def test_ac_59_g_only_running_runs(client, store, new_user, new_project):
+    """4.5: released and completed runs are not stale, however old."""
+    at(0)
+    A = new_user(role="admin")
+    M = new_user(role="member")
+    P = new_project(key="PRJ", grants={M["id"]: "member"})
+    t1, r1, w1 = hold(client, A, M, P)
+    r = run_action(client, w1, r1["id"], "release", {})
+    assert r.status_code == 200, r.text
+    t2 = api_ticket(client, M, P, requires_verdict=True)
+    r = claim(client, w1, t2)
+    assert r.status_code == 201, r.text
+    r2 = r.json()["run"]
+    r = run_action(client, w1, r2["id"], "complete", {"result_summary": "did it"})
+    assert r.status_code == 200, r.text
+    assert get_ticket(client, M["headers"], t2)["status"] == "in_review"
+    at(7200)
+    assert sweep(store) == 0
+    t1g = get_ticket(client, M["headers"], t1)
+    assert t1g["status"] == "open"
+    assert t1g["timeout_count"] == 0
+    assert get_run(client, M["headers"], r1["id"])["state"] == "released"
+    t2g = get_ticket(client, M["headers"], t2)
+    assert t2g["status"] == "in_review"
+    assert t2g["claimant_run_id"] == r2["id"]
+    assert get_run(client, M["headers"], r2["id"])["state"] == "completed"
+    assert "run_abandoned" not in kinds(client, M["headers"], t1)
+    assert "run_abandoned" not in kinds(client, M["headers"], t2)
+
+
+def test_ac_59_h_project_status_no_stop(client, store, new_user, new_project):
+    """4.7: paused and archived projects are still swept."""
+    at(0)
+    A = new_user(role="admin")
+    M = new_user(role="member")
+    P1 = new_project(key="PRJ", grants={M["id"]: "member"})
+    P2 = new_project(key="OTH", grants={M["id"]: "member"})
+    t1, r1, w1 = hold(client, A, M, P1)
+    t2, r2, w2 = hold(client, A, M, P2)
+    r = client.patch("/api/v1/projects/{}".format(P1["id"]),
+                     headers=A["headers"], json={"status": "paused"})
+    assert r.status_code == 200, r.text
+    r = client.patch("/api/v1/projects/{}".format(P2["id"]),
+                     headers=A["headers"], json={"status": "archived"})
+    assert r.status_code == 200, r.text
+    at(121)
+    assert sweep(store) == 2
+    for tk in (t1, t2):
+        got = get_ticket(client, M["headers"], tk)
+        assert got["status"] == "open"
+        assert got["timeout_count"] == 1
+
+
+def test_ac_59_i_not_a_counted_failure(client, store, new_user, new_project):
+    """4.5: a timeout is not a failed attempt."""
+    at(0)
+    A = new_user(role="admin")
+    M = new_user(role="member")
+    P = new_project(key="PRJ", grants={M["id"]: "member"})
+    ticket, run, W = hold(client, A, M, P, max_attempts=1)
+    at(121)
+    assert sweep(store) == 1
+    t = get_ticket(client, M["headers"], ticket)
+    assert t["status"] == "open"
+    assert t["attempt_count"] == 0
+    assert t["min_tier"] == 2
+    ks = kinds(client, M["headers"], ticket)
+    assert "escalated" not in ks
+    assert "run_failed" not in ks
+
+
+def test_ac_59_j_worked_again(client, store, new_user, new_project):
+    """4.5: the freed ticket can be claimed again, and times out again."""
+    at(0)
+    A = new_user(role="admin")
+    M = new_user(role="member")
+    P = new_project(key="PRJ", grants={M["id"]: "member"})
+    ticket, run, W = hold(client, A, M, P)
+    at(121)
+    assert sweep(store) == 1
+    at(200)
+    r = claim(client, W, ticket)
+    assert r.status_code == 201, r.text
+    run2 = r.json()["run"]
+    assert run2["id"] != run["id"]
+    t = get_ticket(client, M["headers"], ticket)
+    assert t["status"] == "in_progress"
+    assert len(t["runs"]) == 2
+    assert t["runs"][0]["state"] == "abandoned"
+    assert t["runs"][1]["state"] == "running"
+    assert t["started_at"] == ts(FIXED)
+    assert t["timeout_count"] == 1
+    at(321)
+    assert sweep(store) == 1
+    assert get_ticket(client, M["headers"], ticket)["timeout_count"] == 2
+
+
+def test_ac_59_k_rollup_of_85(client, store, new_user, new_project):
+    """4.3 line 62: the roll-up runs as the abandoned run leaves running."""
+    at(0)
+    A = new_user(role="admin")
+    M = new_user(role="member")
+    P = new_project(key="PRJ", grants={M["id"]: "member"})
+    W = openrouter_worker(client, A)
+    t1, r1, _ = hold(client, A, M, P, worker=W)
+    t2, r2, _ = hold(client, A, M, P, worker=W)
+    r = run_action(client, W, r2["id"], "heartbeat",
+                   {"usage": json.loads(USAGE_81)})
+    assert r.status_code == 200, r.text
+    at(121)
+    assert sweep(store) == 2
+    g1 = get_run(client, M["headers"], r1["id"])
+    assert g1["verification_state"] == "failed"
+    assert g1["verification_error"] == "no generation ids reported"
+    e1 = events_of(client, M["headers"], t1)
+    assert [e["kind"] for e in e1] == ["created", "claimed", "cost_verified",
+                                       "run_abandoned"]
+    cv = [e for e in e1 if e["kind"] == "cost_verified"][0]
+    assert cv["created_by"] == "system"
+    g2 = get_run(client, M["headers"], r2["id"])
+    assert g2["verification_state"] == "pending"
+    assert g2["cost_reported_usd"] == pytest.approx(0.01145, abs=1e-8)
+    assert len(g2["generations"]) == 4
+    for gen in g2["generations"]:
+        assert gen["state"] == "pending"
+    assert kinds(client, M["headers"], t2) == ["created", "claimed",
+                                               "run_abandoned"]
+
+
+def test_ac_59_l_two_sweepers_at_once(client, store, new_user, new_project):
+    """4.5 lines 210-212: two replicas serialize on the ticket lock."""
+    at(0)
+    A = new_user(role="admin")
+    M = new_user(role="member")
+    P = new_project(key="PRJ", grants={M["id"]: "member"})
+    ticket, run, W = hold(client, A, M, P)
+    at(121)
+    barrier = threading.Barrier(2)
+
+    def worker_sweep():
+        barrier.wait()
+        return sweep(store)
+
+    with ThreadPoolExecutor(max_workers=2) as ex:
+        f1 = ex.submit(worker_sweep)
+        f2 = ex.submit(worker_sweep)
+        results = [f1.result(), f2.result()]
+    assert sorted(results) == [0, 1]
+    assert kinds(client, M["headers"], ticket).count("run_abandoned") == 1
+    assert get_ticket(client, M["headers"], ticket)["timeout_count"] == 1
+
+
+def test_ac_59_m_stale_running_run_ids(client, store, new_user, new_project):
+    """10.3 line 178: strictly older than the cutoff, ascending by id."""
+    at(0)
+    A = new_user(role="admin")
+    M = new_user(role="member")
+    P = new_project(key="PRJ", grants={M["id"]: "member"})
+    t1, r1, w1 = hold(client, A, M, P)
+    at(10)
+    t2, r2, w2 = hold(client, A, M, P)
+    at(20)
+    t3, r3, w3 = hold(client, A, M, P)
+    t4, r4, w4 = hold(client, A, M, P)
+    r = run_action(client, w4, r4["id"], "release", {})
+    assert r.status_code == 200, r.text
+
+    def stale(cutoff):
+        with store.transaction("system") as tx:
+            return tx.stale_running_run_ids(cutoff)
+
+    assert stale(FIXED + timedelta(seconds=10)) == [r1["id"]]
+    assert stale(FIXED + timedelta(seconds=21)) == sorted(
+        [r1["id"], r2["id"], r3["id"]])
+    assert stale(FIXED) == []

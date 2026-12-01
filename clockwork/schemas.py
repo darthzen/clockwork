@@ -339,7 +339,7 @@ class CompleteBody(_Base):
 class FailBody(_Base):
     """5.5 line 158: error required; result_summary and usage or null."""
     error: str = Field(min_length=1, max_length=4000)
-    result_summary: str | None = Field(default=None, max_length=20000)
+    result_summary: str | None = Field(default=None, min_length=1, max_length=20000)
     usage: UsageBody | None = None
 
 

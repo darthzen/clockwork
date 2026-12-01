@@ -258,3 +258,63 @@ def test_ac_78_root_redirects(client, new_user):
     r = client.get("/ui/", headers=ui(user), follow_redirects=False)
     assert r.status_code == 303, r.status_code
     assert r.headers["location"] == "/ui/activity", r.headers["location"]
+
+
+# --- 7.1 / 7.2: the frame -----------------------------------------------------
+
+def test_s72_navigation(client, new_user):
+    for role in ("member", "viewer", "none"):
+        user = new_user(role=role)
+        text = page(client, user, "/ui/activity")
+        for href in ('href="/ui/activity"', 'href="/ui/tickets"',
+                     'href="/ui/costs"', 'href="/ui/agents"',
+                     'href="/ui/endpoints"', 'href="/ui/projects"',
+                     'href="/ui/tokens"'):
+            assert href in text, (role, href)
+        assert 'action="/ui/logout"' in text, role
+        assert "Log out" in text, role
+        assert 'href="/ui/users"' not in text, role
+    for role in ("admin", "owner"):
+        user = new_user(role=role)
+        text = page(client, user, "/ui/activity")
+        assert 'href="/ui/users"' in text, role
+
+
+def test_s71_error_banner_is_escaped(client, new_user):
+    member = new_user(role="member")
+    text = page(client, member, "/ui/activity",
+                error="<script>alert(1)</script> & co")
+    assert 'id="error-banner"' in text
+    assert "&lt;script&gt;alert(1)&lt;/script&gt; &amp; co" in text
+    assert "<script>alert(1)" not in text
+    text = page(client, member, "/ui/activity")
+    assert 'id="error-banner"' not in text
+
+
+def test_s71_static_files(client):
+    r = client.get("/ui/static/htmx.min.js", follow_redirects=False)
+    assert r.status_code == 200, r.status_code
+    spec_line = open("spec/07-web-ui.md").readlines()[24]
+    expected = spec_line.split("sha384:", 1)[1].strip()
+    got = base64.b64encode(hashlib.sha384(r.content).digest()).decode()
+    assert got == expected, (got, expected)
+    r = client.get("/ui/static/app.css", follow_redirects=False)
+    assert r.status_code == 200, r.status_code
+    assert r.headers["content-type"].startswith("text/css"), \
+        r.headers["content-type"]
+    assert r.text.strip() != ""
+    r = client.get("/ui/static/nothing.js", follow_redirects=False)
+    assert r.status_code == 404, r.status_code
+
+
+def test_s71_no_script_from_another_host(client, new_user):
+    member = new_user(role="member")
+    text = page(client, member, "/ui/activity")
+    assert 'src="/ui/static/htmx.min.js"' in text
+    assert 'href="/ui/static/app.css"' in text
+    values = re.findall(r'(?:src|href|action|hx-get)="([^"]*)"', text)
+    for value in values:
+        assert value.startswith("/ui/"), value
+    assert "http://" not in text
+    assert "https://" not in text
+    assert text.count("<script") == 1

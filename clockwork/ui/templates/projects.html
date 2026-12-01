@@ -1,0 +1,25 @@
+{% extends "base.html" %}
+{% block body %}
+<h1>Projects</h1>
+<table id="projects">
+  <tr>
+    <th>key</th>
+    <th>name</th>
+    <th>status</th>
+    <th>open</th>
+    <th>in progress</th>
+  </tr>
+  {% for p in projects %}
+  <tr class="project">
+    <td><a href="/ui/projects/{{ p.key }}">{{ p.key }}</a></td>
+    <td>{{ p.name }}</td>
+    <td>{{ p.status }}</td>
+    <td class="open-count">{{ counts.get(p.id, {}).get("open", 0) }}</td>
+    <td class="progress-count">{{ counts.get(p.id, {}).get("in_progress", 0) }}</td>
+  </tr>
+  {% endfor %}
+</table>
+{% if capped %}
+<p id="counts-capped">Counts cover the newest 200 open and in-progress tickets.</p>
+{% endif %}
+{% endblock %}

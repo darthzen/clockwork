@@ -1,0 +1,74 @@
+{% extends "base.html" %}
+{% block body %}
+<h1>Project {{ p.key }}</h1>
+<dl id="project">
+  <dt>key</dt><dd>{{ p.key }}</dd>
+  <dt>name</dt><dd>{{ p.name }}</dd>
+  <dt>description</dt><dd>{{ p.description }}</dd>
+  <dt>status</dt><dd>{{ p.status }}</dd>
+  <dt>default_requires_verdict</dt><dd>{{ "true" if p.default_requires_verdict else "false" }}</dd>
+  <dt>default_min_tier</dt><dd>{{ p.default_min_tier }}</dd>
+  <dt>default_max_attempts</dt><dd>{{ p.default_max_attempts }}</dd>
+</dl>
+{% if is_admin %}
+<form method="post" action="/ui/projects/{{ p.key }}/edit" id="edit-project">
+  <input type="hidden" name="next" value="/ui/projects/{{ p.key }}">
+  <input name="name" value="{{ p.name }}">
+  <input name="description" value="{{ p.description }}">
+  <select name="status">
+    <option value="active"{% if p.status == "active" %} selected{% endif %}>active</option>
+    <option value="paused"{% if p.status == "paused" %} selected{% endif %}>paused</option>
+    <option value="archived"{% if p.status == "archived" %} selected{% endif %}>archived</option>
+  </select>
+  <select name="default_requires_verdict">
+    <option value="true"{% if p.default_requires_verdict %} selected{% endif %}>true</option>
+    <option value="false"{% if not p.default_requires_verdict %} selected{% endif %}>false</option>
+  </select>
+  <input name="default_min_tier" value="{{ p.default_min_tier }}">
+  <input name="default_max_attempts" value="{{ p.default_max_attempts }}">
+  <button>Save</button>
+</form>
+<table id="permissions">
+  <tr>
+    <th>user</th>
+    <th>role</th>
+  </tr>
+  {% for perm in permissions %}
+  <tr class="permission">
+    <td>{{ perm.user_id }}</td>
+    <td>{{ perm.role }}</td>
+    <td>
+      <form method="post" action="/ui/projects/{{ p.key }}/permissions">
+        <input type="hidden" name="next" value="/ui/projects/{{ p.key }}">
+        <input type="hidden" name="user_id" value="{{ perm.user_id }}">
+        <select name="role">
+          <option value="viewer"{% if perm.role == "viewer" %} selected{% endif %}>viewer</option>
+          <option value="member"{% if perm.role == "member" %} selected{% endif %}>member</option>
+          <option value="admin"{% if perm.role == "admin" %} selected{% endif %}>admin</option>
+          <option value="owner"{% if perm.role == "owner" %} selected{% endif %}>owner</option>
+        </select>
+        <button>Change</button>
+      </form>
+    </td>
+    <td>
+      <form method="post" action="/ui/projects/{{ p.key }}/permissions/{{ perm.user_id }}/delete">
+        <input type="hidden" name="next" value="/ui/projects/{{ p.key }}">
+        <button>Remove</button>
+      </form>
+    </td>
+  </tr>
+  {% endfor %}
+</table>
+<form method="post" action="/ui/projects/{{ p.key }}/permissions" id="add-permission">
+  <input type="hidden" name="next" value="/ui/projects/{{ p.key }}">
+  <input name="user_id" placeholder="user id">
+  <select name="role">
+    <option value="viewer">viewer</option>
+    <option value="member">member</option>
+    <option value="admin">admin</option>
+    <option value="owner">owner</option>
+  </select>
+  <button>Add</button>
+</form>
+{% endif %}
+{% endblock %}

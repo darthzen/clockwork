@@ -88,6 +88,7 @@ def hide(store, project, user):
         })
 
 
+
 def element(text, element_id):
     needle = 'id="' + element_id + '"'
     n = text.count(needle)
@@ -1272,6 +1273,11 @@ def admin_scene(client, store, new_user, new_agent, new_project, new_ticket):
     t2 = new_ticket(vis, title="vis two")
     agent = new_agent()
     run = claim(client, agent, t2)
+    # The test is written for the scene the tests brief describes ("two open
+    # tickets and one claimed"), so release t2's run: back to open.
+    release(client, agent, run)
+    t5 = new_ticket(vis, title="vis three")
+    run = claim(client, agent, t5)
     new_ticket(oth, title="oth one")
     t3 = new_ticket(hid, title="hid one")
     t4 = new_ticket(hid, title="hid two")
@@ -1279,6 +1285,11 @@ def admin_scene(client, store, new_user, new_agent, new_project, new_ticket):
     # a second new_agent() would make a second endpoint and break row_of.
     agent2 = agent
     run2 = claim(client, agent2, t4)
+    # The test is written for the scene the tests brief describes ("two open
+    # tickets and one claimed"), so release t4's run: back to open.
+    release(client, agent2, run2)
+    t6 = new_ticket(hid, title="hid three")
+    run2 = claim(client, agent2, t6)
     return {"owner": owner, "admin": admin, "member": member,
             "viewer": viewer, "projects": {"VIS": vis, "OTH": oth, "HID": hid},
             "agent": agent, "agent2": agent2}
@@ -1669,7 +1680,7 @@ def test_ac_86_project_pages_and_forms(client, store, new_user, new_agent,
             "user_id": pa["id"], "role": "admin"})
     t = page(client, pa, "/ui/projects/VIS")
     for action in ("/ui/projects/VIS/edit", "/ui/projects/VIS/permissions",
-                   "/ui/projects/VIS/permissions/{}/delete".format(member["id"])):
+                   "/ui/projects/VIS/permissions/{}/delete".format(pa["id"])):
         assert action in forms(t), action
     r = post(client, pa, "/ui/projects/VIS/edit", name="Renamed",
              default_min_tier="3", status="paused",

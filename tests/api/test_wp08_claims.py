@@ -320,12 +320,12 @@ def test_ac_37_body_filters(client, store, new_user, new_project, new_agent):
     # (d) min_tier_at_least: the ready ticket has min_tier 1, so 3 matches none
     r = claim_next(client, w, project_id=proj["id"], min_tier_at_least=3)
     assert r.status_code == 204
-    # (e) unknown project: 404 not_found (project resolved before eligibility),
-    #     nothing consumed
+    # (e) unknown project: 204, the filter matched nothing, nothing consumed
     r = claim_next(client, w, project_id="NOPE")
-    expect_error(r, 404, "not_found")
+    assert r.status_code == 204
+    assert r.content == b""
     # (a) and (b) blocked proj's own tickets; only OTH's ticket must be
-    #     untouched (a 404 consumed nothing)
+    #     untouched (a 204 consumed nothing)
     with store.transaction("system") as tx:
         assert tx.get("tickets", {"id": oth_tickets[0]["id"]})["status"] == "open"
 

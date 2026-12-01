@@ -2163,3 +2163,189 @@ def test_ac_56_the_run_copy_decides(client, store, new_user, new_project):
     r = check(client, R, run2, exit_code=0)
     body = expect_error(r, 409, "check_not_defined")
     assert body["error"]["details"] is None
+
+
+# --- AC-57: the check result object (D15) ------------------------------------
+
+
+def test_ac_57_passed_is_true_for_exit_zero_only(client, store, new_user,
+                                                 new_project):
+    """3.11: passed is computed by the store from exit_code."""
+    from datetime import timedelta
+    clock.set_for_tests(FIXED)
+    A = new_user(role="admin")
+    M = new_user(role="member")
+    W = api_agent(client, A)
+    R = api_agent(client, A, role="runner")
+    proj = new_project(key="AC57A", grants={M["id"]: "member"})
+    clock.set_for_tests(FIXED + timedelta(hours=2))
+    for exit_code in (0, 1, 2, 124, 255, -1):
+        t = policy_ticket(client, M, proj, check=True, verdict=False)
+        run_id = in_review(client, W, t)
+        r = check(client, R, run_id, exit_code=exit_code)
+        assert r.status_code == 201, r.text
+        body = r.json()
+        assert list(body.keys()) == ["check_result", "ticket", "run"]
+        c = assert_check_result(body["check_result"])
+        assert c["exit_code"] == exit_code
+        if exit_code == 0:
+            assert c["passed"] is True
+        else:
+            assert c["passed"] is False
+        assert c["run_id"] == run_id
+        assert c["created_by"] == R["ref"]
+        assert c["created_at"] == ts(FIXED + timedelta(hours=2))
+        ticket = assert_ticket(body["ticket"])
+        run = assert_run(body["run"])
+        if exit_code == 0:
+            assert ticket["status"] == "done"
+            assert run["result"] == "passed"
+        else:
+            assert ticket["status"] == "open"
+            assert ticket["attempt_count"] == 1
+            assert run["result"] == "rejected"
+        got = get_run(client, A["headers"], run_id)
+        assert got["check_result"] == c
+
+
+def test_ac_57_output_tail_keeps_the_last_4096(client, store, new_user,
+                                                new_project):
+    """2.10 line 189: the server keeps the last 4096 characters."""
+    from datetime import timedelta
+    clock.set_for_tests(FIXED)
+    A = new_user(role="admin")
+    M = new_user(role="member")
+    W = api_agent(client, A)
+    R = api_agent(client, A, role="runner")
+    proj = new_project(key="AC57B", grants={M["id"]: "member"})
+
+    def fresh_run():
+        t = policy_ticket(client, M, proj, check=True, verdict=False)
+        return in_review(client, W, t)
+
+    cases = [
+        ("a" * 904 + "b" * 4096, "b" * 4096),
+        ("x" + "y" * 4096, "y" * 4096),
+        ("z" * 4096, "z" * 4096),
+        ("short text", "short text"),
+    ]
+    for sent, expected in cases:
+        run_id = fresh_run()
+        r = check(client, R, run_id, exit_code=1, output_tail=sent)
+        assert r.status_code == 201, r.text
+        assert assert_check_result(r.json()["check_result"])["output_tail"] \
+            == expected
+        got = get_run(client, A["headers"], run_id)
+        assert got["check_result"]["output_tail"] == expected
+    # no output_tail: ""
+    run_id = fresh_run()
+    r = check(client, R, run_id, exit_code=1)
+    assert r.status_code == 201, r.text
+    assert assert_check_result(r.json()["check_result"])["output_tail"] == ""
+    assert get_run(client, A["headers"], run_id)["check_result"][
+        "output_tail"] == ""
+    # output_tail null: ""
+    run_id = fresh_run()
+    r = check(client, R, run_id, exit_code=1, output_tail=None)
+    assert r.status_code == 201, r.text
+    assert assert_check_result(r.json()["check_result"])["output_tail"] == ""
+    assert get_run(client, A["headers"], run_id)["check_result"][
+        "output_tail"] == ""
+
+
+def test_ac_57_check_result_validation(client, store, new_user, new_project):
+    """5.6 line 210, 2.10: the check result body rules, one 422 each."""
+    from datetime import timedelta
+    clock.set_for_tests(FIXED)
+    A = new_user(role="admin")
+    M = new_user(role="member")
+    W = api_agent(client, A)
+    R = api_agent(client, A, role="runner")
+    proj = new_project(key="AC57C", grants={M["id"]: "member"})
+    t = policy_ticket(client, M, proj, check=True)
+    run_id = in_review(client, W, t)
+    clock.set_for_tests(FIXED + timedelta(hours=2))
+    # no exit_code (names exit_code)
+    r = run_action(client, R, run_id, "check-result", {})
+    body = expect_error(r, 422, "validation_failed")
+    assert "exit_code" in named_fields(body)
+    # exit_code null
+    r = run_action(client, R, run_id, "check-result", {"exit_code": None})
+    body = expect_error(r, 422, "validation_failed")
+    assert "exit_code" in named_fields(body)
+    # exit_code "0"
+    r = run_action(client, R, run_id, "check-result", {"exit_code": "0"})
+    body = expect_error(r, 422, "validation_failed")
+    assert "exit_code" in named_fields(body)
+    # exit_code false
+    r = run_action(client, R, run_id, "check-result", {"exit_code": False})
+    body = expect_error(r, 422, "validation_failed")
+    assert "exit_code" in named_fields(body)
+    # exit_code 1.5
+    r = run_action(client, R, run_id, "check-result", {"exit_code": 1.5})
+    body = expect_error(r, 422, "validation_failed")
+    assert "exit_code" in named_fields(body)
+    # a passed member: the store computes it
+    r = run_action(client, R, run_id, "check-result",
+                   {"exit_code": 1, "passed": True})
+    body = expect_error(r, 422, "validation_failed")
+    assert "passed" in named_fields(body)
+    # the unknown field runner_id
+    r = run_action(client, R, run_id, "check-result",
+                   {"exit_code": 0, "runner_id": R["ref"]})
+    body = expect_error(r, 422, "validation_failed")
+    assert "runner_id" in named_fields(body)
+    # the run is untouched and the ticket in_review
+    got = get_run(client, A["headers"], run_id)
+    assert got["check_result"] is None
+    assert got["verdict"] is None
+    assert got["result"] is None
+    assert got["state"] == "completed"
+    assert get_ticket(client, A["headers"], t)["status"] == "in_review"
+    # control
+    r = check(client, R, run_id, exit_code=0)
+    assert r.status_code == 201, r.text
+
+
+def test_ac_57_check_result_who(client, store, new_user, new_project):
+    """11.4, 2.7, 4.7: who may send a check result, and paused projects."""
+    from datetime import timedelta
+    clock.set_for_tests(FIXED)
+    A = new_user(role="admin")
+    M = new_user(role="member")
+    W = api_agent(client, A)
+    R = api_agent(client, A, role="runner")
+    none_user = new_user(role="member")
+    proj = new_project(key="AC57D", grants={M["id"]: "member",
+                                            none_user["id"]: "none"})
+    t = policy_ticket(client, M, proj, check=True)
+    run_id = in_review(client, W, t)
+    clock.set_for_tests(FIXED + timedelta(hours=2))
+    # a none grant: 404
+    r = check(client, none_user, run_id, exit_code=0)
+    expect_error(r, 404, "not_found")
+    # an unknown run id: 404
+    r = check(client, R, "00000000-0000-0000-0000-000000000000", exit_code=0)
+    expect_error(r, 404, "not_found")
+    # no token: 401
+    r = client.post("/api/v1/runs/{}/check-result".format(run_id),
+                    json={"exit_code": 0})
+    expect_error(r, 401, "unauthenticated")
+    # the run is untouched
+    got = get_run(client, A["headers"], run_id)
+    assert got["check_result"] is None
+    assert got["result"] is None
+    assert get_ticket(client, A["headers"], t)["status"] == "in_review"
+    # control
+    r = check(client, R, run_id, exit_code=0)
+    assert r.status_code == 201, r.text
+    # in a paused project R's check is still 201
+    proj2 = new_project(key="AC57D2", grants={M["id"]: "member"})
+    t2 = policy_ticket(client, M, proj2, check=True)
+    run2 = in_review(client, W, t2)
+    r = client.patch("/api/v1/projects/{}".format(proj2["id"]),
+                     headers=A["headers"], json={"status": "paused"})
+    assert r.status_code == 200, r.text
+    r = check(client, R, run2, exit_code=0)
+    assert r.status_code == 201, r.text
+    assert assert_ticket(r.json()["ticket"])["status"] == "in_review"

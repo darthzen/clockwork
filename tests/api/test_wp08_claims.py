@@ -2427,3 +2427,103 @@ def test_ac_44_actions_who(client, store, new_user, new_project, new_ticket):
     assert r.status_code == 201, r.text
     r = ticket_action(client, w, t, "cancel")
     expect_error(r, 403, "forbidden")
+
+
+# --- AC-46: project status ----------------------------------------------------
+
+
+def test_ac_46_paused_project(client, store, new_user, new_project,
+                              new_ticket):
+    """4.7: a paused project skips claims but runs and people still act."""
+    admin = new_user(role="admin")
+    m = new_user(role="member")
+    proj = new_project(key="AC46A", grants={m["id"]: "member"})
+    oth = new_project(key="AC46B", grants={m["id"]: "member"})
+    w = api_agent(client, admin)
+    w2 = api_agent(client, admin)
+    t1 = new_ticket(proj)
+    t2 = new_ticket(proj)
+    r = claim(client, w, t1)
+    assert r.status_code == 201, r.text
+    run1 = r.json()["run"]["id"]
+    r = client.patch("/api/v1/projects/{}".format(proj["id"]),
+                     headers=admin["headers"], json={"status": "paused"})
+    assert r.status_code == 200, r.text
+    r = claim(client, w, t2)
+    body = expect_error(r, 409, "project_not_active")
+    assert body["error"]["details"] == {"status": "paused"}
+    r = claim_next(client, w2)
+    assert r.status_code == 204, r.text
+    t_o = new_ticket(oth)
+    r = claim_next(client, w2)
+    assert r.status_code == 200, r.text
+    assert r.json()["ticket"]["id"] == t_o["id"]
+    r = claim_next(client, w2, project_id=proj["id"])
+    assert r.status_code == 204, r.text
+    # the run that exists still works
+    r = run_action(client, w, run1, "heartbeat", {})
+    assert r.status_code == 200, r.text
+    r = run_action(client, w, run1, "usage", {"usage": LOCAL_USAGE})
+    assert r.status_code == 200, r.text
+    r = run_action(client, w, run1, "release", {})
+    assert r.status_code == 200, r.text
+    assert get_ticket(client, admin["headers"], t1)["status"] == "open"
+    # people still act in a paused project
+    r = ticket_action(client, m, t2, "block", {"reason": "x"})
+    assert r.status_code == 200, r.text
+    r = ticket_action(client, m, t2, "unblock")
+    assert r.status_code == 200, r.text
+    r = ticket_action(client, m, t2, "cancel")
+    assert r.status_code == 200, r.text
+    r = ticket_action(client, m, t2, "reopen")
+    assert r.status_code == 200, r.text
+
+
+def test_ac_46_archived_project(client, store, new_user, new_project,
+                                new_ticket):
+    """4.7: an archived project stops people and claims, not existing runs."""
+    admin = new_user(role="admin")
+    m = new_user(role="member")
+    proj = new_project(key="AC46C", grants={m["id"]: "member"})
+    w = api_agent(client, admin)
+    t1 = new_ticket(proj)
+    t2 = new_ticket(proj)
+    t3 = new_ticket(proj)
+    t4 = new_ticket(proj, status="blocked")
+    t5 = new_ticket(proj, status="done")
+    r = claim(client, w, t1)
+    assert r.status_code == 201, r.text
+    run1 = r.json()["run"]["id"]
+    r = claim(client, w, t2)
+    assert r.status_code == 201, r.text
+    r = client.patch("/api/v1/projects/{}".format(proj["id"]),
+                     headers=admin["headers"], json={"status": "archived"})
+    assert r.status_code == 200, r.text
+    # runs that exist still work
+    r = run_action(client, w, run1, "heartbeat", {})
+    assert r.status_code == 200, r.text
+    r = run_action(client, m, run1, "release", {})
+    assert r.status_code == 200, r.text
+    r = ticket_action(client, w, t2, "block", {"reason": "x"})
+    assert r.status_code == 200, r.text
+    # actions by people are 409, each ticket unchanged
+    for t, action in ((t3, "block"), (t4, "unblock"), (t3, "cancel"),
+                      (t5, "reopen")):
+        before = get_ticket(client, admin["headers"], t)
+        body = ticket_action(client, m, t, action,
+                             {"reason": "x"} if action == "block" else None)
+        b = expect_error(body, 409, "project_not_active")
+        assert b["error"]["details"] == {"status": "archived"}
+        assert get_ticket(client, admin["headers"], t) == before
+    # a new ticket by M: 409
+    r = client.post("/api/v1/projects/{}/tickets".format(proj["id"]),
+                    headers=m["headers"],
+                    json={"title": "x", "acceptance_criteria": "y"})
+    b = expect_error(r, 409, "project_not_active")
+    assert b["error"]["details"] == {"status": "archived"}
+    # a claim and claim next by a worker: 409 and 204
+    r = claim(client, w, t3)
+    b = expect_error(r, 409, "project_not_active")
+    assert b["error"]["details"] == {"status": "archived"}
+    r = claim_next(client, w)
+    assert r.status_code == 204, r.text

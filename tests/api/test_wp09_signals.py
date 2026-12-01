@@ -2012,3 +2012,154 @@ def test_ac_55_forbidden_before_not_in_review(client, store, new_user,
     assert body["error"]["details"] is None
     # the ticket is still in_progress
     assert get_ticket(client, A["headers"], t)["status"] == "in_progress"
+
+
+# --- AC-56: one check result, one verdict ------------------------------------
+
+
+def test_ac_56_check_exists(client, store, new_user, new_project):
+    """4.4 rule 4: the run already has a check result."""
+    from datetime import timedelta
+    clock.set_for_tests(FIXED)
+    A = new_user(role="admin")
+    M = new_user(role="member")
+    W = api_agent(client, A)
+    R = api_agent(client, A, role="runner")
+    proj = new_project(key="AC56A", grants={M["id"]: "member"})
+    t = policy_ticket(client, M, proj, check=True)
+    run_id = in_review(client, W, t)
+    clock.set_for_tests(FIXED + timedelta(hours=2))
+    r = check(client, R, run_id, exit_code=0)
+    assert r.status_code == 201, r.text
+    c = assert_check_result(r.json()["check_result"])
+    # R's second check with exit 1: check_exists
+    r = check(client, R, run_id, exit_code=1)
+    body = expect_error(r, 409, "check_exists")
+    assert body["error"]["details"] is None
+    # M's check: the same 409
+    r = check(client, M, run_id, exit_code=0)
+    body = expect_error(r, 409, "check_exists")
+    assert body["error"]["details"] is None
+    # after: the first result stands; the refused one did not count
+    got = get_run(client, A["headers"], run_id)
+    assert got["check_result"]["exit_code"] == 0
+    assert got["check_result"]["passed"] is True
+    assert got["check_result"]["id"] == c["id"]
+    assert got["result"] is None
+    got = get_ticket(client, A["headers"], t)
+    assert got["status"] == "in_review"
+    assert got["attempt_count"] == 0
+    events = [e for e in events_of(client, A["headers"], t)
+              if e["kind"] == "check_recorded"]
+    assert len(events) == 1
+
+
+def test_ac_56_verdict_exists(client, store, new_user, new_project):
+    """4.4 rule 5: the run already has a verdict."""
+    from datetime import timedelta
+    clock.set_for_tests(FIXED)
+    A = new_user(role="admin")
+    M = new_user(role="member")
+    W = api_agent(client, A)
+    V = api_agent(client, A, role="verifier")
+    V2 = api_agent(client, A, role="verifier")
+    proj = new_project(key="AC56B", grants={M["id"]: "member"})
+    t = policy_ticket(client, M, proj, check=True)
+    run_id = in_review(client, W, t)
+    clock.set_for_tests(FIXED + timedelta(hours=2))
+    r = verdict(client, V, run_id, passed=True)
+    assert r.status_code == 201, r.text
+    v = assert_verdict(r.json()["verdict"])
+    # a second verifier sends passed false: verdict_exists
+    r = verdict(client, V2, run_id, passed=False)
+    body = expect_error(r, 409, "verdict_exists")
+    assert body["error"]["details"] is None
+    # after: V's verdict stands; the refused one did not count
+    got = get_run(client, A["headers"], run_id)
+    assert got["verdict"]["passed"] is True
+    assert got["verdict"]["created_by"] == V["ref"]
+    assert got["verdict"]["id"] == v["id"]
+    assert got["result"] is None
+    got = get_ticket(client, A["headers"], t)
+    assert got["status"] == "in_review"
+    assert got["attempt_count"] == 0
+    events = [e for e in events_of(client, A["headers"], t)
+              if e["kind"] == "verdict_recorded"]
+    assert len(events) == 1
+
+
+def test_ac_56_check_not_defined(client, store, new_user, new_project):
+    """4.4 rule 4: a check result for a run without a machine check
+    command."""
+    from datetime import timedelta
+    clock.set_for_tests(FIXED)
+    A = new_user(role="admin")
+    M = new_user(role="member")
+    W = api_agent(client, A)
+    R = api_agent(client, A, role="runner")
+    proj = new_project(key="AC56C", grants={M["id"]: "member"})
+    # a verdict-only ticket in review: the check is not defined
+    t = policy_ticket(client, M, proj)
+    run_id = in_review(client, W, t)
+    clock.set_for_tests(FIXED + timedelta(hours=2))
+    r = check(client, R, run_id, exit_code=0)
+    body = expect_error(r, 409, "check_not_defined")
+    assert body["error"]["details"] is None
+    # the run is untouched
+    got = get_run(client, A["headers"], run_id)
+    assert got["check_result"] is None
+    assert got["verdict"] is None
+    assert got["result"] is None
+    assert get_ticket(client, A["headers"], t)["status"] == "in_review"
+    # control: R's check on a "both" run is 201
+    t2 = policy_ticket(client, M, proj, check=True)
+    run2 = in_review(client, W, t2)
+    r = check(client, R, run2, exit_code=0)
+    assert r.status_code == 201, r.text
+
+
+def test_ac_56_the_run_copy_decides(client, store, new_user, new_project):
+    """5.6 line 211: the run's copy of the command decides, not the
+    ticket's current value."""
+    from datetime import timedelta
+    clock.set_for_tests(FIXED)
+    A = new_user(role="admin")
+    M = new_user(role="member")
+    W = api_agent(client, A)
+    R = api_agent(client, A, role="runner")
+    proj = new_project(key="AC56D", grants={M["id"]: "member"})
+    # a "both" ticket; M clears the command before the run completes
+    t = policy_ticket(client, M, proj, check=True)
+    r = claim(client, W, t)
+    assert r.status_code == 201, r.text
+    run_id = r.json()["run"]["id"]
+    r = client.patch("/api/v1/tickets/{}".format(t["id"]),
+                     headers=M["headers"],
+                     json={"machine_check_command": None})
+    assert r.status_code == 200, r.text
+    clock.set_for_tests(FIXED + timedelta(hours=1))
+    r = complete(client, W, run_id)
+    assert r.status_code == 200, r.text
+    got = get_run(client, A["headers"], run_id)
+    assert got["machine_check_command"] is None
+    clock.set_for_tests(FIXED + timedelta(hours=2))
+    r = check(client, R, run_id, exit_code=0)
+    assert r.status_code == 201, r.text
+    assert assert_ticket(r.json()["ticket"])["status"] == "in_review"
+    # the reverse: a verdict-only ticket; M adds a command after the claim
+    t2 = policy_ticket(client, M, proj)
+    r = claim(client, W, t2)
+    assert r.status_code == 201, r.text
+    run2 = r.json()["run"]["id"]
+    r = client.patch("/api/v1/tickets/{}".format(t2["id"]),
+                     headers=M["headers"],
+                     json={"machine_check_command": "pytest -q"})
+    assert r.status_code == 200, r.text
+    clock.set_for_tests(FIXED + timedelta(hours=3))
+    r = complete(client, W, run2)
+    assert r.status_code == 200, r.text
+    got = get_run(client, A["headers"], run2)
+    assert got["machine_check_command"] is None
+    r = check(client, R, run2, exit_code=0)
+    body = expect_error(r, 409, "check_not_defined")
+    assert body["error"]["details"] is None

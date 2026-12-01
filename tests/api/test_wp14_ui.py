@@ -126,6 +126,35 @@ def scene(client, store, new_user, new_agent, new_project, new_ticket):
     }
 
 
+def element(text, element_id):
+    needle = 'id="' + element_id + '"'
+    n = text.count(needle)
+    assert n == 1, "id=\"{}\" occurs {} times".format(element_id, n)
+    return text[text.find(needle):]
+
+
+def column(text, status):
+    start = text.find('data-status="' + status + '"')
+    assert start >= 0, "no data-status=\"{}\"" .format(status)
+    end = text.find("</section>", start)
+    assert end >= 0, "no </section> after data-status=\"{}\"" .format(status)
+    return text[start:end]
+
+
+def rows(text):
+    return text.split('<tr class="ticket"')[1:]
+
+
+def label(store, ticket, names):
+    with store.transaction("system") as tx:
+        tx.replace_labels(ticket["id"], names)
+
+
+def many(new_ticket, project, n, **columns):
+    return [new_ticket(project, **columns) for _ in range(n)]
+
+
+
 # --- AC-78: the session -------------------------------------------------------
 
 def test_ac_78_no_session_redirects(client, new_agent, new_user):

@@ -531,6 +531,8 @@ def finished(client, admin, member, project, usage=None, worker=None):
 
 
 def verify(client, caller, run_id, body=None):
+    if isinstance(caller, dict) and "headers" not in caller:
+        caller = {"headers": caller}
     return run_action(client, caller, run_id, "verify",
                       {} if body is None else body)
 
@@ -1068,3 +1070,237 @@ def test_ac_66_c_both_reasons(client, store, new_user, new_project):
     assert drain(store, R) == 4
     got = get_run(client, M["headers"], run_id)
     assert got["mismatch_reasons"] == ["model", "cost"]
+
+
+# --- AC-67: POST /runs/{id}/verify ---------------------------------------------
+
+
+def test_ac_67_a_the_flow(client, store, new_user, new_project):
+    at(0)
+    A = new_user(role="admin")
+    M = new_user(role="member")
+    proj = new_project(key="PRJ", grants={M["id"]: "member"})
+    t, run_id, w = finished(client, A, M, proj, usage=U81)
+    E = w["endpoint_id"]
+    mapping = dict(records_83())
+    mapping["gen-ccc"] = perr("401", False)
+    R = Recorder(fake(mapping))
+    at(0)
+    assert drain(store, R) == 4
+    got = get_run(client, M["headers"], run_id)
+    assert got["verification_state"] == "failed"
+    assert got["verification_error"] == \
+        "1 of 4 generation records unavailable"
+    at(1000)
+    r = verify(client, A, run_id)
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert list(body.keys()) == RUN_KEYS
+    assert body["verification_state"] == "pending"
+    assert body["verification_error"] is None
+    assert body["cost_verified_usd"] is None
+    assert body["cost_usd"] == pytest.approx(0.01145, abs=1e-8)
+    got = get_run(client, M["headers"], run_id)
+    by_id = {g["provider_generation_id"]: g for g in got["generations"]}
+    g = by_id["gen-ccc"]
+    assert g["state"] == "pending"
+    assert g["attempts"] == 0
+    assert g["next_attempt_at"] == ts(T + timedelta(seconds=1000))
+    assert g["updated_by"] == A["ref"]
+    for gid in ("gen-aaa", "gen-bbb", "gen-ddd"):
+        assert by_id[gid]["state"] == "verified"
+        assert by_id[gid]["attempts"] == 1
+    assert len(cost_events(client, M["headers"], t)) == 1
+    R2 = Recorder(fake(records_83()))
+    assert drain(store, R2) == 1
+    assert R2.calls == [(E, "gen-ccc")]
+    got = get_run(client, M["headers"], run_id)
+    assert got["verification_state"] == "verified"
+    assert got["cost_verified_usd"] == pytest.approx(0.01161, abs=1e-8)
+    assert got["mismatch"] is False
+    cv = cost_events(client, M["headers"], t)
+    assert len(cv) == 2
+    assert cv[0]["detail"]["verification_state"] == "failed"
+    assert cv[1]["detail"]["verification_state"] == "verified"
+
+
+def test_ac_67_b_after_the_schedule_ran_out(client, store, new_user,
+                                            new_project):
+    t, run_id, w, M = _ac64_setup(client, store, new_user, new_project)
+    R = Recorder(fake({}))
+    for second in (0, 30, 90, 210, 510):
+        at(second)
+        assert step(store, R) is True
+    got = get_run(client, M["headers"], run_id)
+    assert got["verification_state"] == "failed"
+    at(600)
+    r = verify(client, new_user(role="admin"), run_id)
+    assert r.status_code == 200, r.text
+    assert r.json()["verification_state"] == "pending"
+    R2 = Recorder(fake({"gen-x": rec(0.5)}))
+    assert step(store, R2) is True
+    got = get_run(client, M["headers"], run_id)
+    g = got["generations"][0]
+    assert g["state"] == "verified"
+    assert g["attempts"] == 1
+    assert got["verification_state"] == "verified"
+
+
+def _ac67_who_setup(client, store, new_user, new_project):
+    at(0)
+    A = new_user(role="admin")
+    O = new_user(role="owner")
+    M = new_user(role="member")
+    U = new_user(role="member")
+    V = new_user(role="member")
+    P = new_user(role="viewer")
+    D = new_user(role="admin")
+    proj = new_project(key="PRJ", grants={U["id"]: "none", V["id"]: "viewer",
+                                           P["id"]: "admin",
+                                           D["id"]: "member"})
+    w = openrouter_worker(client, A)
+    t = api_ticket(client, M, proj)
+    r = claim(client, w, t)
+    assert r.status_code == 201, r.text
+    run_id = r.json()["run"]["id"]
+    r = run_action(client, w, run_id, "release", {})
+    assert r.status_code == 200, r.text
+    return (A, O, M, U, V, P, D, w, t, run_id)
+
+
+def _fail_generation(store, client, M, run_id):
+    from clockwork import clock as _clock
+    from clockwork import ids as _ids
+    got = get_run(client, M["headers"], run_id)
+    gens = got["generations"]
+    if gens:
+        gen_id = gens[0]["id"]
+    else:
+        with store.transaction("system") as tx:
+            row = tx.insert("run_generations", {
+                "id": _ids.new_id(), "run_id": run_id,
+                "provider_generation_id": "gen-x", "state": "pending",
+                "attempts": 0, "next_attempt_at": _clock.now()})
+        gen_id = row["id"]
+    store_update(store, "run_generations", gen_id, state="failed",
+                 attempts=5, error="provider record not found")
+    return gen_id
+
+
+
+
+def test_ac_67_c_who(client, store, new_user, new_project):
+    (A, O, M, U, V, P, D, w, t, run_id) = _ac67_who_setup(
+        client, store, new_user, new_project)
+    _fail_generation(store, client, M, run_id)
+    r = verify(client, {"headers": {}}, run_id)
+    expect_error(r, 401, "unauthenticated")
+    r = verify(client, A, "00000000-0000-0000-0000-000000000000")
+    expect_error(r, 404, "not_found")
+    r = verify(client, U, run_id)
+    expect_error(r, 404, "not_found")
+    r = verify(client, M, run_id)
+    expect_error(r, 403, "forbidden")
+    r = verify(client, V, run_id)
+    expect_error(r, 403, "forbidden")
+    r = verify(client, D, run_id)
+    expect_error(r, 403, "forbidden")
+    r = verify(client, w, run_id)
+    expect_error(r, 403, "forbidden")
+    r = verify(client, api_agent(client, A, role="verifier"), run_id)
+    expect_error(r, 403, "forbidden")
+    r = verify(client, api_agent(client, A, role="runner"), run_id)
+    expect_error(r, 403, "forbidden")
+    got = get_run(client, M["headers"], run_id)
+    g = got["generations"][0]
+    assert g["state"] == "failed"
+    assert g["attempts"] == 5
+    r = verify(client, P, run_id)
+    assert r.status_code == 200, r.text
+    r = verify(client, A, run_id)
+    assert r.status_code == 200, r.text
+    r = verify(client, O, run_id)
+    assert r.status_code == 200, r.text
+
+
+def test_ac_67_d_a_bad_body(client, store, new_user, new_project):
+    at(0)
+    A = new_user(role="admin")
+    M = new_user(role="member")
+    proj = new_project(key="PRJ", grants={M["id"]: "member"})
+    w = openrouter_worker(client, A)
+    t = api_ticket(client, M, proj)
+    r = claim(client, w, t)
+    assert r.status_code == 201, r.text
+    run_id = r.json()["run"]["id"]
+    r = run_action(client, w, run_id, "release", {})
+    assert r.status_code == 200, r.text
+    gen_id = _fail_generation(store, client, M, run_id)
+    r = verify(client, A, run_id, body={"x": 1})
+    body = expect_error(r, 422, "validation_failed")
+    assert "x" in named_fields(body)
+    got = get_run(client, M["headers"], run_id)
+    g = [x for x in got["generations"] if x["id"] == gen_id][0]
+    assert g["state"] == "failed"
+    r = verify(client, A, run_id)
+    assert r.status_code == 200, r.text
+
+
+def test_ac_67_e_nothing_to_requeue(client, store, new_user, new_project):
+    at(0)
+    A = new_user(role="admin")
+    M = new_user(role="member")
+    proj = new_project(key="PRJ", grants={M["id"]: "member"})
+    t, run_id, w = finished(client, A, M, proj, usage=U81)
+    R = Recorder(fake(records_83()))
+    at(0)
+    assert drain(store, R) == 4
+    got = get_run(client, M["headers"], run_id)
+    assert got["verification_state"] == "verified"
+    r = verify(client, A, run_id)
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["verification_state"] == "verified"
+    assert body["cost_verified_usd"] == pytest.approx(0.01161, abs=1e-8)
+    got = get_run(client, M["headers"], run_id)
+    for g in got["generations"]:
+        assert g["attempts"] == 1
+    assert len(cost_events(client, M["headers"], t)) == 1
+    assert step(store, R) is False
+    t2, run_id2, w2 = finished(client, A, M, proj)
+    got = get_run(client, M["headers"], run_id2)
+    assert got["verification_state"] == "failed"
+    assert got["verification_error"] == "no generation ids reported"
+    assert len(cost_events(client, M["headers"], t2)) == 1
+    r = verify(client, A, run_id2)
+    assert r.status_code == 200, r.text
+    assert r.json()["verification_state"] == "failed"
+    assert r.json()["verification_error"] == "no generation ids reported"
+    assert len(cost_events(client, M["headers"], t2)) == 1
+
+
+def test_ac_67_f_other_runs(client, store, new_user, new_project):
+    at(0)
+    A = new_user(role="admin")
+    M = new_user(role="member")
+    proj = new_project(key="PRJ", grants={M["id"]: "member"})
+    w = openrouter_worker(client, A)
+    t = api_ticket(client, M, proj)
+    r = claim(client, w, t)
+    assert r.status_code == 201, r.text
+    run_id = r.json()["run"]["id"]
+    r = verify(client, A, run_id)
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["verification_state"] == "pending"
+    assert body["state"] == "running"
+    lw = api_agent(client, A)
+    t2 = api_ticket(client, M, proj)
+    r = claim(client, lw, t2)
+    assert r.status_code == 201, r.text
+    run_id2 = r.json()["run"]["id"]
+    r = run_action(client, lw, run_id2, "release", {})
+    assert r.status_code == 200, r.text
+    r = verify(client, A, run_id2)
+    assert r.status_code == 200, r.text
+    assert r.json()["verification_state"] == "not_applicable"

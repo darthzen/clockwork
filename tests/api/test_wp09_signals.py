@@ -1135,3 +1135,27 @@ def test_ac_52_archived_project_fail(client, store, new_user, new_project):
     ticket = assert_ticket(r.json()["ticket"])
     assert ticket["attempt_count"] == 1
     assert ticket["status"] == "open"
+
+
+def check(client, caller, run_id, exit_code=0, **body):
+    """POST /runs/{id}/check-result."""
+    full = {"exit_code": exit_code}
+    full.update(body)
+    return run_action(client, caller, run_id, "check-result", full)
+
+
+def verdict(client, caller, run_id, passed=True, score=90, **body):
+    """POST /runs/{id}/verdict."""
+    full = {"passed": passed, "score": score}
+    full.update(body)
+    return run_action(client, caller, run_id, "verdict", full)
+
+
+def in_review(client, worker, ticket):
+    """Claim and complete a ticket; return the run's id."""
+    r = claim(client, worker, ticket)
+    assert r.status_code == 201, r.text
+    run_id = r.json()["run"]["id"]
+    r = complete(client, worker, run_id)
+    assert r.status_code == 200, r.text
+    return run_id

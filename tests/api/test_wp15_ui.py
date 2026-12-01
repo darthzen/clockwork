@@ -1099,3 +1099,141 @@ def test_ac_84_form_routes_are_post_only(client, store, new_user, new_agent,
         r = client.get(url, headers=ui(member), follow_redirects=False)
         assert r.status_code == 404, (url, r.status_code, r.text[:300])
         assert r.json()["error"]["code"] == "not_found", r.text[:300]
+
+
+# ---------------------------------------------------------------------------
+# Job A3: AC-85 costs, AC-86 tokens and administration.
+# Helpers copied from tests/api/test_wp12_reports.py (RANGE, METRIC_KEYS,
+# finished, seed_96, seed_other) with T0 renamed to T0_96.
+# ---------------------------------------------------------------------------
+
+from clockwork import ids
+from tests.store.conftest import make_agent, make_project, make_run, make_ticket
+
+RANGE = {"from": "2026-11-28T00:00:00Z", "to": "2026-11-30T00:00:00Z"}
+
+METRIC_KEYS = [
+    "runs", "runs_completed", "runs_failed", "runs_released", "runs_abandoned",
+    "runs_passed", "runs_rejected", "pass_rate", "checks_recorded", "checks_passed",
+    "check_pass_rate", "verdicts_recorded", "verdicts_passed", "verdict_pass_rate",
+    "verdict_score_avg", "cost_usd", "cost_per_run_usd", "cost_per_pass_usd",
+    "tokens_input", "tokens_output", "tokens_cache_read", "cost_per_mtok",
+    "latency_p50_ms", "latency_p95_ms", "mismatch_count", "runs_verified", "runs_unverified",
+]
+
+T0_96 = datetime(2026, 11, 30, 12, 0, 0, tzinfo=timezone.utc)
+
+
+def finished(tx, ticket, agent, endpoint, state, at, **columns):
+    row = make_run(tx, ticket, agent, endpoint, state=state)
+    vals = {"finished_at": at}
+    vals.update(columns)
+    return tx.update("runs", {"id": row["id"]}, vals)
+
+
+def seed_96(store):
+    clock.set_for_tests(T0_96)
+    with store.transaction("system") as tx:
+        project = make_project(tx, key="PRJ")
+        cloud = tx.insert("model_endpoints", {
+            "id": ids.new_id(), "name": "cloud-a", "kind": "cloud", "provider_api": "openrouter"})
+        local = tx.insert("model_endpoints", {
+            "id": ids.new_id(), "name": "local-a", "kind": "local",
+            "per_gpu_hour_usd": 0.35, "gpu_count": 1})
+        agent_x = make_agent(tx, cloud, name="agent-x", tier=3)
+        agent_q = make_agent(tx, local, name="agent-q", tier=2)
+        tickets = []
+        for n in range(1, 7):
+            t = make_ticket(tx, project, number=n)
+            if n in (3, 5):
+                t = tx.update("tickets", {"id": t["id"]}, {"type": "bug"})
+            tickets.append(t)
+        # (ticket_num, agent, state, result, cost, tin, tout, tcache, latency, verif, mismatch, finished_at)
+        R = [
+            (1, agent_x, "completed", "passed", 0.0200, 10000, 2000, 5000, 60000, "verified", False, datetime(2026, 11, 28, 10, 0, tzinfo=timezone.utc)),
+            (2, agent_x, "completed", "rejected", 0.0300, 15000, 3000, 0, 90000, "verified", True, datetime(2026, 11, 28, 11, 0, tzinfo=timezone.utc)),
+            (3, agent_x, "failed", None, 0.0100, 5000, 500, 0, 30000, "failed", False, datetime(2026, 11, 28, 12, 0, tzinfo=timezone.utc)),
+            (3, agent_x, "completed", "passed", 0.0250, 12000, 2500, 6000, 120000, "verified", False, datetime(2026, 11, 29, 9, 0, tzinfo=timezone.utc)),
+            (2, agent_q, "completed", "passed", 0.00875, 12500, 3200, 0, 90000, "not_applicable", False, datetime(2026, 11, 29, 10, 0, tzinfo=timezone.utc)),
+            (4, agent_q, "completed", "rejected", 0.0050, 8000, 1500, 0, 52000, "not_applicable", False, datetime(2026, 11, 28, 13, 0, tzinfo=timezone.utc)),
+            (4, agent_q, "abandoned", None, 0, 2000, 100, 0, None, "not_applicable", False, datetime(2026, 11, 28, 14, 0, tzinfo=timezone.utc)),
+            (5, agent_q, "released", None, 0.0010, 1000, 200, 0, 10000, "not_applicable", False, datetime(2026, 11, 29, 11, 0, tzinfo=timezone.utc)),
+            (5, agent_q, "completed", "passed", 0.0070, 10000, 2500, 0, 72000, "not_applicable", False, datetime(2026, 11, 29, 12, 0, tzinfo=timezone.utc)),
+            (6, agent_x, "completed", None, 0.0150, 7000, 1500, 0, 45000, "pending", False, datetime(2026, 11, 29, 13, 0, tzinfo=timezone.utc)),
+            (4, agent_q, "running", None, 0, 500, 50, 0, None, "not_applicable", False, None),
+        ]
+        runs = []
+        for tnum, agent, state, result, cost, tin, tout, tcache, lat, verif, mismatch, at in R:
+            model = "vendor/model-x" if agent["id"] == agent_x["id"] else "qwen3.8-27b"
+            ep = cloud if agent["id"] == agent_x["id"] else local
+            cols = {"result": result, "cost_usd": cost, "tokens_input": tin,
+                    "tokens_output": tout, "tokens_cache_read": tcache,
+                    "latency_ms": lat, "verification_state": verif,
+                    "mismatch": mismatch, "model_used": model}
+            run = finished(tx, tickets[tnum - 1], agent, ep, state, at, **cols)
+            runs.append(run)
+        for ri, ec in [(0, 0), (4, 0), (5, 2)]:
+            tx.insert("check_results", {"id": ids.new_id(), "run_id": runs[ri]["id"],
+                                        "exit_code": ec, "passed": ec == 0})
+        for ri, p, s in [(0, True, 90), (1, False, 40), (3, True, 80),
+                         (4, True, 85), (8, True, 95)]:
+            tx.insert("verdicts", {"id": ids.new_id(), "run_id": runs[ri]["id"],
+                                   "passed": p, "score": s})
+        return {"project": project, "cloud": cloud, "local": local,
+                "agent_x": agent_x, "agent_q": agent_q, "tickets": tickets, "runs": runs}
+
+
+def seed_other(store, key, *, model="vendor/model-x", at=None, cost=1.0):
+    with store.transaction("system") as tx:
+        project = make_project(tx, key=key)
+        endpoint = tx.insert("model_endpoints", {
+            "id": ids.new_id(), "name": "ep-" + key.lower(), "kind": "local",
+            "per_gpu_hour_usd": 0.35, "gpu_count": 1})
+        agent = make_agent(tx, endpoint, name="ag-" + key.lower(), tier=2)
+        ticket = make_ticket(tx, project, number=1)
+        at = at or datetime(2026, 11, 28, 15, 0, tzinfo=timezone.utc)
+        runs = []
+        for _ in range(2):
+            run = finished(tx, ticket, agent, endpoint, "completed", at,
+                           result="passed", cost_usd=cost, tokens_input=1000,
+                           tokens_output=100, tokens_cache_read=0,
+                           latency_ms=1000, model_used=model)
+            runs.append(run)
+        return {"project": project, "endpoint": endpoint, "agent": agent, "runs": runs}
+
+
+def row_of(text, cls, needle):
+    parts = [p for p in text.split('<tr class="' + cls + '"')[1:] if needle in p]
+    assert len(parts) == 1, (cls, needle, len(parts))
+    return parts[0]
+
+
+def new_token_in(text):
+    toks = re.findall(r"cwk_[A-Za-z0-9_-]{43}", text)
+    assert len(set(toks)) == 1, toks
+    return toks[0]
+
+
+def admin_scene(client, store, new_user, new_agent, new_project, new_ticket):
+    clock.set_for_tests(T0)
+    owner = new_user(role="owner")
+    admin = new_user(role="admin")
+    member = new_user(role="member")
+    viewer = new_user(role="viewer")
+    vis = new_project(key="VIS")
+    oth = new_project(key="OTH")
+    hid = new_project(key="HID")
+    hide(store, hid, member)
+    hide(store, hid, viewer)
+    t1 = new_ticket(vis, title="vis one")
+    t2 = new_ticket(vis, title="vis two")
+    agent = new_agent()
+    run = claim(client, agent, t2)
+    new_ticket(oth, title="oth one")
+    t3 = new_ticket(hid, title="hid one")
+    t4 = new_ticket(hid, title="hid two")
+    agent2 = new_agent()
+    run2 = claim(client, agent2, t4)
+    return {"owner": owner, "admin": admin, "member": member,
+            "viewer": viewer, "projects": {"VIS": vis, "OTH": oth, "HID": hid},
+            "agent": agent, "agent2": agent2}

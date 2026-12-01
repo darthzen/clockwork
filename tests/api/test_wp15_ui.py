@@ -1357,3 +1357,475 @@ def test_ac_85_empty_and_hidden(client, store, new_user):
     t = page(client, owner, "/ui/costs", group_by="model", **RANGE)
     totals = t[t.find('<tr id="totals"'):]
     assert ">12<" in totals
+
+
+def no_secret(t, *, token=False):
+    for needle in ("password_hash", "token_hash", "argon2"):
+        assert needle not in t, needle
+    if not token:
+        assert "cwk_" not in t
+
+
+def test_ac_86_token_shown_once(client, store, new_user, new_agent,
+                                new_project, new_ticket):
+    s = admin_scene(client, store, new_user, new_agent, new_project, new_ticket)
+    member = s["member"]
+    t = page(client, member, "/ui/tokens")
+    assert "fixture" in t
+    assert "cwk_" not in t
+    r = post(client, member, "/ui/tokens", name="laptop <1>", next="/ui/tokens")
+    assert r.status_code == 200, (r.status_code, r.text[:300])
+    for needle in ("Copy this token now. It cannot be shown again.",
+                   'id="new-token"', "laptop &lt;1&gt;"):
+        assert needle in r.text, needle
+    tok = new_token_in(r.text)
+    r = client.get("/api/v1/auth/me", headers={"Authorization": "Bearer " + tok})
+    assert r.status_code == 200, r.text[:300]
+    assert r.json()["user"]["id"] == member["id"]
+    t = page(client, member, "/ui/tokens")
+    assert "laptop &lt;1&gt;" in t
+    assert "cwk_" not in t
+    assert "Copy this token" not in t
+
+
+def test_ac_86_token_revoke_and_isolation(client, store, new_user, new_agent,
+                                          new_project, new_ticket):
+    s = admin_scene(client, store, new_user, new_agent, new_project, new_ticket)
+    member, viewer = s["member"], s["viewer"]
+    r = post(client, member, "/ui/tokens", name="laptop", next="/ui/tokens")
+    assert r.status_code == 200, r.text[:300]
+    tok = new_token_in(r.text)
+    r = client.get("/api/v1/auth/tokens", headers=member["headers"])
+    assert r.status_code == 200, r.text[:300]
+    ids = [row for row in r.json()["items"] if row["name"] == "laptop"]
+    assert len(ids) == 1, r.text[:300]
+    tid = ids[0]["id"]
+    r = post(client, member, "/ui/tokens/{}/revoke".format(tid),
+             next="/ui/tokens")
+    went(r, "/ui/tokens")
+    r = client.get("/api/v1/auth/me", headers={"Authorization": "Bearer " + tok})
+    assert r.status_code == 401, (r.status_code, r.text[:300])
+    r = post(client, member, "/ui/tokens", name="", next="/ui/tokens")
+    refused(r, "/ui/tokens")
+    t = page(client, viewer, "/ui/tokens")
+    assert "laptop" not in t
+    r = client.get("/api/v1/auth/tokens", headers=member["headers"])
+    assert r.status_code == 200, r.text[:300]
+    fix = [row for row in r.json()["items"] if row["name"] == "fixture"][0]
+    r = post(client, viewer, "/ui/tokens/{}/revoke".format(fix["id"]),
+             next="/ui/tokens")
+    refused(r, "/ui/tokens")
+    r = client.get("/api/v1/auth/me", headers=member["headers"])
+    assert r.status_code == 200, r.text[:300]
+
+
+def test_ac_86_agents_page(client, store, new_user, new_agent, new_project,
+                           new_ticket):
+    clock.set_for_tests(T0_96)
+    viewer = new_user(role="viewer")
+    seed_96(store)
+    t = page(client, viewer, "/ui/agents")
+    row = row_of(t, "agent", "agent-x")
+    r = client.get("/api/v1/reports/cost", headers=viewer["headers"],
+                   params={"group_by": "agent"})
+    assert r.status_code == 200, r.text[:300]
+    rows = {row["group"]["agent"]: row["metrics"]
+            for row in r.json()["rows"]}
+    x = rows[agent_id_for(client, viewer, "agent-x")]
+    assert "worker" in row
+    assert "3" in row
+    assert "cloud-a" in row
+    assert "$0.1000" in row
+    assert "{:.1%}".format(x["pass_rate"]) in row
+    no_secret(t)
+    agent = new_agent()
+    name = agent_name(client, viewer, agent)
+    t = page(client, viewer, "/ui/agents")
+    row = row_of(t, "agent", name)
+    assert "$0.0000" in row
+    assert "-" in row
+    no_secret(t)
+
+
+def agent_id_for(client, viewer, name):
+    r = client.get("/api/v1/agents", headers=viewer["headers"])
+    assert r.status_code == 200, r.text[:300]
+    for row in r.json()["items"]:
+        if row["name"] == name:
+            return row["id"]
+    raise AssertionError(name + " not listed")
+
+
+def test_ac_86_agent_detail_and_forms(client, store, new_user, new_agent,
+                                      new_project, new_ticket):
+    s = admin_scene(client, store, new_user, new_agent, new_project, new_ticket)
+    member, admin = s["member"], s["admin"]
+    agent = s["agent"]
+    name = agent_name(client, member, agent)
+    t = page(client, member, "/ui/agents/" + name)
+    assert name in t
+    assert "qwen3.8:27b" in t
+    assert forms(t) == ["/ui/logout"]
+    t = page(client, admin, "/ui/agents/" + name)
+    for action in ("/ui/agents/{}/edit".format(name),
+                   "/ui/agents/{}/tokens".format(name)):
+        assert action in forms(t), action
+    r = client.get("/api/v1/agents/{}".format(agent["id"]),
+                   headers=member["headers"])
+    assert r.status_code == 200, r.text[:300]
+    before = r.json()
+    r = post(client, admin, "/ui/agents/{}/edit".format(name),
+             tier="3", model="new-model", is_active="false",
+             parameters='{"temperature": 0.2}', tools="",
+             endpoint_id=before["endpoint_id"],
+             next="/ui/agents/" + name)
+    went(r, "/ui/agents/" + name)
+    r = client.get("/api/v1/agents/{}".format(agent["id"]),
+                   headers=member["headers"])
+    assert r.status_code == 200, r.text[:300]
+    body = r.json()
+    assert body["tier"] == 3
+    assert body["model"] == "new-model"
+    assert body["is_active"] is False
+    assert body["parameters"] == {"temperature": 0.2}
+    r = post(client, admin, "/ui/agents/{}/tokens".format(name), name="ci",
+             next="/ui/agents/" + name)
+    assert r.status_code == 200, r.text[:300]
+    tok = new_token_in(r.text)
+    r = client.get("/api/v1/auth/me", headers={"Authorization": "Bearer " + tok})
+    assert r.status_code == 200, r.text[:300]
+    assert r.json()["agent"]["id"] == agent["id"]
+    r = client.get("/api/v1/auth/tokens", headers=admin["headers"],
+                   params={"principal": "agent:" + agent["id"]})
+    assert r.status_code == 200, r.text[:300]
+    tid = [row for row in r.json()["items"] if row["name"] == "ci"][0]["id"]
+    r = post(client, admin, "/ui/tokens/{}/revoke".format(tid),
+             next="/ui/agents/" + name)
+    went(r, "/ui/agents/" + name)
+    r = client.get("/api/v1/auth/me", headers={"Authorization": "Bearer " + tok})
+    assert r.status_code == 401, (r.status_code, r.text[:300])
+    r = post(client, member, "/ui/agents/{}/edit".format(name), tier="4",
+             next="/ui/agents/" + name)
+    refused(r, "/ui/agents/" + name)
+    r = client.get("/api/v1/agents/{}".format(agent["id"]),
+                   headers=member["headers"])
+    assert r.json()["tier"] == 3
+    r = post(client, admin, "/ui/agents/{}/edit".format(name), tier="9",
+             next="/ui/agents/" + name)
+    refused(r, "/ui/agents/" + name)
+    r = client.get("/ui/agents/nobody", headers=ui(member),
+                   follow_redirects=False)
+    assert r.status_code == 404, (r.status_code, r.text[:300])
+    assert r.json()["error"]["code"] == "not_found"
+
+
+def test_ac_86_endpoint_pages_and_forms(client, store, new_user, new_agent,
+                                        new_project, new_ticket):
+    s = admin_scene(client, store, new_user, new_agent, new_project, new_ticket)
+    viewer, admin, member = s["viewer"], s["admin"], s["member"]
+    t = page(client, viewer, "/ui/endpoints")
+    row = row_of(t, "endpoint", "fixture-endpoint")
+    assert "local" in row
+    assert "$0.5000" in row
+    r = client.get("/api/v1/agents/{}".format(s["agent"]["id"]),
+                   headers=viewer["headers"])
+    assert r.status_code == 200, r.text[:300]
+    ep = r.json()["endpoint"]
+    t = page(client, viewer, "/ui/endpoints/" + ep["name"])
+    assert forms(t) == ["/ui/logout"]
+    r = post(client, admin, "/ui/endpoints/{}/edit".format(ep["name"]),
+             per_gpu_hour_usd="0.75", gpu_count="2",
+             next="/ui/endpoints/" + ep["name"])
+    went(r, "/ui/endpoints/" + ep["name"])
+    r = client.get("/api/v1/endpoints/{}".format(ep["id"]),
+                   headers=viewer["headers"])
+    assert r.status_code == 200, r.text[:300]
+    assert r.json()["per_gpu_hour_usd"] == 0.75
+    assert r.json()["gpu_count"] == 2
+    r = post(client, admin, "/ui/endpoints/{}/prices".format(ep["name"]),
+             model="vendor/m", input_per_mtok="0.5", output_per_mtok="1.5",
+             cache_read_per_mtok="", next="/ui/endpoints/" + ep["name"])
+    went(r, "/ui/endpoints/" + ep["name"])
+    r = client.get("/api/v1/endpoints/{}/prices".format(ep["id"]),
+                   headers=viewer["headers"])
+    assert r.status_code == 200, r.text[:300]
+    prices = [row for row in r.json()["items"] if row["model"] == "vendor/m"]
+    assert len(prices) == 1, r.text[:300]
+    assert prices[0]["input_per_mtok"] == 0.5
+    assert prices[0]["output_per_mtok"] == 1.5
+    t = page(client, viewer, "/ui/endpoints/" + ep["name"])
+    assert "vendor/m" in t
+    r = post(client, admin, "/ui/endpoints/{}/prices".format(ep["name"]),
+             model="vendor/m", input_per_mtok="0.7", output_per_mtok="1.5",
+             cache_read_per_mtok="", next="/ui/endpoints/" + ep["name"])
+    went(r, "/ui/endpoints/" + ep["name"])
+    r = client.get("/api/v1/endpoints/{}/prices".format(ep["id"]),
+                   headers=viewer["headers"])
+    assert r.status_code == 200, r.text[:300]
+    prices = [row for row in r.json()["items"] if row["model"] == "vendor/m"]
+    assert len(prices) == 1, r.text[:300]
+    assert prices[0]["input_per_mtok"] == 0.7
+    r = post(client, admin,
+             "/ui/endpoints/{}/prices/{}/delete".format(ep["name"], prices[0]["id"]),
+             next="/ui/endpoints/" + ep["name"])
+    went(r, "/ui/endpoints/" + ep["name"])
+    r = client.get("/api/v1/endpoints/{}/prices".format(ep["id"]),
+                   headers=viewer["headers"])
+    assert r.status_code == 200, r.text[:300]
+    assert not [row for row in r.json()["items"] if row["model"] == "vendor/m"]
+    r = post(client, admin, "/ui/endpoints/{}/prices".format(ep["name"]),
+             model="vendor/m", input_per_mtok="abc", output_per_mtok="1.5",
+             cache_read_per_mtok="", next="/ui/endpoints/" + ep["name"])
+    refused(r, "/ui/endpoints/" + ep["name"])
+    r = client.get("/api/v1/endpoints/{}/prices".format(ep["id"]),
+                   headers=viewer["headers"])
+    assert not [row for row in r.json()["items"] if row["model"] == "vendor/m"]
+    r = post(client, member, "/ui/endpoints/{}/prices".format(ep["name"]),
+             model="vendor/m2", input_per_mtok="0.5", output_per_mtok="1.5",
+             cache_read_per_mtok="", next="/ui/endpoints/" + ep["name"])
+    refused(r, "/ui/endpoints/" + ep["name"])
+    r = client.get("/api/v1/endpoints/{}/prices".format(ep["id"]),
+                   headers=viewer["headers"])
+    assert not [row for row in r.json()["items"] if row["model"] == "vendor/m2"]
+
+
+def test_ac_86_project_pages_and_forms(client, store, new_user, new_agent,
+                                       new_project, new_ticket):
+    s = admin_scene(client, store, new_user, new_agent, new_project, new_ticket)
+    member, owner, viewer = s["member"], s["owner"], s["viewer"]
+    t = page(client, member, "/ui/projects")
+    row = row_of(t, "project", ">VIS<")
+    assert '<td class="open-count">2</td>' in row
+    assert '<td class="progress-count">1</td>' in row
+    row = row_of(t, "project", ">OTH<")
+    assert '<td class="open-count">1</td>' in row
+    assert '<td class="progress-count">0</td>' in row
+    assert "HID" not in t
+    t = page(client, owner, "/ui/projects")
+    row = row_of(t, "project", ">HID<")
+    assert '<td class="open-count">2</td>' in row
+    assert '<td class="progress-count">1</td>' in row
+    t = page(client, viewer, "/ui/projects/VIS")
+    assert "VIS" in t
+    for needle in ("default_requires_verdict", "default_min_tier",
+                   "default_max_attempts"):
+        assert needle in t, needle
+    assert forms(t) == ["/ui/logout"]
+    r = client.get("/ui/projects/HID", headers=ui(member),
+                   follow_redirects=False)
+    assert r.status_code == 404, (r.status_code, r.text[:300])
+    assert r.json()["error"]["code"] == "not_found"
+    pa = new_user(role="viewer")
+    with store.transaction("system") as tx:
+        tx.insert("project_permissions", {
+            "project_id": s["projects"]["VIS"]["id"],
+            "user_id": pa["id"], "role": "admin"})
+    t = page(client, pa, "/ui/projects/VIS")
+    for action in ("/ui/projects/VIS/edit", "/ui/projects/VIS/permissions",
+                   "/ui/projects/VIS/permissions/{}/delete".format(member["id"])):
+        assert action in forms(t), action
+    r = post(client, pa, "/ui/projects/VIS/edit", name="Renamed",
+             default_min_tier="3", status="paused",
+             next="/ui/projects/VIS")
+    went(r, "/ui/projects/VIS")
+    r = client.get("/api/v1/projects/VIS", headers=owner["headers"])
+    assert r.status_code == 200, r.text[:300]
+    assert r.json()["name"] == "Renamed"
+    assert r.json()["default_min_tier"] == 3
+    assert r.json()["status"] == "paused"
+    r = post(client, pa, "/ui/projects/VIS/permissions", user_id=member["id"],
+             role="viewer", next="/ui/projects/VIS")
+    went(r, "/ui/projects/VIS")
+    r = client.get("/api/v1/projects/VIS/permissions", headers=owner["headers"])
+    assert r.status_code == 200, r.text[:300]
+    perms = [row for row in r.json()["items"] if row["user_id"] == member["id"]]
+    assert len(perms) == 1 and perms[0]["role"] == "viewer"
+    r = post(client, pa, "/ui/projects/VIS/permissions", user_id=member["id"],
+             role="member", next="/ui/projects/VIS")
+    went(r, "/ui/projects/VIS")
+    r = client.get("/api/v1/projects/VIS/permissions", headers=owner["headers"])
+    assert r.status_code == 200, r.text[:300]
+    perms = [row for row in r.json()["items"] if row["user_id"] == member["id"]]
+    assert len(perms) == 1 and perms[0]["role"] == "member"
+    r = post(client, pa,
+             "/ui/projects/VIS/permissions/{}/delete".format(member["id"]),
+             next="/ui/projects/VIS")
+    went(r, "/ui/projects/VIS")
+    r = client.get("/api/v1/projects/VIS/permissions", headers=owner["headers"])
+    assert r.status_code == 200, r.text[:300]
+    assert not [row for row in r.json()["items"]
+                if row["user_id"] == member["id"]]
+    r = post(client, pa, "/ui/projects/VIS/permissions", user_id=member["id"],
+             role="owner", next="/ui/projects/VIS")
+    refused(r, "/ui/projects/VIS")
+    r = client.get("/api/v1/projects/VIS/permissions", headers=owner["headers"])
+    assert r.status_code == 200, r.text[:300]
+    assert not [row for row in r.json()["items"]
+                if row["user_id"] == member["id"]]
+    r = post(client, member, "/ui/projects/VIS/edit", name="By Member",
+             next="/ui/projects/VIS")
+    refused(r, "/ui/projects/VIS")
+    r = client.get("/api/v1/projects/VIS", headers=owner["headers"])
+    assert r.json()["name"] == "Renamed"
+    r = post(client, pa, "/ui/projects/OTH/edit", name="By PA",
+             next="/ui/projects/OTH")
+    refused(r, "/ui/projects/OTH")
+    r = client.get("/api/v1/projects/OTH", headers=owner["headers"])
+    assert r.status_code == 200, r.text[:300]
+    assert r.json()["name"] != "By PA"
+
+
+def test_ac_86_users_page_and_forms(client, store, new_user, new_agent,
+                                    new_project, new_ticket):
+    s = admin_scene(client, store, new_user, new_agent, new_project, new_ticket)
+    admin, member, owner = s["admin"], s["member"], s["owner"]
+    t = page(client, admin, "/ui/users")
+    r = client.get("/api/v1/users", headers=admin["headers"])
+    assert r.status_code == 200, r.text[:300]
+    users = r.json()["items"]
+    assert t.count('<tr class="user"') == len(users)
+    for user in users:
+        assert user["email"] in t, user["email"]
+    no_secret(t)
+    r = client.get("/ui/users", headers=ui(member), follow_redirects=False)
+    assert r.status_code == 403, (r.status_code, r.text[:300])
+    assert r.json()["error"]["code"] == "forbidden"
+    r = post(client, admin, "/ui/users", email="New@Example.com",
+             display_name="New <One>", password="correct-horse-battery",
+             role="member", next="/ui/users")
+    went(r, "/ui/users")
+    r = client.post("/api/v1/auth/login",
+                    json={"email": "new@example.com",
+                          "password": "correct-horse-battery"})
+    assert r.status_code == 200, r.text[:300]
+    r = client.get("/api/v1/users", headers=admin["headers"])
+    assert r.status_code == 200, r.text[:300]
+    created = [row for row in r.json()["items"]
+               if row["email"] == "new@example.com"]
+    assert len(created) == 1, r.text[:300]
+    uid = created[0]["id"]
+    t = page(client, admin, "/ui/users")
+    assert "New &lt;One&gt;" in t
+    r = post(client, admin, "/ui/users/{}/edit".format(uid), role="viewer",
+             next="/ui/users")
+    went(r, "/ui/users")
+    r = client.get("/api/v1/users", headers=admin["headers"])
+    assert r.status_code == 200, r.text[:300]
+    created = [row for row in r.json()["items"]
+               if row["email"] == "new@example.com"][0]
+    assert created["role"] == "viewer"
+    r = post(client, admin, "/ui/users/{}/edit".format(uid), is_active="false",
+             next="/ui/users")
+    went(r, "/ui/users")
+    r = client.get("/api/v1/users", headers=admin["headers"])
+    assert r.status_code == 200, r.text[:300]
+    created = [row for row in r.json()["items"]
+               if row["email"] == "new@example.com"][0]
+    assert created["is_active"] is False
+    tok = r_new_token(client, "new@example.com")
+    r = client.get("/api/v1/auth/me",
+                   headers={"Authorization": "Bearer " + tok})
+    assert r.status_code == 401, (r.status_code, r.text[:300])
+    r = post(client, admin, "/ui/users/{}/edit".format(uid), is_active="true",
+             next="/ui/users")
+    went(r, "/ui/users")
+    r = client.get("/api/v1/users", headers=admin["headers"])
+    assert r.status_code == 200, r.text[:300]
+    created = [row for row in r.json()["items"]
+               if row["email"] == "new@example.com"][0]
+    assert created["is_active"] is True
+    r = post(client, admin, "/ui/users", email="Boss@Example.com",
+             display_name="Boss", password="correct-horse-battery",
+             role="admin", next="/ui/users")
+    refused(r, "/ui/users")
+    r = client.get("/api/v1/users", headers=admin["headers"])
+    assert r.status_code == 200, r.text[:300]
+    assert not [row for row in r.json()["items"]
+                if row["email"] == "boss@example.com"]
+    r = post(client, admin, "/ui/users", email="Short@Example.com",
+             display_name="Short", password="short", role="member",
+             next="/ui/users")
+    refused(r, "/ui/users")
+    r = post(client, owner, "/ui/users/{}/edit".format(owner["id"]),
+             role="member", next="/ui/users")
+    refused(r, "/ui/users")
+    r = client.get("/api/v1/users", headers=admin["headers"])
+    assert r.status_code == 200, r.text[:300]
+    me = [row for row in r.json()["items"] if row["id"] == owner["id"]][0]
+    assert me["role"] == "owner"
+    n0 = len(r.json()["items"])
+    r = post(client, member, "/ui/users", email="M@Example.com",
+             display_name="M", password="correct-horse-battery",
+             role="member", next="/ui/users")
+    refused(r, "/ui/users")
+    r = client.get("/api/v1/users", headers=admin["headers"])
+    assert r.status_code == 200, r.text[:300]
+    assert len(r.json()["items"]) == n0
+
+
+def r_new_token(client, email):
+    r = client.post("/api/v1/auth/login",
+                    json={"email": email, "password": "correct-horse-battery"})
+    assert r.status_code == 200, r.text[:300]
+    return r.json()["token"]
+
+
+def test_ac_86_every_role_can_open_the_pages(client, store, new_user, new_agent,
+                                             new_project, new_ticket):
+    s = admin_scene(client, store, new_user, new_agent, new_project, new_ticket)
+    viewer = s["viewer"]
+    nobody = new_user(role="none")
+    for user in (viewer, nobody):
+        for url in ("/ui/costs", "/ui/agents", "/ui/endpoints",
+                    "/ui/projects", "/ui/tokens"):
+            t = page(client, user, url)
+            assert "HID" not in t, (user["email"], url)
+        r = client.get("/ui/users", headers=ui(user), follow_redirects=False)
+        assert r.status_code == 403, (user["email"], r.status_code)
+        assert r.json()["error"]["code"] == "forbidden"
+    for url in ("/ui/costs", "/ui/agents", "/ui/endpoints", "/ui/projects",
+                "/ui/tokens", "/ui/users", "/ui/agents/x", "/ui/endpoints/x",
+                "/ui/projects/VIS"):
+        r = client.get(url, follow_redirects=False)
+        to_login(r)
+    for url in ("/ui/tokens", "/ui/users"):
+        r = client.post(url, follow_redirects=False)
+        to_login(r)
+
+
+def test_ac_86_no_secret_and_no_work_form_on_any_page(client, store, new_user,
+                                                      new_agent, new_project,
+                                                      new_ticket):
+    s = admin_scene(client, store, new_user, new_agent, new_project, new_ticket)
+    owner = s["owner"]
+    vis = s["projects"]["VIS"]
+    t = new_ticket(vis, title="the run ticket")
+    agent = new_agent()
+    run = claim(client, agent, t)
+    complete(client, agent, run)
+    r = client.get("/api/v1/endpoints", headers=owner["headers"])
+    assert r.status_code == 200, r.text[:300]
+    ep = [row for row in r.json()["items"]
+          if row["name"].startswith("fixture-endpoint")][0]
+    urls = ["/ui/activity", "/ui/tickets", "/ui/tickets/new",
+            "/ui/tickets/{}".format(t["ref"]),
+            "/ui/tickets/{}/edit".format(t["ref"]), "/ui/costs", "/ui/agents",
+            "/ui/agents/" + agent_name(client, owner, agent),
+            "/ui/endpoints", "/ui/endpoints/" + ep["name"], "/ui/projects",
+            "/ui/projects/VIS", "/ui/users", "/ui/tokens"]
+    for url in urls:
+        r = client.get(url, headers=ui(owner), follow_redirects=False)
+        assert r.status_code == 200, (url, r.status_code, r.text[:300])
+        no_secret(r.text)
+        for m in re.finditer(r'<form\b[^>]*>', r.text):
+            am = re.search(r'action="([^"]*)"', m.group(0))
+            assert am, m.group(0)
+            for word in ("claim", "complete", "fail", "heartbeat", "usage"):
+                assert word not in am.group(1), (url, am.group(1))
+        assert "hx-post" not in r.text
+        for attr in ("src", "href", "action", "hx-get"):
+            for value in re.findall(attr + r'="([^"]+)"', r.text):
+                if value.startswith("/ui/"):
+                    continue
+                assert value.startswith("/artifacts/") or \
+                    value.startswith("/artifact"), (url, attr, value)

@@ -40,11 +40,12 @@ def list_runs(principal: Principal = Depends(get_principal),
               verification_state: str | None = Query(None,
                                                      pattern=VERIFICATION_STATE),
               mismatch: bool | None = None,
+              awaiting: str | None = Query(None, pattern="^(check|verdict)$"),
               limit: int = Query(50, ge=1, le=200),
               cursor: str | None = None) -> dict:
     return service.list_runs(runtime.get_store(), principal,
                              ticket_id, project_id, agent_id, state,
-                             verification_state, mismatch, limit, cursor)
+                             verification_state, mismatch, awaiting, limit, cursor)
 
 
 @router.get("/runs/{run_id}")

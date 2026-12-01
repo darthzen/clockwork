@@ -104,6 +104,5 @@ def check_result(run_id: str, body: CheckResultBody,
 @router.post("/runs/{run_id}/verdict", status_code=201)
 def verdict(run_id: str, body: VerdictBody,
             principal: Principal = Depends(get_principal)) -> dict:
-    d = body.model_dump()
     return signal_service.record_verdict(runtime.get_store(), principal, run_id,
-                                  d["passed"], d["score"], d["notes"])
+                                  body.passed, body.score, body.notes)

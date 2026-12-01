@@ -281,14 +281,10 @@ def test_ac_31_ticket_events(client, new_user, new_project):
     assert len(page["items"]) == 3
 
     # a none grant: 404, compared with a truly missing ticket
-    other2 = new_project(key="T2")
-    to_r = create_ticket(client, o["headers"], other2["id"])
-    assert to_r.status_code == 201, to_r.text
-    to = to_r.json()
     r = client.get("/api/v1/tickets/{}/events".format(t["id"]),
                    headers=none_user["headers"])
     r404 = expect_error(r, 404, "not_found")
-    r_missing = client.get("/api/v1/tickets/{}/events".format(to["id"]),
+    r_missing = client.get("/api/v1/tickets/{}/events".format("0" * 26),
                            headers=none_user["headers"])
     expect_error(r_missing, 404, "not_found")
     assert r404 == r_missing.json()

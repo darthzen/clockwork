@@ -821,6 +821,43 @@ def test_ac_26_patch_in_every_status(client, new_user, new_project, new_agent,
                    for x in named_fields(b)), (field, named_fields(b))
 
 
+def test_ac_26_patch_array_rules(client, new_user, new_project, new_agent):
+    m, n, admin, proj, t = _patch_setup(client, new_user, new_project,
+                                        new_agent)
+    before = assert_get_ticket(client.get("/api/v1/tickets/{}".format(t["id"]),
+                                          headers=n["headers"]).json())
+    before_body = {k: before[k] for k in TICKET_KEYS}
+    events_before = events_of(client, n["headers"], t["id"])
+
+    r = _patch(client, n["headers"], t["id"], {"labels": ["Bad"]})
+    b = expect_error(r, 422, "validation_failed")
+    assert any(x == "labels" or x.startswith("labels.")
+               for x in named_fields(b)), named_fields(b)
+
+    r = _patch(client, n["headers"], t["id"],
+               {"labels": ["ok"] + ["l{}".format(i) for i in range(20)]})
+    b = expect_error(r, 422, "validation_failed")
+    assert any(x == "labels" or x.startswith("labels.")
+               for x in named_fields(b)), named_fields(b)
+
+    r = _patch(client, n["headers"], t["id"],
+               {"depends_on": ["0" * 26] * 51})
+    b = expect_error(r, 422, "validation_failed")
+    assert any(x == "depends_on" or x.startswith("depends_on.")
+               for x in named_fields(b)), named_fields(b)
+
+    after = assert_get_ticket(client.get("/api/v1/tickets/{}".format(t["id"]),
+                                         headers=n["headers"]).json())
+    for key in TICKET_KEYS:
+        assert after[key] == before_body[key], key
+    assert len(events_of(client, n["headers"], t["id"])) == len(events_before)
+
+    # control: a valid label is 200
+    r = _patch(client, n["headers"], t["id"], {"labels": ["ok"]})
+    assert r.status_code == 200, r.text
+    assert assert_ticket(r.json())["labels"] == ["ok"]
+
+
 # --- AC-27: no agent may PATCH (D13) -----------------------------------------
 
 

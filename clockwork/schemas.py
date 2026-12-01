@@ -222,12 +222,12 @@ class TicketPatchBody(_Base):
     parent_id: str | None = None
     due_at: datetime | None = None
     estimate: float | None = Field(default=None, ge=0)
-    labels: Annotated[list[str] | None, BeforeValidator(_no_null)] = Annotated[
-        list[Annotated[str, Field(pattern=LABEL_PATTERN)]], Field(default=None,
-        max_length=20)]
-    depends_on: Annotated[list[str] | None, BeforeValidator(_no_null)] = Annotated[
-        list[Annotated[str, Field(min_length=1)]], Field(default=None,
-        max_length=50)]
+    labels: Annotated[
+        list[Annotated[str, Field(pattern=LABEL_PATTERN)]] | None,
+        BeforeValidator(_no_null)] = Field(default=None, max_length=20)
+    depends_on: Annotated[
+        list[Annotated[str, Field(min_length=1)]] | None,
+        BeforeValidator(_no_null)] = Field(default=None, max_length=50)
     assignee_agent_id: str | None = None
     machine_check_command: str | None = Field(default=None, min_length=1,
                                               max_length=4000)

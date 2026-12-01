@@ -1,4 +1,5 @@
 """WP-14: the web UI routes of 7. Job B1: frame, login, activity."""
+import json
 from datetime import datetime
 from pathlib import Path
 
@@ -10,6 +11,7 @@ from starlette.templating import Jinja2Templates
 from clockwork import clock, runtime
 from clockwork.api.deps import get_principal
 from clockwork.auth import Principal
+from clockwork.auth import RANK
 from clockwork.errors import ApiError
 from clockwork.services import events as event_service
 from clockwork.services import runs as run_service
@@ -305,3 +307,119 @@ def tickets(request: Request):
         return _to_login()
     return _render(request, principal, "tickets.html",
                    **_tickets(principal, _ticket_params(request)))
+
+
+ACTIONS = {
+    "block": ("open", "in_progress"),
+    "unblock": ("blocked",),
+    "cancel": ("open", "in_progress", "in_review", "blocked",
+               "needs_human"),
+    "reopen": ("done", "needs_human", "cancelled"),
+}
+
+
+def _summary(detail: dict) -> str:
+    return ", ".join("{}={}".format(k, v)
+                     for k, v in sorted(detail.items()))[:120]
+
+
+def _ticket(principal: Principal, ref: str) -> dict:
+    store = runtime.get_store()
+    ticket = ticket_service.get_ticket(store, principal, ref)
+    comments = list(reversed(
+        ticket_service.list_comments(store, principal, ref, 200,
+                                     None)["items"]))
+    events = event_service.list_ticket_events(store, principal, ref, 200,
+                                              None)["items"]
+    role = project_service.my_role(store, principal,
+                                   ticket["project_id"])
+    same_project = ticket_service.list_tickets(
+        store, principal,
+        {"statuses": None, "project_id": ticket["project_id"]},
+        200, None)["items"]
+    by_id = {t["id"]: (t["ref"], t["status"]) for t in same_project}
+    agents = agent_service.list_agents(store, principal, None, None, 200,
+                                       None)["items"]
+    agent_names = {a["id"]: a["name"] for a in agents}
+
+    depends = []
+    for dep in ticket["depends_on"]:
+        if dep in by_id:
+            depends.append(by_id[dep])
+        else:
+            depends.append((dep, ""))
+    parent = by_id.get(ticket["parent_id"]) if ticket["parent_id"] \
+        else None
+    assignee = agent_names.get(ticket["assignee_agent_id"] or "", "")
+
+    runs = []
+    for run in ticket["runs"]:
+        run = dict(run)
+        if run["cost_verified_usd"] is not None:
+            run["source"] = "verified"
+        elif run["cost_reported_usd"] is not None:
+            run["source"] = "reported"
+        else:
+            run["source"] = "computed"
+        run["parameters_text"] = json.dumps(run["parameters"],
+                                            sort_keys=True)
+        run["links"] = [{"label": a["label"], "url": a["url"],
+                         "is_link": a["url"].startswith("http://")
+                         or a["url"].startswith("https://")}
+                        for a in run["artifacts"]]
+        runs.append(run)
+
+    events = [{"kind": e["kind"], "time": e["created_at"],
+               "actor": e["created_by"], "summary": _summary(e["detail"])}
+              for e in events]
+
+    status = ticket["status"]
+    actions = [name for name, statuses in ACTIONS.items()
+               if status in statuses]
+    running_run = None
+    if status == "in_progress":
+        running_run = next((r for r in ticket["runs"]
+                            if r["state"] == "running"), None)
+    review_run = None
+    if status == "in_review":
+        review_run = next((r for r in ticket["runs"]
+                           if r["id"] == ticket["claimant_run_id"]),
+                          None)
+    show_verdict = review_run is not None and review_run["verdict"] is None
+    show_check = (review_run is not None
+                  and review_run["machine_check_command"] is not None
+                  and review_run["check_result"] is None)
+
+    return {
+        "ticket": ticket,
+        "comments": comments,
+        "events": events,
+        "depends": depends,
+        "parent": parent,
+        "assignee": assignee,
+        "runs": runs,
+        "can_write": RANK[role] >= RANK["member"],
+        "actions": actions,
+        "running_run": running_run,
+        "review_run": review_run,
+        "show_verdict": show_verdict,
+        "show_check": show_check,
+    }
+
+
+@router.get("/tickets/{ref}")
+def ticket_detail(request: Request, ref: str):
+    principal = _session(request)
+    if principal is None:
+        return _to_login()
+    return _render(request, principal, "ticket_detail.html",
+                   **_ticket(principal, ref))
+
+
+@router.get("/fragments/tickets/{ref}")
+def ticket_fragment(request: Request, ref: str):
+    principal = _session(request)
+    if principal is None:
+        return _to_login()
+    return _render(request, principal, "fragments/ticket.html",
+                   **_ticket(principal, ref))

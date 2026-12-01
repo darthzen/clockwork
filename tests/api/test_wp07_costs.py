@@ -465,3 +465,229 @@ def test_ac_34_local_run_costs(store):
         assert value["cost_usd"] == pytest.approx(0.00875, abs=1e-8)
         assert value["cost_reported_usd"] is None
         assert value["verification_state"] == "not_applicable"
+
+
+def _seeded_83(store):
+    """The 8.3 run, finished, with its reported values on the row."""
+    return seed(store, state="completed", price=PRICE_83, run_columns={
+        "tokens_input": 12500, "tokens_output": 3200, "tokens_cache_read": 8000,
+        "cost_reported_usd": 0.01145, "model_used_reported": "vendor/model-x",
+    })
+
+
+def _add_83_gens(tx, run):
+    add_gen(tx, run, "gen-aaa", model="vendor/model-x", cost=0.00310,
+            tokens=(3000, 800, 2000))
+    add_gen(tx, run, "gen-bbb", model="vendor/model-x", cost=0.00295,
+            tokens=(3000, 800, 2000))
+    add_gen(tx, run, "gen-ccc", model="vendor/model-x", cost=0.00286,
+            tokens=(3000, 800, 2000))
+    add_gen(tx, run, "gen-ddd", model="vendor/model-x", cost=0.00270,
+            tokens=(3000, 800, 2000))
+
+
+def test_ac_35_no_generations_is_failed(store):
+    clock.set_for_tests(T)
+    seeded = _seeded_83(store)
+    with store.transaction("system") as tx:
+        tx.get("runs", {"id": seeded["run"]["id"]})
+    returned = call_rollup(store, seeded)
+    row = run_row(store, seeded)
+    for value in (returned, row):
+        assert value["verification_state"] == "failed"
+        assert value["verification_error"] == "no generation ids reported"
+        assert value["cost_verified_usd"] is None
+        assert value["verified_at"] is None
+        assert value["cost_usd"] == pytest.approx(0.01145, abs=1e-8)
+    rows = events(store, seeded)
+    assert len(rows) == 1
+    assert rows[0]["kind"] == "cost_verified"
+    assert rows[0]["run_id"] == seeded["run"]["id"]
+    assert rows[0]["detail"] == {"verification_state": "failed",
+                                 "mismatch": False, "mismatch_reasons": []}
+
+
+def test_ac_35_any_pending_keeps_pending(store):
+    clock.set_for_tests(T)
+    seeded = _seeded_83(store)
+    with store.transaction("system") as tx:
+        run = tx.get("runs", {"id": seeded["run"]["id"]})
+        add_gen(tx, run, "gen-aaa", state="pending")
+        add_gen(tx, run, "gen-bbb", model="vendor/model-x", cost=0.00310,
+                tokens=(3000, 800, 2000))
+        add_gen(tx, run, "gen-ccc", model="vendor/model-x", cost=0.00295,
+                tokens=(3000, 800, 2000))
+    returned = call_rollup(store, seeded)
+    row = run_row(store, seeded)
+    for value in (returned, row):
+        assert value["verification_state"] == "pending"
+        assert value["verification_error"] is None
+        assert value["cost_verified_usd"] is None
+        assert value["model_used_verified"] is None
+        assert value["tokens_input_verified"] is None
+        assert value["tokens_output_verified"] is None
+        assert value["tokens_cache_read_verified"] is None
+        assert value["verified_at"] is None
+        assert value["models_verified"] == []
+    assert events(store, seeded) == []
+
+
+def test_ac_35_any_failed_is_failed(store):
+    clock.set_for_tests(T)
+    seeded = _seeded_83(store)
+    with store.transaction("system") as tx:
+        run = tx.get("runs", {"id": seeded["run"]["id"]})
+        add_gen(tx, run, "gen-aaa", state="failed")
+        add_gen(tx, run, "gen-bbb", model="vendor/model-x", cost=0.00310,
+                tokens=(3000, 800, 2000))
+        add_gen(tx, run, "gen-ccc", model="vendor/model-x", cost=0.00295,
+                tokens=(3000, 800, 2000))
+    returned = call_rollup(store, seeded)
+    row = run_row(store, seeded)
+    for value in (returned, row):
+        assert value["verification_state"] == "failed"
+        assert value["verification_error"] == "1 of 3 generation records unavailable"
+        assert value["cost_verified_usd"] is None
+    rows = events(store, seeded)
+    assert len(rows) == 1
+    assert rows[0]["kind"] == "cost_verified"
+
+
+def test_ac_35_all_verified_is_8_3(store):
+    clock.set_for_tests(T)
+    seeded = _seeded_83(store)
+    with store.transaction("system") as tx:
+        run = tx.get("runs", {"id": seeded["run"]["id"]})
+        _add_83_gens(tx, run)
+    returned = call_rollup(store, seeded)
+    row = run_row(store, seeded)
+    for value in (returned, row):
+        assert value["verification_state"] == "verified"
+        assert value["cost_verified_usd"] == pytest.approx(0.01161, abs=1e-8)
+        assert value["cost_reported_usd"] == pytest.approx(0.01145, abs=1e-8)
+        assert value["cost_computed_usd"] == pytest.approx(0.01145, abs=1e-8)
+        # spec lines 143-145: the verified cost is the effective cost.
+        assert value["cost_usd"] == pytest.approx(0.01161, abs=1e-8)
+        assert value["mismatch"] is False
+        assert value["mismatch_reasons"] == []
+        assert value["model_used_verified"] == "vendor/model-x"
+        assert value["model_used"] == "vendor/model-x"
+        assert value["models_verified"] == ["vendor/model-x"]
+        assert value["tokens_input_verified"] == 12000
+        assert value["tokens_output_verified"] == 3200
+        assert value["tokens_cache_read_verified"] == 8000
+        assert value["verified_at"] == T
+        assert value["verification_error"] is None
+        # the reported token counts are untouched by the roll-up.
+        assert value["tokens_input"] == 12500
+    rows = events(store, seeded)
+    assert len(rows) == 1
+    assert rows[0]["kind"] == "cost_verified"
+    assert rows[0]["detail"] == {"verification_state": "verified",
+                                 "mismatch": False, "mismatch_reasons": []}
+
+
+def test_ac_35_rollup_is_idempotent(store):
+    clock.set_for_tests(T)
+    seeded = _seeded_83(store)
+    with store.transaction("system") as tx:
+        run = tx.get("runs", {"id": seeded["run"]["id"]})
+        _add_83_gens(tx, run)
+    first = call_rollup(store, seeded)
+    second = call_rollup(store, seeded)
+    for column in ("verification_state", "cost_verified_usd", "cost_usd",
+                   "model_used_verified", "models_verified", "verified_at",
+                   "tokens_input_verified"):
+        assert second[column] == first[column]
+    assert len(events(store, seeded)) == 1
+
+
+def test_ac_35_model_with_highest_summed_cost(store):
+    clock.set_for_tests(T)
+    seeded = _seeded_83(store)
+    with store.transaction("system") as tx:
+        run = tx.get("runs", {"id": seeded["run"]["id"]})
+        add_gen(tx, run, "gen-aaa", model="b-model", cost=0.002)
+        add_gen(tx, run, "gen-bbb", model="b-model", cost=0.002)
+        add_gen(tx, run, "gen-ccc", model="a-model", cost=0.003)
+    returned = call_rollup(store, seeded)
+    row = run_row(store, seeded)
+    for value in (returned, row):
+        # 0.004 beats 0.003.
+        assert value["model_used_verified"] == "b-model"
+        assert value["models_verified"] == ["a-model", "b-model"]
+        assert value["cost_verified_usd"] == pytest.approx(0.007, abs=1e-8)
+        # the run reported vendor/model-x and 0.01145: both disagree.
+        assert value["mismatch"] is True
+        assert value["mismatch_reasons"] == ["model", "cost"]
+    rows = events(store, seeded)
+    assert len(rows) == 1
+    assert rows[0]["detail"]["mismatch"] is True
+    assert rows[0]["detail"]["mismatch_reasons"] == ["model", "cost"]
+    # a tie goes to the alphabetically first name.
+    seeded2 = _seeded_83(store)
+    with store.transaction("system") as tx:
+        run = tx.get("runs", {"id": seeded2["run"]["id"]})
+        add_gen(tx, run, "gen-aaa", model="b-model", cost=0.002)
+        add_gen(tx, run, "gen-bbb", model="a-model", cost=0.002)
+    returned = call_rollup(store, seeded2)
+    assert returned["model_used_verified"] == "a-model"
+    assert returned["models_verified"] == ["a-model", "b-model"]
+
+
+def test_ac_35_rollup_tracks_the_current_rows(store):
+    clock.set_for_tests(T)
+    seeded = _seeded_83(store)
+    with store.transaction("system") as tx:
+        run = tx.get("runs", {"id": seeded["run"]["id"]})
+        _add_83_gens(tx, run)
+    call_rollup(store, seeded)
+    assert run_row(store, seeded)["verification_state"] == "verified"
+    # one generation goes back to pending: the roll-up follows the rows.
+    rows = gens(store, seeded)
+    with store.transaction("system") as tx:
+        tx.update("run_generations", {"id": rows[0]["id"]}, {"state": "pending"})
+    returned = call_rollup(store, seeded)
+    row = run_row(store, seeded)
+    for value in (returned, row):
+        assert value["verification_state"] == "pending"
+        assert value["cost_verified_usd"] is None
+        assert value["verified_at"] is None
+        assert value["model_used_verified"] is None
+        assert value["cost_usd"] == pytest.approx(0.01145, abs=1e-8)
+    # pending is not a terminal state: still exactly one event.
+    assert len(events(store, seeded)) == 1
+    # a run that failed with no generations is repaired by one verified record.
+    seeded2 = _seeded_83(store)
+    call_rollup(store, seeded2)
+    assert run_row(store, seeded2)["verification_state"] == "failed"
+    with store.transaction("system") as tx:
+        run = tx.get("runs", {"id": seeded2["run"]["id"]})
+        add_gen(tx, run, "gen-aaa", model="vendor/model-x", cost=0.00310,
+                tokens=(3000, 800, 2000))
+    returned = call_rollup(store, seeded2)
+    assert returned["verification_state"] == "verified"
+    assert run_row(store, seeded2)["verification_state"] == "verified"
+    assert len(events(store, seeded2)) == 2
+
+
+def test_ac_35_not_finished_or_not_openrouter(store):
+    clock.set_for_tests(T)
+    # a running run stays pending even with verified generations.
+    seeded = seed(store, state="running", price=PRICE_83)
+    with store.transaction("system") as tx:
+        run = tx.get("runs", {"id": seeded["run"]["id"]})
+        _add_83_gens(tx, run)
+    returned = call_rollup(store, seeded)
+    row = run_row(store, seeded)
+    for value in (returned, row):
+        assert value["verification_state"] == "pending"
+    assert events(store, seeded) == []
+    # a local endpoint is not openrouter: not applicable.
+    seeded2 = seed(store, kind="local", provider_api="none",
+                   per_gpu_hour_usd=0.35, state="completed")
+    returned = call_rollup(store, seeded2)
+    row = run_row(store, seeded2)
+    for value in (returned, row):
+        assert value["verification_state"] == "not_applicable"
+    assert events(store, seeded2) == []

@@ -24,6 +24,7 @@ from clockwork.services import users as user_service
 from clockwork.services import agents as agent_service
 from clockwork.services import projects as project_service
 from clockwork.services import signals as signal_service
+from clockwork.schemas import AgentPatchBody
 from clockwork.schemas import (BlockBody, CheckResultBody, CommentBody,
                                TokenCreateBody, UserCreateBody, UserPatchBody,
                                ReleaseBody, TicketCreateBody,
@@ -865,3 +866,83 @@ def agents_page(request: Request):
                 if m["pass_rate"] is not None else "-"
         agents.append(a)
     return _render(request, principal, "agents.html", agents=agents)
+
+
+def _agent(principal: Principal, name: str) -> dict:
+    store = runtime.get_store()
+    agent = agent_service.get_agent(store, principal, name)
+    is_admin = principal.row["role"] in ("admin", "owner")
+    if is_admin:
+        tokens = user_service.list_tokens(store, principal, 200, None,
+                                          "agent:" + agent["id"])["items"]
+        endpoints = agent_service.list_endpoints(store, principal, 200,
+                                                 None)["items"]
+    else:
+        tokens = []
+        endpoints = []
+    agent["parameters_json"] = json.dumps(agent.get("parameters") or {},
+                                          sort_keys=True)
+    agent["tools_text"] = ", ".join(agent.get("tools") or [])
+    return {"agent": agent, "is_admin": is_admin, "tokens": tokens,
+            "endpoints": endpoints}
+
+
+@router.get("/agents/{name}")
+def agent_detail(request: Request, name: str):
+    principal = _session(request)
+    if principal is None:
+        return _to_login()
+    context = _agent(principal, name)
+    return _render(request, principal, "agent_detail.html", new_token=None,
+                   **context)
+
+
+@router.post("/agents/{name}/edit")
+def agent_edit(request: Request, name: str, endpoint_id: str = Form(""),
+               model: str = Form(""), parameters: str = Form(""),
+               tools: str = Form(""), tier: str = Form(""),
+               is_active: str = Form(""), next: str = Form("")):
+    def fn(store, principal):
+        changes = {}
+        if endpoint_id:
+            changes["endpoint_id"] = endpoint_id
+        if model:
+            changes["model"] = model
+        if parameters:
+            changes["parameters"] = json.loads(parameters)
+        if tools:
+            changes["tools"] = [t.strip() for t in tools.split(",")]
+        if tier:
+            changes["tier"] = tier
+        if is_active in ("true", "false"):
+            changes["is_active"] = is_active == "true"
+        body = AgentPatchBody(**changes)
+        return agent_service.patch_agent(store, principal, name,
+                                         body.model_dump(exclude_unset=True))
+    return _act(request, _next(next), _next(next), fn)
+
+
+@router.post("/agents/{agent_name}/tokens")
+def agent_tokens_create(request: Request, agent_name: str, name: str = Form("")):
+    principal = _session(request)
+    if principal is None:
+        return _to_login()
+    context = _agent(principal, agent_name)
+    try:
+        body = TokenCreateBody(name=name)
+    except ValidationError as err:
+        e = err.errors()[0]
+        text = ".".join(str(part) for part in e["loc"]) + ": " + e["msg"]
+        return RedirectResponse(
+            _with_error("/ui/agents/" + agent_name, text), status_code=303)
+    try:
+        result = user_service.create_token(runtime.get_store(), principal,
+                                           body.name, body.expires_at,
+                                           "agent:" + context["agent"]["id"])
+    except ApiError as err:
+        return RedirectResponse(
+            _with_error("/ui/agents/" + agent_name, err.message),
+            status_code=303)
+    context = _agent(principal, agent_name)
+    return _render(request, principal, "agent_detail.html",
+                   new_token=result["token"], **context)

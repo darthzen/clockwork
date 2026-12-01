@@ -78,24 +78,25 @@ def price_dict(model, input_per_mtok, output_per_mtok, cache_read_per_mtok):
 
 
 def seed(store, *, kind="cloud", provider_api="openrouter", per_gpu_hour_usd=None,
-         gpu_count=1, state="running", price=None, run_columns=None):
+         gpu_count=1, state="running", price=None, run_columns=None, key="CWP",
+         endpoint_name="wp07-endpoint", agent_name="worker-1"):
     """One project, ticket, endpoint, agent and run, in one transaction.
 
     ``price`` is ``(model, input_per_mtok, output_per_mtok, cache_read_per_mtok)``
     and adds one model_prices row. Returns the rows the tests need.
     """
     with store.transaction("system") as tx:
-        project = make_project(tx, key="CWP")
+        project = make_project(tx, key=key)
         ticket = make_ticket(tx, project)
         endpoint = tx.insert("model_endpoints", {
             "id": ids.new_id(),
-            "name": "wp07-endpoint",
+            "name": endpoint_name,
             "kind": kind,
             "provider_api": provider_api,
             "per_gpu_hour_usd": per_gpu_hour_usd,
             "gpu_count": gpu_count,
         })
-        agent = make_agent(tx, endpoint)
+        agent = make_agent(tx, endpoint, name=agent_name)
         run = make_run(tx, ticket, agent, endpoint, state=state)
         if run_columns:
             run = tx.update("runs", {"id": run["id"]}, run_columns)
@@ -467,12 +468,20 @@ def test_ac_34_local_run_costs(store):
         assert value["verification_state"] == "not_applicable"
 
 
+_seeded_83_counter = 0
+
+
 def _seeded_83(store):
     """The 8.3 run, finished, with its reported values on the row."""
-    return seed(store, state="completed", price=PRICE_83, run_columns={
-        "tokens_input": 12500, "tokens_output": 3200, "tokens_cache_read": 8000,
-        "cost_reported_usd": 0.01145, "model_used_reported": "vendor/model-x",
-    })
+    global _seeded_83_counter
+    _seeded_83_counter += 1
+    return seed(store, state="completed", price=PRICE_83, key="CWP{}".format(_seeded_83_counter),
+                endpoint_name="wp07-endpoint-{}".format(_seeded_83_counter),
+                agent_name="worker-{}".format(_seeded_83_counter),
+                run_columns={
+                    "tokens_input": 12500, "tokens_output": 3200, "tokens_cache_read": 8000,
+                    "cost_reported_usd": 0.01145, "model_used_reported": "vendor/model-x",
+                })
 
 
 def _add_83_gens(tx, run):
@@ -685,7 +694,8 @@ def test_ac_35_not_finished_or_not_openrouter(store):
     assert events(store, seeded) == []
     # a local endpoint is not openrouter: not applicable.
     seeded2 = seed(store, kind="local", provider_api="none",
-                   per_gpu_hour_usd=0.35, state="completed")
+                   per_gpu_hour_usd=0.35, state="completed", key="CWL",
+                   endpoint_name="wp07-endpoint-local", agent_name="worker-local")
     returned = call_rollup(store, seeded2)
     row = run_row(store, seeded2)
     for value in (returned, row):

@@ -374,3 +374,103 @@ def test_ac_82_dependencies_and_parent(client, store, new_user, new_agent,
         assert needle in h, (needle, h[:400])
     for ref in (t2["ref"], t3["ref"]):
         assert 'href="/ui/tickets/{}">'.format(ref) in h, ref
+
+
+def test_ac_84_viewer_sees_no_form(client, store, new_user, new_agent,
+                                   new_project, new_ticket):
+    s = story(client, store, new_user, new_agent, new_project, new_ticket)
+    t = page(client, s["viewer"], "/ui/tickets/VIS-001")
+    assert "VIS-001" in t
+    for sid in ("header", "description", "check", "runs", "comments",
+                "history"):
+        assert '<section id="{}"'.format(sid) in t, sid
+    assert forms(t) == ["/ui/logout"]
+    assert 'id="actions"' not in t
+    assert "<textarea" not in t
+    assert 'href="/ui/tickets/VIS-001/edit"' not in t
+    viewer2 = new_user(role="viewer")
+    with store.transaction("system") as tx:
+        tx.insert("project_permissions", {
+            "project_id": s["projects"]["VIS"]["id"],
+            "user_id": viewer2["id"], "role": "member"})
+    t = page(client, viewer2, "/ui/tickets/VIS-001")
+    assert 'id="actions"' in t
+    member2 = new_user(role="member")
+    with store.transaction("system") as tx:
+        tx.insert("project_permissions", {
+            "project_id": s["projects"]["VIS"]["id"],
+            "user_id": member2["id"], "role": "viewer"})
+    t = page(client, member2, "/ui/tickets/VIS-001")
+    assert 'id="actions"' not in t
+
+
+def test_ac_84_forms_follow_the_status(client, store, new_user, new_agent,
+                                       new_project, new_ticket):
+    s = story(client, store, new_user, new_agent, new_project, new_ticket)
+    vis = s["projects"]["VIS"]
+    expected = {
+        "open": {"block", "cancel", "comments"},
+        "in_progress": {"block", "cancel", "comments", "release"},
+        "in_review": {"cancel", "comments", "verdict", "check-result"},
+        "blocked": {"unblock", "cancel", "comments"},
+        "needs_human": {"cancel", "reopen", "comments"},
+        "done": {"reopen", "comments"},
+        "cancelled": {"reopen", "comments"},
+    }
+    for status in ("open", "in_progress", "in_review", "blocked",
+                   "needs_human", "done", "cancelled"):
+        fields = {"title": "status " + status}
+        if status == "in_review":
+            fields["machine_check_command"] = "pytest -q"
+        t = new_ticket(vis, status=status, **fields)
+        if status == "in_progress":
+            agent = new_agent()
+            claim(client, agent, t)
+        if status == "in_review":
+            agent = new_agent()
+            run = claim(client, agent, t)
+            complete(client, agent, run)
+        p = page(client, s["member"], "/ui/tickets/{}".format(t["ref"]))
+        assert 'href="/ui/tickets/{}/edit"'.format(t["ref"]) in p
+        actions = set()
+        for action in forms(p):
+            m = re.match(r"^/ui/tickets/[^/]+/([a-z-]+)$", action)
+            if m:
+                actions.add(m.group(1))
+            else:
+                assert re.match(r"^/ui/runs/[^/]+/([a-z-]+)$", action), action
+        assert actions == expected[status], (status, actions)
+        for m in re.finditer(r"<form\b[^>]*>", p):
+            tag = m.group(0)
+            if 'method="post"' in tag and 'action="/ui/logout"' not in tag:
+                assert ('<input type="hidden" name="next" '
+                        'value="/ui/tickets/{}"').format(t["ref"]) in tag, tag
+    t = new_ticket(vis, status="in_review", title="no check",
+                   machine_check_command=None)
+    agent = new_agent()
+    run = claim(client, agent, t)
+    complete(client, agent, run)
+    p = page(client, s["member"], "/ui/tickets/{}".format(t["ref"]))
+    assert "check-result" not in p
+
+
+def test_ac_84_no_form_works_a_ticket(client, store, new_user, new_agent,
+                                      new_project, new_ticket):
+    s = story(client, store, new_user, new_agent, new_project, new_ticket)
+    vis = s["projects"]["VIS"]
+    for status in ("open", "in_progress", "in_review", "blocked",
+                   "needs_human", "done", "cancelled"):
+        fields = {"title": "d9 " + status}
+        if status == "in_review":
+            fields["machine_check_command"] = "pytest -q"
+        t = new_ticket(vis, status=status, **fields)
+        if status in ("in_progress", "in_review"):
+            agent = new_agent()
+            run = claim(client, agent, t)
+            if status == "in_review":
+                complete(client, agent, run)
+        p = page(client, s["member"], "/ui/tickets/{}".format(t["ref"]))
+        for action in forms(p):
+            for word in ("claim", "complete", "fail", "heartbeat", "usage"):
+                assert word not in action, (status, action)
+        assert "hx-post" not in p

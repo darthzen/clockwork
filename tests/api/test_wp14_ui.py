@@ -124,3 +124,137 @@ def scene(client, store, new_user, new_agent, new_project, new_ticket):
         "agents": agents,
         "runs": runs,
     }
+
+
+# --- AC-78: the session -------------------------------------------------------
+
+def test_ac_78_no_session_redirects(client, new_agent, new_user):
+    for url in ("/ui/activity", "/ui/tickets", "/ui/",
+                "/ui/fragments/activity", "/ui/fragments/tickets"):
+        r = client.get(url, follow_redirects=False)
+        to_login(r)
+    r = client.post("/ui/logout", follow_redirects=False)
+    to_login(r)
+    r = client.get("/ui/activity",
+                   headers={"Cookie": "cwk_session=cwk_nonsense"},
+                   follow_redirects=False)
+    to_login(r)
+    agent = new_agent()
+    r = client.get("/ui/activity",
+                   headers={"Cookie": "cwk_session=" + agent["token"]},
+                   follow_redirects=False)
+    to_login(r)
+    inactive = new_user(is_active=False)
+    r = client.get("/ui/activity", headers=ui(inactive),
+                   follow_redirects=False)
+    to_login(r)
+
+
+def test_ac_78_login_page_is_public(client):
+    r = client.get("/ui/login", follow_redirects=False)
+    assert r.status_code == 200, r.text[:300]
+    assert r.headers["content-type"].startswith("text/html")
+    for needle in ('method="post"', 'action="/ui/login"', 'name="email"',
+                   'name="password"', 'type="password"'):
+        assert needle in r.text, needle
+    assert 'href="/ui/tickets"' not in r.text
+
+
+def test_ac_78_login_sets_cookie(client, new_user):
+    user = new_user()
+    r = client.post("/ui/login",
+                    data={"email": user["email"], "password": user["password"]},
+                    follow_redirects=False)
+    assert r.status_code == 303, r.text[:300]
+    assert r.headers["location"] == "/ui/activity", r.headers["location"]
+    c = r.headers["set-cookie"]
+    assert c.startswith("cwk_session=cwk_"), c
+    cl = c.lower()
+    for needle in ("httponly", "samesite=strict", "path=/", "max-age=604800"):
+        assert needle in cl, (needle, c)
+    assert "secure" not in cl, c
+    token = c.split(";")[0].split("=", 1)[1]
+    r = client.get("/api/v1/auth/me",
+                   headers={"Authorization": "Bearer " + token})
+    assert r.status_code == 200, r.text[:300]
+    assert r.json()["user"]["id"] == user["id"]
+    r = client.get("/ui/activity", follow_redirects=False)
+    assert r.status_code == 200, r.text[:300]
+    r = client.post("/ui/login",
+                    data={"email": user["email"].upper(),
+                          "password": user["password"]},
+                    follow_redirects=False)
+    assert r.status_code == 303, r.text[:300]
+    assert r.headers["location"] == "/ui/activity"
+
+
+def test_ac_78_cookie_follows_settings(client, new_user, monkeypatch):
+    monkeypatch.setattr(runtime.get_settings(), "cookie_secure", True)
+    monkeypatch.setattr(runtime.get_settings(), "session_ttl_hours", 1)
+    user = new_user()
+    r = client.post("/ui/login",
+                    data={"email": user["email"], "password": user["password"]},
+                    follow_redirects=False)
+    assert r.status_code == 303, r.text[:300]
+    c = r.headers["set-cookie"]
+    cl = c.lower()
+    assert "secure" in cl, c
+    assert "max-age=3600" in cl, c
+    token = c.split(";")[0].split("=", 1)[1]
+    clock.set_for_tests(T0 + timedelta(minutes=61))
+    r = client.get("/ui/activity",
+                   headers={"Cookie": "cwk_session=" + token},
+                   follow_redirects=False)
+    to_login(r)
+
+
+def test_ac_78_wrong_password(client, new_user):
+    user = new_user()
+    inactive = new_user(is_active=False)
+    r1 = client.post("/ui/login",
+                     data={"email": user["email"], "password": "wrong"},
+                     follow_redirects=False)
+    r2 = client.post("/ui/login",
+                     data={"email": "nobody@example.com",
+                           "password": "wrong"},
+                     follow_redirects=False)
+    r3 = client.post("/ui/login",
+                     data={"email": inactive["email"],
+                           "password": inactive["password"]},
+                     follow_redirects=False)
+    for r in (r1, r2, r3):
+        assert r.status_code == 200, r.status_code
+        assert "Wrong email or password." in r.text
+        assert 'action="/ui/login"' in r.text
+        assert "set-cookie" not in r.headers
+    assert r1.text == r2.text == r3.text
+
+
+def test_ac_78_logout(client, new_user):
+    user = new_user()
+    r = client.post("/ui/login",
+                    data={"email": user["email"], "password": user["password"]},
+                    follow_redirects=False)
+    assert r.status_code == 303, r.text[:300]
+    token = r.headers["set-cookie"].split(";")[0].split("=", 1)[1]
+    r = client.post("/ui/logout", follow_redirects=False)
+    assert r.status_code == 303, r.status_code
+    assert r.headers["location"] == "/ui/login", r.headers["location"]
+    c = r.headers["set-cookie"]
+    assert c.startswith("cwk_session="), c
+    assert "max-age=0" in c.lower(), c
+    r = client.get("/api/v1/auth/me",
+                   headers={"Authorization": "Bearer " + token})
+    assert r.status_code == 401, r.status_code
+    client.cookies.clear()
+    r = client.get("/ui/activity",
+                   headers={"Cookie": "cwk_session=" + token},
+                   follow_redirects=False)
+    to_login(r)
+
+
+def test_ac_78_root_redirects(client, new_user):
+    user = new_user()
+    r = client.get("/ui/", headers=ui(user), follow_redirects=False)
+    assert r.status_code == 303, r.status_code
+    assert r.headers["location"] == "/ui/activity", r.headers["location"]

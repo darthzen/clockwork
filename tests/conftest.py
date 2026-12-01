@@ -159,7 +159,7 @@ def new_ticket(store):
 
     Call as new_ticket(project, status="open", **columns); project is the dict
     new_project returns. Returns a dict with id, number, project_id and ref.
-    Appends the created event, as ticket creation does (03-data-model 3.12).
+    Appends no event.
     """
     from tests.store.conftest import make_ticket
 
@@ -173,7 +173,6 @@ def new_ticket(store):
             updates = {"status": status}
             updates.update(columns)
             ticket = tx.update("tickets", {"id": ticket["id"]}, updates)
-            tx.append_event(ticket, "created", detail={"status_to": status})
         return {
             "id": ticket["id"],
             "number": number,

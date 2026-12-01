@@ -2,6 +2,8 @@
 
 import threading
 from concurrent.futures import ThreadPoolExecutor
+
+import pytest
 from datetime import datetime, timezone
 
 from clockwork import clock
@@ -407,3 +409,361 @@ def test_ac_37_twenty_at_once(client, store, new_user, new_project,
     items = list_project_tickets(client, admin["headers"], proj,
                                  status="in_progress")
     assert len(items) == 10
+
+
+# --- AC-38: the guards of POST /tickets/{id}/claim ----------------------------
+
+
+def refused(client, headers, ticket, status, runs_count):
+    """After a refusal the ticket is unchanged: status, claimant, runs."""
+    g = get_ticket(client, headers, ticket)
+    assert g["status"] == status
+    assert g["claimant_run_id"] is None
+    assert len(g["runs"]) == runs_count
+
+
+def test_ac_38_forbidden(client, store, new_user, new_project, new_agent,
+                         api_agent):
+    admin = new_user(role="admin")
+    m = new_user(role="member")
+    proj = new_project(key="AC38A", grants={m["id"]: "member"})
+    t = api_ticket(client, m, proj)
+    v = api_agent(client, admin, role="verifier")
+    rr = api_agent(client, admin, role="runner")
+    owner = new_user(role="owner")
+    # users never claim (D9); neither do a verifier or a runner
+    for caller in (v, rr, m, owner):
+        r = claim(client, caller, t)
+        body = expect_error(r, 403, "forbidden")
+        assert body["error"]["details"] is None
+        refused(client, admin["headers"], t, "open", 0)
+    # no token: 401
+    r = client.post("/api/v1/tickets/{}/claim".format(t["id"]), json={})
+    expect_error(r, 401, "unauthenticated")
+    refused(client, admin["headers"], t, "open", 0)
+    # unknown ref: 404
+    w = new_agent()
+    r = client.post("/api/v1/tickets/PRJ-99/claim", headers=w["headers"],
+                    json={})
+    expect_error(r, 404, "not_found")
+    # a user with a none grant: 404
+    none_user = new_user(role="member")
+    new_project(key="AC38A2", grants={none_user["id"]: "none"})
+    r = claim(client, none_user, t)
+    expect_error(r, 404, "not_found")
+    # a body with an unknown field: 422
+    r = client.post("/api/v1/tickets/{}/claim".format(t["id"]),
+                    headers=w["headers"], json={"x": 1})
+    body = expect_error(r, 422, "validation_failed")
+    assert "x" in named_fields(body)
+    refused(client, admin["headers"], t, "open", 0)
+    # the control: a worker's claim is 201, keys ticket and run
+    r = claim(client, w, t)
+    assert r.status_code == 201, r.text
+    body = r.json()
+    assert list(body.keys()) == ["ticket", "run"]
+    assert_ticket(body["ticket"])
+    assert_run(body["run"])
+    # the path takes the ref too
+    g = get_ticket(client, admin["headers"], t)
+    assert g["status"] == "in_progress"
+    store_update(store, "tickets", t["id"], status="open",
+                 claimant_run_id=None)
+
+
+def test_ac_38_not_assignee(client, store, new_user, new_project, new_agent):
+    admin = new_user(role="admin")
+    m = new_user(role="member")
+    proj = new_project(key="AC38B", grants={m["id"]: "member"})
+    b = new_agent()
+    a = new_agent()
+    t = api_ticket(client, m, proj, assignee_agent_id=b["id"])
+    r = claim(client, a, t)
+    body = expect_error(r, 403, "not_assignee")
+    assert body["error"]["details"] is None
+    refused(client, admin["headers"], t, "open", 0)
+    r = claim(client, b, t)
+    assert r.status_code == 201, r.text
+    assert r.json()["run"]["agent_id"] == b["id"]
+
+
+def test_ac_38_tier_too_low(client, store, new_user, new_project, new_agent,
+                            api_agent):
+    admin = new_user(role="admin")
+    m = new_user(role="member")
+    proj = new_project(key="AC38C", grants={m["id"]: "member"})
+    low = api_agent(client, admin, tier=2)
+    equal = api_agent(client, admin, tier=3)
+    t = api_ticket(client, m, proj, min_tier=3)
+    r = claim(client, low, t)
+    body = expect_error(r, 403, "tier_too_low")
+    assert body["error"]["details"] == {"min_tier": 3, "agent_tier": 2}
+    refused(client, admin["headers"], t, "open", 0)
+    # equal tier passes
+    r = claim(client, equal, t)
+    assert r.status_code == 201, r.text
+    assert r.json()["run"]["agent_id"] == equal["id"]
+    assert r.json()["run"]["tier"] == 3
+
+
+def test_ac_38_agent_inactive(client, store, new_user, new_project, new_agent,
+                              api_agent):
+    admin = new_user(role="admin")
+    m = new_user(role="member")
+    proj = new_project(key="AC38D", grants={m["id"]: "member"})
+    off = api_agent(client, admin, is_active=False)
+    t = api_ticket(client, m, proj)
+    r = claim(client, off, t)
+    body = expect_error(r, 409, "agent_inactive")
+    assert body["error"]["details"] is None
+    refused(client, admin["headers"], t, "open", 0)
+    # control: an active worker claims
+    w = new_agent()
+    r = claim(client, w, t)
+    assert r.status_code == 201, r.text
+    assert r.json()["run"]["agent_id"] == w["id"]
+
+
+def test_ac_38_project_not_active(client, store, new_user, new_project,
+                                  new_agent):
+    admin = new_user(role="admin")
+    m = new_user(role="member")
+    proj = new_project(key="AC38E", grants={m["id"]: "member"})
+    t = api_ticket(client, m, proj)
+    w = new_agent()
+    # the control first: on an active project the claim is 201
+    r = claim(client, w, t)
+    assert r.status_code == 201, r.text
+    store_update(store, "tickets", t["id"], status="open",
+                 claimant_run_id=None)
+    # paused: 409 with the status in details
+    r = client.patch("/api/v1/projects/{}".format(proj["id"]),
+                     headers=admin["headers"], json={"status": "paused"})
+    assert r.status_code == 200, r.text
+    r = claim(client, w, t)
+    body = expect_error(r, 409, "project_not_active")
+    assert body["error"]["details"] == {"status": "paused"}
+    refused(client, admin["headers"], t, "open", 1)
+    # a second project, archived
+    proj2 = new_project(key="AC38E2", grants={m["id"]: "member"})
+    t2 = api_ticket(client, m, proj2)
+    r = client.patch("/api/v1/projects/{}".format(proj2["id"]),
+                     headers=admin["headers"], json={"status": "archived"})
+    assert r.status_code == 200, r.text
+    r = claim(client, w, t2)
+    body = expect_error(r, 409, "project_not_active")
+    assert body["error"]["details"] == {"status": "archived"}
+    refused(client, admin["headers"], t2, "open", 0)
+    # back to active: 201
+    r = client.patch("/api/v1/projects/{}".format(proj["id"]),
+                     headers=admin["headers"], json={"status": "active"})
+    assert r.status_code == 200, r.text
+    r = claim(client, w, t)
+    assert r.status_code == 201, r.text
+
+
+def test_ac_38_ticket_not_open(client, store, new_user, new_project,
+                               new_agent):
+    admin = new_user(role="admin")
+    m = new_user(role="member")
+    proj = new_project(key="AC38F", grants={m["id"]: "member"})
+    w = new_agent()
+    # in_progress by a real claim, then back to open
+    t0 = api_ticket(client, m, proj)
+    r = claim(client, w, t0)
+    assert r.status_code == 201, r.text
+    store_update(store, "tickets", t0["id"], status="open",
+                 claimant_run_id=None)
+    # one ticket per remaining status, made through the store
+    for i, status in enumerate(["in_progress", "in_review", "blocked",
+                                "done", "needs_human", "cancelled"]):
+        t = new_ticket(proj, status=status)
+        r = claim(client, w, t)
+        body = expect_error(r, 409, "ticket_not_open")
+        assert body["error"]["details"] == {"status": status}
+        refused(client, admin["headers"], t, status, 0)
+
+
+def test_ac_38_dependencies_unmet(client, store, new_user, new_project,
+                                  new_agent):
+    admin = new_user(role="admin")
+    m = new_user(role="member")
+    proj = new_project(key="AC38G", grants={m["id"]: "member"})
+    w = new_agent()
+    dep_open = new_ticket(proj, status="open")
+    dep_done = new_ticket(proj, status="done")
+    t = api_ticket(client, m, proj)
+    with store.transaction("system") as tx:
+        tx.insert("ticket_dependencies",
+                  {"ticket_id": t["id"],
+                   "depends_on_ticket_id": dep_open["id"]})
+        tx.insert("ticket_dependencies",
+                  {"ticket_id": t["id"],
+                   "depends_on_ticket_id": dep_done["id"]})
+    # the open dependency keeps t unready: only it is reported
+    r = claim(client, w, t)
+    body = expect_error(r, 409, "dependencies_unmet")
+    assert body["error"]["details"] == {"unmet": [dep_open["ref"]]}
+    refused(client, admin["headers"], t, "open", 0)
+    # two unmet: add a second open dependency, compare sorted
+    dep_open2 = new_ticket(proj, status="open")
+    with store.transaction("system") as tx:
+        tx.insert("ticket_dependencies",
+                  {"ticket_id": t["id"],
+                   "depends_on_ticket_id": dep_open2["id"]})
+    r = claim(client, w, t)
+    body = expect_error(r, 409, "dependencies_unmet")
+    assert sorted(body["error"]["details"]["unmet"]) == sorted(
+        [dep_open["ref"], dep_open2["ref"]])
+    refused(client, admin["headers"], t, "open", 0)
+    # a dependency on a cancelled ticket: 409
+    dep_cancelled = new_ticket(proj, status="cancelled")
+    with store.transaction("system") as tx:
+        tx.insert("ticket_dependencies",
+                  {"ticket_id": t["id"],
+                   "depends_on_ticket_id": dep_cancelled["id"]})
+    r = claim(client, w, t)
+    body = expect_error(r, 409, "dependencies_unmet")
+    assert len(body["error"]["details"]["unmet"]) == 3
+    # D20: when the dependencies are done, the claim succeeds
+    for dep in (dep_open, dep_open2, dep_cancelled):
+        store_update(store, "tickets", dep["id"], status="done")
+    r = claim(client, w, t)
+    assert r.status_code == 201, r.text
+    assert r.json()["run"]["agent_id"] == w["id"]
+
+
+def test_ac_38_earlier_guard_wins(client, store, new_user, new_project,
+                                  new_agent, api_agent):
+    admin = new_user(role="admin")
+    m = new_user(role="member")
+    proj = new_project(key="AC38H", grants={m["id"]: "member"})
+    b = new_agent()
+    # (1) a verifier on a ticket assigned to another: forbidden
+    v = api_agent(client, admin, role="verifier")
+    t1 = api_ticket(client, m, proj, assignee_agent_id=b["id"])
+    r = claim(client, v, t1)
+    expect_error(r, 403, "forbidden")
+    # (2) wrong assignee and tier too low: not_assignee
+    low = api_agent(client, admin, tier=2)
+    t2 = api_ticket(client, m, proj, min_tier=3, assignee_agent_id=b["id"])
+    r = claim(client, low, t2)
+    expect_error(r, 403, "not_assignee")
+    # (3) tier too low and inactive: tier_too_low
+    off = api_agent(client, admin, tier=2, is_active=False)
+    t3 = api_ticket(client, m, proj, min_tier=3)
+    r = claim(client, off, t3)
+    expect_error(r, 403, "tier_too_low")
+    # (4) inactive and paused project: agent_inactive
+    proj_p = new_project(key="AC38H2", grants={m["id"]: "member"})
+    r = client.patch("/api/v1/projects/{}".format(proj_p["id"]),
+                     headers=admin["headers"], json={"status": "paused"})
+    assert r.status_code == 200, r.text
+    t4 = api_ticket(client, m, proj_p)
+    r = claim(client, off, t4)
+    expect_error(r, 409, "agent_inactive")
+    # (5) paused project and blocked ticket: project_not_active
+    w = new_agent()
+    t5 = new_ticket(proj_p, status="blocked")
+    r = claim(client, w, t5)
+    expect_error(r, 409, "project_not_active")
+    # (6) blocked ticket with an unmet dependency: ticket_not_open
+    dep = new_ticket(proj, status="open")
+    t6 = new_ticket(proj, status="blocked")
+    with store.transaction("system") as tx:
+        tx.insert("ticket_dependencies",
+                  {"ticket_id": t6["id"],
+                   "depends_on_ticket_id": dep["id"]})
+    r = claim(client, w, t6)
+    expect_error(r, 409, "ticket_not_open")
+
+
+# --- AC-40: one ticket, one running run ---------------------------------------
+
+
+def test_ac_40_second_claim_is_409(client, store, new_user, new_project,
+                                   new_agent):
+    admin = new_user(role="admin")
+    m = new_user(role="member")
+    proj = new_project(key="AC40A", grants={m["id"]: "member"})
+    t = api_ticket(client, m, proj)
+    a = new_agent()
+    b = new_agent()
+    r = claim(client, a, t)
+    assert r.status_code == 201, r.text
+    run_a = r.json()["run"]
+    r = claim(client, b, t)
+    body = expect_error(r, 409, "ticket_not_open")
+    assert body["error"]["details"] == {"status": "in_progress"}
+    # the claimant itself gets the same 409
+    r = claim(client, a, t)
+    body = expect_error(r, 409, "ticket_not_open")
+    assert body["error"]["details"] == {"status": "in_progress"}
+    g = get_ticket(client, admin["headers"], t)
+    assert len(g["runs"]) == 1
+    assert g["claimant_run_id"] == run_a["id"]
+    ev = events_of(client, admin["headers"], t)
+    claimed = [e for e in ev if e["kind"] == "claimed"]
+    assert len(claimed) == 1
+    assert claimed[0]["run_id"] == run_a["id"]
+    assert_event(claimed[0])
+
+
+def test_ac_40_five_way_race(client, store, new_user, new_project,
+                             new_agent):
+    admin = new_user(role="admin")
+    m = new_user(role="member")
+    proj = new_project(key="AC40B", grants={m["id"]: "member"})
+    t = api_ticket(client, m, proj)
+    callers = [new_agent() for _ in range(5)]
+    barrier = threading.Barrier(5)
+    results = []
+    lock = threading.Lock()
+
+    def one(agent):
+        barrier.wait(timeout=10)
+        r = claim(client, agent, t)
+        with lock:
+            results.append((agent, r))
+
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        futures = [pool.submit(one, agent) for agent in callers]
+        for f in futures:
+            f.result(timeout=30)
+
+    codes = sorted(r.status_code for agent, r in results)
+    assert codes == [201, 409, 409, 409, 409]
+    winner_agent = None
+    for agent, r in results:
+        if r.status_code == 201:
+            winner_agent = agent
+        else:
+            body = expect_error(r, 409, "ticket_not_open")
+            assert body["error"]["details"] == {"status": "in_progress"}
+    g = get_ticket(client, admin["headers"], t)
+    assert len(g["runs"]) == 1
+    assert g["runs"][0]["agent_id"] == winner_agent["id"]
+
+
+def test_ac_40_db_refuses_second_running_run(client, store, new_user,
+                                             new_project, new_agent):
+    from clockwork.store import UniqueViolation
+    from tests.store.conftest import make_run
+
+    admin = new_user(role="admin")
+    m = new_user(role="member")
+    proj = new_project(key="AC40C", grants={m["id"]: "member"})
+    t = api_ticket(client, m, proj)
+    w = new_agent()
+    r = claim(client, w, t)
+    assert r.status_code == 201, r.text
+    run_id = r.json()["run"]["id"]
+    with pytest.raises(UniqueViolation):
+        with store.transaction("system") as tx:
+            ticket = tx.get("tickets", {"id": t["id"]})
+            agent = tx.get("agents", {"id": w["id"]})
+            endpoint = tx.get("model_endpoints", {"id": agent["endpoint_id"]})
+            make_run(tx, ticket, agent, endpoint)
+    g = get_ticket(client, admin["headers"], t)
+    assert len(g["runs"]) == 1
+    assert g["runs"][0]["id"] == run_id

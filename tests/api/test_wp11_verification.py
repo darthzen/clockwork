@@ -443,6 +443,13 @@ def openrouter_worker(client, admin):
     return w
 
 
+def get_ticket(client, headers, ticket):
+    r = client.get("/api/v1/tickets/{}".format(ticket["id"]),
+                   headers=headers)
+    assert r.status_code == 200, r.text
+    return assert_get_ticket(r.json())
+
+
 def get_run(client, headers, run_id):
     r = client.get("/api/v1/runs/{}".format(run_id), headers=headers)
     assert r.status_code == 200, r.text

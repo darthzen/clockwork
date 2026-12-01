@@ -186,3 +186,224 @@ def make_project(client, admin, key, status="active"):
                          json={"status": status})
         assert r.status_code == 200, r.text
     return {"id": r.json()["id"], "key": key}
+
+
+def build_tickets(store, project, specs):
+    """specs: a list of (priority, type, min_tier, assignee_agent_id, deps).
+
+    deps is a list of ticket ids this ticket depends on. Returns the ticket
+    rows, in creation order.
+    """
+    from tests.store.conftest import make_ticket
+
+    with store.transaction("system") as tx:
+        row = tx.get("projects", {"id": project["id"]}, for_update=True)
+        tickets = []
+        for spec in specs:
+            priority, ttype, min_tier, assignee, deps = spec
+            t = make_ticket(tx, row, number=row["next_ticket_number"])
+            row = tx.update("projects", {"id": row["id"]},
+                            {"next_ticket_number": row["next_ticket_number"] + 1})
+            updates = {"priority": priority, "type": ttype, "min_tier": min_tier}
+            if assignee is not None:
+                updates["assignee_agent_id"] = assignee
+            t = tx.update("tickets", {"id": t["id"]}, updates)
+            for dep in deps:
+                tx.insert("ticket_dependencies",
+                          {"ticket_id": t["id"],
+                           "depends_on_ticket_id": dep})
+            tickets.append(t)
+        return tickets
+
+
+# --- AC-37: POST /claims/next -------------------------------------------------
+
+
+def test_ac_37_priority_then_oldest(client, store, new_user, new_project,
+                                    new_agent):
+    admin = new_user(role="admin")
+    proj = new_project(key="AC37A")
+    w = new_agent()
+    tickets = build_tickets(store, proj, [
+        ("low", "task", 1, None, []),
+        ("urgent", "task", 1, None, []),
+        ("medium", "task", 1, None, []),
+        ("high", "task", 1, None, []),
+        ("urgent", "task", 1, None, []),
+    ])
+    urgent = sorted([t for t, p in zip(tickets,
+                 ["low", "urgent", "medium", "high", "urgent"])
+                 if p == "urgent"], key=lambda t: t["id"])
+    expected = [urgent[0]["id"], urgent[1]["id"], tickets[3]["id"],
+                tickets[2]["id"], tickets[0]["id"]]
+    for expected_id in expected:
+        r = claim_next(client, w)
+        assert r.status_code == 200, r.text
+        body = r.json()
+        assert list(body.keys()) == ["ticket", "run"]
+        t = assert_ticket(body["ticket"])
+        run = assert_run(body["run"])
+        assert t["id"] == expected_id
+        assert run["ticket_id"] == expected_id
+        assert run["state"] == "running"
+        store_update(store, "tickets", t["id"], status="blocked")
+    r = claim_next(client, w)
+    expect_error(r, 404, "not_found")
+
+
+def test_ac_37_none_eligible_is_204(client, store, new_user, new_project,
+                                    new_agent):
+    admin = new_user(role="admin")
+    proj = new_project(key="AC37B")
+    w = new_agent()
+    from tests.store.conftest import make_ticket
+    with store.transaction("system") as tx:
+        row = tx.get("projects", {"id": proj["id"]}, for_update=True)
+        t1 = make_ticket(tx, row, number=1)
+        row = tx.update("projects", {"id": row["id"]},
+                        {"next_ticket_number": row["next_ticket_number"] + 1})
+        t2 = make_ticket(tx, row, number=2)
+        tx.insert("ticket_dependencies",
+                  {"ticket_id": t2["id"],
+                   "depends_on_ticket_id": t1["id"]})
+    # t1 is open and ready: control, it must be claimable
+    r = claim_next(client, w)
+    assert r.status_code == 200, r.text
+    assert r.json()["ticket"]["id"] == t1["id"]
+    store_update(store, "tickets", t1["id"], status="blocked")
+    # now nothing is eligible (t2 waits on t1, t1 is blocked)
+    r = claim_next(client, w)
+    assert r.status_code == 204
+    assert r.content == b""
+    for tid in (t1["id"], t2["id"]):
+        with store.transaction("system") as tx:
+            assert tx.get("tickets", {"id": tid})["status"] == "open"
+
+
+def test_ac_37_body_filters(client, store, new_user, new_project, new_agent):
+    admin = new_user(role="admin")
+    proj = new_project(key="AC37C")
+    oth = new_project(key="OTH")
+    w = new_agent()
+    # proj: a bug (older) and a task; oth: an open task (older, hidden)
+    tickets = build_tickets(store, proj, [
+        ("medium", "bug", 1, None, []),
+        ("medium", "task", 1, None, []),
+    ])
+    oth_tickets = build_tickets(store, oth, [
+        ("medium", "task", 1, None, []),
+    ])
+    # (a) project_id by id
+    r = claim_next(client, w, project_id=proj["id"])
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert list(body.keys()) == ["ticket", "run"]
+    assert body["ticket"]["id"] == tickets[0]["id"]
+    store_update(store, "tickets", tickets[0]["id"], status="blocked")
+    # (b) project_id by key
+    r = claim_next(client, w, project_id=proj["key"])
+    assert r.status_code == 200, r.text
+    assert r.json()["ticket"]["id"] == tickets[1]["id"]
+    store_update(store, "tickets", tickets[1]["id"], status="blocked")
+    # the hidden ticket of OTH is untouched
+    with store.transaction("system") as tx:
+        assert tx.get("tickets", {"id": oth_tickets[0]["id"]})["status"] == "open"
+    # (c) type: only the bug matches
+    r = claim_next(client, w, project_id=proj["id"], type="bug")
+    assert r.status_code == 204
+    r = claim_next(client, w, project_id=proj["id"], type="task")
+    assert r.status_code == 204
+    # (d) min_tier_at_least: the ready ticket has min_tier 1, so 3 matches none
+    r = claim_next(client, w, project_id=proj["id"], min_tier_at_least=3)
+    assert r.status_code == 204
+    # (e) unknown project: 204, nothing consumed
+    r = claim_next(client, w, project_id="NOPE")
+    assert r.status_code == 204
+    for t in tickets + oth_tickets:
+        with store.transaction("system") as tx:
+            assert tx.get("tickets", {"id": t["id"]})["status"] == "open"
+
+
+def test_ac_37_who_and_validation(client, store, new_user, new_project,
+                                  new_agent, api_agent):
+    admin = new_user(role="admin")
+    m = new_user(role="member")
+    proj = new_project(key="AC37D", grants={m["id"]: "member"})
+    # one ready ticket, made through the API by the member
+    t = api_ticket(client, m, proj, priority="medium")
+    # (a) a verifier, a runner and a member user: 403, also with an unknown
+    #     project_id (the right is checked before the body is used)
+    v = api_agent(client, admin, role="verifier")
+    rr = api_agent(client, admin, role="runner")
+    for caller, body in ((v, {}), (rr, {}), (m, {}),
+                         (v, {"project_id": "NOPE"}),
+                         (rr, {"project_id": "NOPE"}),
+                         (m, {"project_id": "NOPE"})):
+        r = claim_next(client, caller, **body)
+        expect_error(r, 403, "forbidden")
+    # (b) an inactive worker: 409, the ticket is still open
+    off = api_agent(client, admin, is_active=False)
+    r = claim_next(client, off)
+    body = expect_error(r, 409, "agent_inactive")
+    assert body["error"]["details"] is None
+    with store.transaction("system") as tx:
+        assert tx.get("tickets", {"id": t["id"]})["status"] == "open"
+    # (c) no token: 401
+    r = client.post("/api/v1/claims/next", json={})
+    expect_error(r, 401, "unauthenticated")
+    # (d) 422, sent by a worker
+    w = new_agent()
+    for bad in ({"min_tier_at_least": 0}, {"min_tier_at_least": 5},
+                {"type": "Bad"}, {"colour": "red"}):
+        r = claim_next(client, w, **bad)
+        body = expect_error(r, 422, "validation_failed")
+        fields = named_fields(body)
+        if "min_tier_at_least" in bad:
+            assert "min_tier_at_least" in fields
+        elif "type" in bad:
+            assert "type" in fields
+        else:
+            assert "colour" in fields
+    # (e) the control: an empty body from the worker claims the ticket
+    r = claim_next(client, w)
+    assert r.status_code == 200, r.text
+    assert r.json()["ticket"]["id"] == t["id"]
+
+
+def test_ac_37_twenty_at_once(client, store, new_user, new_project,
+                              new_agent):
+    admin = new_user(role="admin")
+    proj = new_project(key="AC37E")
+    tickets = build_tickets(store, proj, [
+        ("medium", "task", 1, None, []) for _ in range(10)
+    ])
+    callers = [new_agent() for _ in range(20)]
+    barrier = threading.Barrier(20)
+    results = []
+    lock = threading.Lock()
+
+    def one(agent):
+        barrier.wait(timeout=10)
+        r = claim_next(client, agent)
+        with lock:
+            results.append(r)
+
+    with ThreadPoolExecutor(max_workers=20) as pool:
+        futures = [pool.submit(one, agent) for agent in callers]
+        for f in futures:
+            f.result(timeout=60)
+
+    codes = sorted(r.status_code for r in results)
+    assert codes == [200] * 10 + [204] * 10
+    ok = [r for r in results if r.status_code == 200]
+    got_tickets = {r.json()["ticket"]["id"] for r in ok}
+    assert len(got_tickets) == 10
+    assert got_tickets == {t["id"] for t in tickets}
+    runs = [r.json()["run"] for r in ok]
+    assert len({run["id"] for run in runs}) == 10
+    assert len({run["agent_id"] for run in runs}) == 10
+    items = list_project_tickets(client, admin["headers"], proj, status="open")
+    assert items == []
+    items = list_project_tickets(client, admin["headers"], proj,
+                                 status="in_progress")
+    assert len(items) == 10

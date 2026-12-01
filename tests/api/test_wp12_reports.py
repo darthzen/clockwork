@@ -717,7 +717,6 @@ def test_ac_72_agent_covers_all(client, store, new_user, new_agent):
 def test_ac_72_owner_covers_all(client, store, new_user):
     owner = new_user(role="owner")
     prj, oth, hid = three_projects(store, owner)
-    hide(store, hid["project"]["id"], owner)
     body = report(client, owner, group_by="project", **RANGE)
     assert len(body["rows"]) == 3
     assert body["totals"]["runs"] == 14

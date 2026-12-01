@@ -164,7 +164,9 @@ def claim_next(store, principal, project_id: str | None, ticket_type: str | None
             raise ApiError("agent_inactive", "The agent is not active.")
         project = None
         if project_id is not None:
-            project = require_project(tx, principal, project_id, "viewer")
+            project = find_project(tx, project_id)
+            if project is None:
+                return None   # a filter naming no project matches nothing (5.5)
         row = tx.select_next_ticket(agent, project["id"] if project else None,
                                     ticket_type, min_tier_at_least)
         if row is None:

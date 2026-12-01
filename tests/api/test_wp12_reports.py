@@ -682,6 +682,17 @@ def test_ac_71_order_of_checks(client, store, new_user):
     expect_error(r, 401, "unauthenticated")
 
 
+def test_ac_71_from_default_out_of_range(client, store, new_user):
+    owner = new_user(role="owner")
+    seed_96(store)
+    # no from: the default from is to minus 30 days, which overflows
+    r = client.get(URL, headers=owner["headers"],
+                   params={"group_by": "model",
+                           "to": "0001-01-10T00:00:00Z"})
+    body = expect_error(r, 422, "validation_failed")
+    assert "to" in named_fields(body)
+
+
 # ---------------------------------------------------------------------------
 # AC-72: hidden projects, agents and owners
 # ---------------------------------------------------------------------------

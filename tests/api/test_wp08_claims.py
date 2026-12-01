@@ -1153,3 +1153,219 @@ def test_ac_41_validation(client, store, new_user, new_project):
     r = run_action(client, w, run_id, "heartbeat", {"extra": 1})
     body = expect_error(r, 422, "unprocessable")
     assert "extra" in named_fields(body)
+
+
+# --- AC-42: release -----------------------------------------------------------
+
+
+def test_ac_42_release_with_reason_and_usage(client, store, new_user,
+                                             new_project, new_ticket):
+    """5.5 line 155: release by the run's agent with reason and usage."""
+    from datetime import timedelta
+    clock.set_for_tests(FIXED)
+    admin = new_user(role="admin")
+    m = new_user(role="member")
+    proj = new_project(key="AC42A", grants={m["id"]: "member"})
+    w = api_agent(client, admin)
+    t = new_ticket(proj, attempt_count=2, timeout_count=1)
+    r = claim(client, w, t)
+    assert r.status_code == 201, r.text
+    run_id = r.json()["run"]["id"]
+    clock.set_for_tests(FIXED + timedelta(hours=1))
+    r = run_action(client, w, run_id, "release",
+                   {"reason": "provider outage", "usage": LOCAL_USAGE})
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert list(body.keys()) == ["ticket", "run"]
+    ticket = assert_ticket(body["ticket"])
+    run = assert_run(body["run"])
+    assert ticket["status"] == "open"
+    assert ticket["claimant_run_id"] is None
+    assert ticket["attempt_count"] == 2
+    assert ticket["timeout_count"] == 1
+    assert run["state"] == "released"
+    assert run["release_reason"] == "provider outage"
+    assert run["finished_at"] == ts(FIXED + timedelta(hours=1))
+    assert run["result"] is None
+    assert run["success_claimed"] is None
+    assert run["tokens_input"] == 12500
+    assert run["cost_usd"] == pytest.approx(0.00875, abs=1e-8)
+    events = events_of(client, admin["headers"], t)
+    kinds = [e["kind"] for e in events]
+    assert kinds == ["created", "claimed", "released"]
+    last = events[-1]
+    assert last["run_id"] == run_id
+    assert last["created_by"] == w["ref"]
+    assert last["detail"] == {"reason": "provider outage",
+                              "status_from": "in_progress",
+                              "status_to": "open"}
+    # re-claim: 201
+    r = claim(client, w, t)
+    assert r.status_code == 201, r.text
+
+
+def test_ac_42_release_no_reason(client, store, new_user, new_project,
+                                 new_ticket):
+    """5.5: release with no reason: release_reason null, event detail.reason None."""
+    from datetime import timedelta
+    clock.set_for_tests(FIXED)
+    admin = new_user(role="admin")
+    m = new_user(role="member")
+    proj = new_project(key="AC42B", grants={m["id"]: "member"})
+    w = api_agent(client, admin)
+    t = new_ticket(proj)
+    r = claim(client, w, t)
+    assert r.status_code == 201, r.text
+    run_id = r.json()["run"]["id"]
+    r = run_action(client, w, run_id, "release", {})
+    assert r.status_code == 200, r.text
+    run = r.json()["run"]
+    assert run["release_reason"] is None
+    events = events_of(client, admin["headers"], t)
+    released_ev = [e for e in events if e["kind"] == "released"][-1]
+    assert released_ev["detail"]["reason"] is None
+
+
+def test_ac_42_member_releases_others_run(client, store, new_user,
+                                          new_project, new_ticket):
+    """5.5 line 155: a project member can release another agent's run."""
+    from datetime import timedelta
+    clock.set_for_tests(FIXED)
+    admin = new_user(role="admin")
+    m = new_user(role="member")
+    proj = new_project(key="AC42C", grants={m["id"]: "member"})
+    w = api_agent(client, admin)
+    other_w = api_agent(client, admin)
+    verifier = api_agent(client, admin, role="verifier")
+    viewer = new_user(role="member")
+    new_project(key="AC42C2", grants={viewer["id"]: "viewer"})
+    none_user = new_user(role="member")
+    new_project(key="AC42C3", grants={none_user["id"]: "none"})
+    t = new_ticket(proj)
+    r = claim(client, w, t)
+    assert r.status_code == 201, r.text
+    run_id = r.json()["run"]["id"]
+    # before M releases: viewer 403, other worker 403, verifier 403, none 404
+    for caller in (viewer, other_w, verifier):
+        r = run_action(client, caller, run_id, "release", {})
+        expect_error(r, 403, "forbidden")
+        got = get_run(client, admin["headers"], run_id)
+        assert got["state"] == "running"
+    r = run_action(client, none_user, run_id, "release", {})
+    expect_error(r, 404, "not_found")
+    got = get_run(client, admin["headers"], run_id)
+    assert got["state"] == "running"
+    # M releases: 200
+    r = run_action(client, m, run_id, "release", {})
+    assert r.status_code == 200, r.text
+    run = r.json()["run"]
+    assert run["updated_by"] == m["ref"]
+    events = events_of(client, admin["headers"], t)
+    released_ev = [e for e in events if e["kind"] == "released"][-1]
+    assert released_ev["created_by"] == m["ref"]
+
+
+def test_ac_42_release_twice(client, store, new_user, new_project, new_ticket):
+    """5.5: a second release is 409 run_not_running."""
+    from datetime import timedelta
+    clock.set_for_tests(FIXED)
+    admin = new_user(role="admin")
+    m = new_user(role="member")
+    proj = new_project(key="AC42D", grants={m["id"]: "member"})
+    w = api_agent(client, admin)
+    t = new_ticket(proj)
+    r = claim(client, w, t)
+    assert r.status_code == 201, r.text
+    run_id = r.json()["run"]["id"]
+    r = run_action(client, w, run_id, "release", {})
+    assert r.status_code == 200, r.text
+    r = run_action(client, w, run_id, "release", {})
+    body = expect_error(r, 409, "run_not_running")
+    assert body["error"]["details"] == {"state": "released"}
+    events = events_of(client, admin["headers"], t)
+    released_events = [e for e in events if e["kind"] == "released"]
+    assert len(released_events) == 1
+
+
+def test_ac_42_openrouter_no_gen_ids(client, store, new_user, new_project,
+                                     new_ticket):
+    """8.5, 4.3: an openrouter run released with no generation ids is failed."""
+    admin = new_user(role="admin")
+    m = new_user(role="member")
+    proj = new_project(key="AC42E", grants={m["id"]: "member"})
+    w = openrouter_worker(client, admin)
+    t = new_ticket(proj)
+    r = claim(client, w, t)
+    assert r.status_code == 201, r.text
+    run_id = r.json()["run"]["id"]
+    r = run_action(client, w, run_id, "release", {})
+    assert r.status_code == 200, r.text
+    run = r.json()["run"]
+    assert run["verification_state"] == "failed"
+    assert run["verification_error"] == "no generation ids reported"
+    events = events_of(client, admin["headers"], t)
+    kinds = [e["kind"] for e in events]
+    assert kinds == ["created", "claimed", "cost_verified", "released"]
+    cv = [e for e in events if e["kind"] == "cost_verified"][-1]
+    assert cv["run_id"] == run_id
+    assert cv["detail"] == {"verification_state": "failed",
+                            "mismatch": False,
+                            "mismatch_reasons": []}
+
+
+def test_ac_42_openrouter_with_gen_ids(client, store, new_user, new_project,
+                                       new_ticket):
+    """8.5, 4.3: an openrouter run released with USAGE_81 goes pending."""
+    import json as _json
+    admin = new_user(role="admin")
+    m = new_user(role="member")
+    proj = new_project(key="AC42F", grants={m["id"]: "member"})
+    w = openrouter_worker(client, admin)
+    t = new_ticket(proj)
+    r = claim(client, w, t)
+    assert r.status_code == 201, r.text
+    run_id = r.json()["run"]["id"]
+    usage = _json.loads(USAGE_81)
+    r = run_action(client, w, run_id, "release", {"usage": usage})
+    assert r.status_code == 200, r.text
+    run = r.json()["run"]
+    assert run["verification_state"] == "pending"
+    assert run["cost_reported_usd"] == pytest.approx(0.01145, abs=1e-8)
+    assert run["cost_computed_usd"] == pytest.approx(0.01145, abs=1e-8)
+    assert run["model_used_reported"] == "vendor/model-x"
+    assert run["model_used"] == "vendor/model-x"
+    assert run["parameters_hash"] == PARAM_HASH_81
+    got = get_run(client, admin["headers"], run_id)
+    assert len(got["generations"]) == 4
+    for g in got["generations"]:
+        assert_generation(g)
+    assert got["state"] == "pending"
+    gen_ids = [g["provider_generation_id"] for g in got["generations"]]
+    assert gen_ids == ["gen-aaa", "gen-bbb", "gen-ccc", "gen-ddd"]
+    events = events_of(client, admin["headers"], t)
+    kinds = [e["kind"] for e in events]
+    assert kinds == ["created", "claimed", "released"]
+
+
+def test_ac_42_release_validation(client, store, new_user, new_project,
+                                  new_ticket):
+    """5.5: release body validation: reason too long, unknown field."""
+    from datetime import timedelta
+    clock.set_for_tests(FIXED)
+    admin = new_user(role="admin")
+    m = new_user(role="member")
+    proj = new_project(key="AC42G", grants={m["id"]: "member"})
+    w = api_agent(client, admin)
+    t = new_ticket(proj)
+    r = claim(client, w, t)
+    assert r.status_code == 201, r.text
+    run_id = r.json()["run"]["id"]
+    r = run_action(client, w, run_id, "release",
+                   {"reason": "x" * 4001})
+    body = expect_error(r, 422, "unprocessable")
+    assert "reason" in named_fields(body)
+    r = run_action(client, w, run_id, "release", {"bogus": 1})
+    body = expect_error(r, 422, "unprocessable")
+    assert "bogus" in named_fields(body)
+    got = get_run(client, admin["headers"], run_id)
+    assert got["state"] == "running"

@@ -1,10 +1,8 @@
 """WP-06 services: the event feed (5.9) and per-ticket events (5.4)."""
 
-from clockwork import auth
-from clockwork.errors import ApiError
-from clockwork.present import event as present_event, page, ticket_ref as ref_of
+from clockwork.present import event as present_event, ticket_ref as ref_of
 from clockwork.services.projects import find_project
-from clockwork.services.tickets import find_ticket, load_ticket
+from clockwork.services.tickets import load_ticket
 
 
 def _present_events(tx, rows: list[dict]) -> list[dict]:

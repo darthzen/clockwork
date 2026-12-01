@@ -1,0 +1,22 @@
+{% extends "base.html" %}
+{% block body %}
+<h1>Endpoints</h1>
+<table id="endpoints">
+  <tr>
+    <th>name</th>
+    <th>kind</th>
+    <th>provider api</th>
+    <th>GPU rate</th>
+    <th>active</th>
+  </tr>
+  {% for e in endpoints %}
+  <tr class="endpoint">
+    <td><a href="/ui/endpoints/{{ e.name }}">{{ e.name }}</a></td>
+    <td>{{ e.kind }}</td>
+    <td>{{ e.provider_api }}</td>
+    <td>{{ "${:.4f}".format(e.per_gpu_hour_usd) if e.per_gpu_hour_usd is not none else "" }}</td>
+    <td>{{ "yes" if e.is_active else "no" }}</td>
+  </tr>
+  {% endfor %}
+</table>
+{% endblock %}

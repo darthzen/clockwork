@@ -2806,3 +2806,83 @@ def test_ac_54_d_the_store_reads_the_agents_now(client, store, new_user,
     assert len(esc) == 1
     assert assert_event(esc[0])["detail"] == {"min_tier_from": 2,
                                               "min_tier_to": 4}
+
+
+def test_ac_54_e_no_tier_above_four(client, store, new_user, new_project):
+    """4.4: a ticket made with min_tier 4 and no worker above tier 4 goes
+    needs_human on the fifth failure."""
+    clock.set_for_tests(FIXED)
+    A = new_user(role="admin")
+    M = new_user(role="member")
+    W4 = api_agent(client, A, tier=4)
+    proj = new_project(key="AC54E", grants={M["id"]: "member"})
+    t = policy_ticket(client, M, proj, min_tier=4)
+    bodies = fail_times(client, W4, t, 4)
+    assert assert_ticket(bodies[0]["ticket"])["attempt_count"] == 4
+    r = claim(client, W4, t)
+    assert r.status_code == 201, r.text
+    run5 = r.json()["run"]["id"]
+    r = fail(client, W4, run5)
+    assert r.status_code == 200, r.text
+    ticket = assert_ticket(r.json()["ticket"])
+    assert ticket["status"] == "needs_human"
+    assert ticket["attempt_count"] == 5
+    assert ticket["min_tier"] == 4
+
+
+def test_ac_54_f_a_failing_verdict_is_needs_human(client, store, new_user,
+                                                  new_project):
+    """4.4: by a signal. A failing verdict when no higher tier has an
+    active worker makes the ticket needs_human."""
+    clock.set_for_tests(FIXED)
+    A = new_user(role="admin")
+    M = new_user(role="member")
+    W2 = api_agent(client, A, tier=2)
+    V = api_agent(client, A, role="verifier")
+    proj = new_project(key="AC54F", grants={M["id"]: "member"})
+    t = policy_ticket(client, M, proj, max_attempts=1)
+    run_id = in_review(client, W2, t)
+    r = verdict(client, V, run_id, passed=False)
+    assert r.status_code == 201, r.text
+    body = r.json()
+    ticket = assert_ticket(body["ticket"])
+    assert ticket["status"] == "needs_human"
+    assert ticket["attempt_count"] == 1
+    assert assert_run(body["run"])["result"] == "rejected"
+    events = events_of(client, A["headers"], t)
+    last = assert_event(events[-1])
+    assert last["kind"] == "verdict_recorded"
+    assert last["detail"]["status_to"] == "needs_human"
+    assert [e for e in events if e["kind"] == "escalated"] == []
+    # a verdict on that run again: not_in_review with the current status
+    r = verdict(client, V, run_id, passed=True)
+    body = expect_error(r, 409, "not_in_review")
+    assert body["error"]["details"] == {"status": "needs_human"}
+
+
+def test_ac_54_g_a_person_takes_it_back(client, store, new_user, new_project):
+    """4.2: after needs_human, M's reopen puts the ticket back to open with
+    a fresh count."""
+    clock.set_for_tests(FIXED)
+    A = new_user(role="admin")
+    M = new_user(role="member")
+    W2 = api_agent(client, A, tier=2)
+    W2B = api_agent(client, A, tier=2)
+    proj = new_project(key="AC54G", grants={M["id"]: "member"})
+    t = policy_ticket(client, M, proj)
+    fail_times(client, W2, t, 5)
+    assert get_ticket(client, A["headers"], t)["status"] == "needs_human"
+    r = ticket_action(client, M, t, "reopen")
+    assert r.status_code == 200, r.text
+    ticket = assert_ticket(r.json())
+    assert ticket["status"] == "open"
+    assert ticket["attempt_count"] == 0
+    assert ticket["min_tier"] == 2
+    r = claim(client, W2, t)
+    assert r.status_code == 201, r.text
+    run_id = r.json()["run"]["id"]
+    r = fail(client, W2, run_id)
+    assert r.status_code == 200, r.text
+    ticket = assert_ticket(r.json()["ticket"])
+    assert ticket["attempt_count"] == 1
+    assert ticket["status"] == "open"

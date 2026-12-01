@@ -2096,3 +2096,334 @@ def test_ac_43_block_openrouter_run(client, store, new_user, new_project):
     events = events_of(client, admin["headers"], t)
     assert [e["kind"] for e in events] == ["created", "claimed",
                                            "cost_verified", "blocked"]
+
+
+# --- AC-44: unblock, cancel, reopen -------------------------------------------
+
+
+def test_ac_44_unblock(client, store, new_user, new_project, new_ticket):
+    """4.2: unblock a blocked ticket back to open."""
+    admin = new_user(role="admin")
+    m = new_user(role="member")
+    n = new_user(role="member")
+    proj = new_project(key="AC44A", grants={m["id"]: "member",
+                                            n["id"]: "member"})
+    w = api_agent(client, admin)
+    t = new_ticket(proj)
+    r = ticket_action(client, m, t, "block", {"reason": "waiting"})
+    assert r.status_code == 200, r.text
+    r = ticket_action(client, n, {"id": t["ref"]}, "unblock")
+    assert r.status_code == 200, r.text
+    ticket = assert_ticket(r.json())
+    assert ticket["status"] == "open"
+    assert ticket["blocked_reason"] is None
+    assert ticket["updated_by"] == n["ref"]
+    events = events_of(client, admin["headers"], t)
+    unblocked = [e for e in events if e["kind"] == "unblocked"][-1]
+    assert unblocked["run_id"] is None
+    assert unblocked["created_by"] == n["ref"]
+    assert unblocked["detail"] == {"status_from": "blocked",
+                                   "status_to": "open"}
+    r = claim(client, w, t)
+    assert r.status_code == 201, r.text
+
+
+def test_ac_44_unblock_from_other_statuses(client, store, new_user,
+                                           new_project, new_ticket):
+    """4.2: unblock from a status that is not blocked is 409, one per status."""
+    admin = new_user(role="admin")
+    m = new_user(role="member")
+    proj = new_project(key="AC44B", grants={m["id"]: "member"})
+    w = api_agent(client, admin)
+    t1 = new_ticket(proj)
+    r = claim(client, w, t1)
+    assert r.status_code == 201, r.text
+    run1 = r.json()["run"]["id"]
+    to_in_review(store, t1["id"], run1)
+    t2 = new_ticket(proj, status="done")
+    t3 = new_ticket(proj, status="needs_human")
+    t4 = new_ticket(proj, status="cancelled")
+    t5 = new_ticket(proj)
+    r = ticket_action(client, m, t5, "block", {"reason": "x"})
+    assert r.status_code == 200, r.text
+    r = ticket_action(client, m, t5, "unblock")
+    assert r.status_code == 200, r.text
+    for t, status in ((t1, "in_review"), (t2, "done"), (t3, "needs_human"),
+                      (t4, "cancelled"), (t5, "open")):
+        before = get_ticket(client, admin["headers"], t)
+        n_events = len(events_of(client, admin["headers"], t))
+        r = ticket_action(client, m, t, "unblock")
+        body = expect_error(r, 409, "invalid_transition")
+        assert body["error"]["details"] == {"status": status}
+        assert get_ticket(client, admin["headers"], t) == before
+        assert len(events_of(client, admin["headers"], t)) == n_events
+
+
+def test_ac_44_cancel_from_allowed_statuses(client, store, new_user,
+                                            new_project, new_ticket):
+    """4.2: cancel from open, blocked, needs_human and in_review."""
+    admin = new_user(role="admin")
+    m = new_user(role="member")
+    proj = new_project(key="AC44C", grants={m["id"]: "member"})
+    w = api_agent(client, admin)
+    t1 = new_ticket(proj)
+    t2 = new_ticket(proj)
+    r = ticket_action(client, m, t2, "block", {"reason": "x"})
+    assert r.status_code == 200, r.text
+    t3 = new_ticket(proj, status="needs_human")
+    t4 = new_ticket(proj)
+    r = claim(client, w, t4)
+    assert r.status_code == 201, r.text
+    run4 = r.json()["run"]["id"]
+    to_in_review(store, t4["id"], run4)
+    for t, before in ((t1, "open"), (t2, "blocked"), (t3, "needs_human"),
+                      (t4, "in_review")):
+        r = ticket_action(client, m, t, "cancel")
+        assert r.status_code == 200, r.text
+        ticket = assert_ticket(r.json())
+        assert ticket["status"] == "cancelled"
+        assert ticket["claimant_run_id"] is None
+        events = events_of(client, admin["headers"], t)
+        cancelled = [e for e in events if e["kind"] == "cancelled"][-1]
+        assert cancelled["run_id"] is None
+        assert cancelled["detail"] == {"status_from": before,
+                                       "status_to": "cancelled"}
+
+
+def test_ac_44_cancel_in_progress_releases_run(client, store, new_user,
+                                               new_project, new_ticket):
+    """4.2, 4.3: cancelling an in_progress ticket releases its run."""
+    from datetime import timedelta
+    clock.set_for_tests(FIXED)
+    admin = new_user(role="admin")
+    m = new_user(role="member")
+    proj = new_project(key="AC44D", grants={m["id"]: "member"})
+    w = api_agent(client, admin)
+    t = new_ticket(proj)
+    r = claim(client, w, t)
+    assert r.status_code == 201, r.text
+    run_id = r.json()["run"]["id"]
+    clock.set_for_tests(FIXED + timedelta(hours=1))
+    r = ticket_action(client, m, t, "cancel")
+    assert r.status_code == 200, r.text
+    ticket = assert_ticket(r.json())
+    assert ticket["status"] == "cancelled"
+    assert ticket["claimant_run_id"] is None
+    got = get_run(client, admin["headers"], run_id)
+    assert got["state"] == "released"
+    assert got["release_reason"] == "cancelled"
+    events = events_of(client, admin["headers"], t)
+    cancelled = [e for e in events if e["kind"] == "cancelled"][-1]
+    assert cancelled["run_id"] == run_id
+    assert cancelled["detail"] == {"status_from": "in_progress",
+                                   "status_to": "cancelled"}
+    # 4.3: usage is accepted after a cancel
+    r = run_action(client, w, run_id, "heartbeat", {})
+    body = expect_error(r, 409, "run_not_running")
+    assert body["error"]["details"] == {"state": "released"}
+    r = run_action(client, w, run_id, "usage", {"usage": LOCAL_USAGE})
+    assert r.status_code == 200, r.text
+    got = get_run(client, admin["headers"], run_id)
+    assert got["cost_usd"] == pytest.approx(0.00875, abs=1e-8)
+    # the ticket is not open
+    r = claim(client, w, t)
+    body = expect_error(r, 409, "ticket_not_open")
+    assert body["error"]["details"] == {"status": "cancelled"}
+
+
+def test_ac_44_cancel_in_review_real_run(client, store, new_user, new_project,
+                                         new_ticket):
+    """4.2: cancel in review; only a running run is released."""
+    admin = new_user(role="admin")
+    m = new_user(role="member")
+    proj = new_project(key="AC44E", grants={m["id"]: "member"})
+    w = api_agent(client, admin)
+    t = new_ticket(proj)
+    r = claim(client, w, t)
+    assert r.status_code == 201, r.text
+    run_id = r.json()["run"]["id"]
+    to_in_review(store, t["id"], run_id)
+    r = ticket_action(client, m, t, "cancel")
+    assert r.status_code == 200, r.text
+    ticket = assert_ticket(r.json())
+    assert ticket["status"] == "cancelled"
+    assert ticket["claimant_run_id"] is None
+    got = get_run(client, admin["headers"], run_id)
+    assert got["state"] == "completed"
+    assert got["release_reason"] is None
+    events = events_of(client, admin["headers"], t)
+    cancelled = [e for e in events if e["kind"] == "cancelled"][-1]
+    assert cancelled["run_id"] is None
+
+
+def test_ac_44_cancel_from_status_that_does_not_allow(client, store,
+                                                      new_user, new_project,
+                                                      new_ticket):
+    """4.2: cancel from done and cancelled is 409, one per status."""
+    admin = new_user(role="admin")
+    m = new_user(role="member")
+    proj = new_project(key="AC44F", grants={m["id"]: "member"})
+    t1 = new_ticket(proj, status="done")
+    t2 = new_ticket(proj, status="cancelled")
+    for t, status in ((t1, "done"), (t2, "cancelled")):
+        before = get_ticket(client, admin["headers"], t)
+        r = ticket_action(client, m, t, "cancel")
+        body = expect_error(r, 409, "invalid_transition")
+        assert body["error"]["details"] == {"status": status}
+        assert get_ticket(client, admin["headers"], t) == before
+
+
+def test_ac_44_cancel_openrouter_run(client, store, new_user, new_project):
+    """8.5: cancelling an openrouter run fails verification."""
+    admin = new_user(role="admin")
+    m = new_user(role="member")
+    proj = new_project(key="AC44G", grants={m["id"]: "member"})
+    w = openrouter_worker(client, admin)
+    t = api_ticket(client, m, proj)
+    r = claim(client, w, t)
+    assert r.status_code == 201, r.text
+    run_id = r.json()["run"]["id"]
+    r = ticket_action(client, m, t, "cancel")
+    assert r.status_code == 200, r.text
+    got = get_run(client, admin["headers"], run_id)
+    assert got["verification_state"] == "failed"
+    events = events_of(client, admin["headers"], t)
+    assert [e["kind"] for e in events] == ["created", "claimed",
+                                           "cost_verified", "cancelled"]
+
+
+def test_ac_44_reopen_from_allowed_statuses(client, store, new_user,
+                                            new_project, new_ticket):
+    """4.2: reopen from done, needs_human and cancelled resets the counters."""
+    from datetime import timedelta
+    clock.set_for_tests(FIXED)
+    admin = new_user(role="admin")
+    m = new_user(role="member")
+    proj = new_project(key="AC44H", grants={m["id"]: "member"})
+    started = FIXED + timedelta(days=1)
+    completed = FIXED + timedelta(days=2)
+    tickets = [new_ticket(proj, status=s, attempt_count=4, timeout_count=3,
+                          min_tier=3, started_at=started,
+                          completed_at=completed)
+               for s in ("done", "needs_human", "cancelled")]
+    for t, before in zip(tickets, ("done", "needs_human", "cancelled")):
+        r = ticket_action(client, m, t, "reopen")
+        assert r.status_code == 200, r.text
+        ticket = assert_ticket(r.json())
+        assert ticket["status"] == "open"
+        assert ticket["attempt_count"] == 0
+        assert ticket["timeout_count"] == 0
+        assert ticket["completed_at"] is None
+        assert ticket["claimant_run_id"] is None
+        assert ticket["min_tier"] == 3
+        assert ticket["started_at"] == ts(started)
+        events = events_of(client, admin["headers"], t)
+        reopened = [e for e in events if e["kind"] == "reopened"][-1]
+        assert reopened["run_id"] is None
+        assert reopened["detail"] == {"status_from": before,
+                                      "status_to": "open"}
+
+
+def test_ac_44_reopen_done_with_real_run(client, store, new_user,
+                                         new_project, new_ticket):
+    """4.2: reopening a done ticket keeps its run in the list."""
+    admin = new_user(role="admin")
+    m = new_user(role="member")
+    proj = new_project(key="AC44I", grants={m["id"]: "member"})
+    w = api_agent(client, admin)
+    t = new_ticket(proj)
+    r = claim(client, w, t)
+    assert r.status_code == 201, r.text
+    run_id = r.json()["run"]["id"]
+    store_update(store, "runs", run_id, state="completed", result="passed")
+    store_update(store, "tickets", t["id"], status="done")
+    r = ticket_action(client, m, t, "reopen")
+    assert r.status_code == 200, r.text
+    ticket = assert_ticket(r.json())
+    assert ticket["status"] == "open"
+    assert ticket["claimant_run_id"] is None
+    got = get_ticket(client, admin["headers"], t)
+    assert len(got["runs"]) == 1
+    assert got["runs"][0]["id"] == run_id
+    assert got["runs"][0]["state"] == "completed"
+    r = claim(client, w, t)
+    assert r.status_code == 201, r.text
+    got = get_ticket(client, admin["headers"], t)
+    assert len(got["runs"]) == 2
+
+
+def test_ac_44_reopen_from_status_that_does_not_allow(client, store,
+                                                      new_user, new_project,
+                                                      new_ticket):
+    """4.2: reopen from open, in_progress, in_review, blocked is 409."""
+    admin = new_user(role="admin")
+    m = new_user(role="member")
+    proj = new_project(key="AC44J", grants={m["id"]: "member"})
+    w = api_agent(client, admin)
+    t1 = new_ticket(proj)
+    t2 = new_ticket(proj)
+    r = claim(client, w, t2)
+    assert r.status_code == 201, r.text
+    run2 = r.json()["run"]["id"]
+    to_in_review(store, t2["id"], run2)
+    t3 = new_ticket(proj)
+    r = ticket_action(client, m, t3, "block", {"reason": "x"})
+    assert r.status_code == 200, r.text
+    for t, status in ((t1, "open"), (t2, "in_review"), (t3, "blocked")):
+        before = get_ticket(client, admin["headers"], t)
+        r = ticket_action(client, m, t, "reopen")
+        body = expect_error(r, 409, "invalid_transition")
+        assert body["error"]["details"] == {"status": status}
+        assert get_ticket(client, admin["headers"], t) == before
+    # in_progress: a fresh claim
+    t4 = new_ticket(proj)
+    r = claim(client, w, t4)
+    assert r.status_code == 201, r.text
+    before = get_ticket(client, admin["headers"], t4)
+    r = ticket_action(client, m, t4, "reopen")
+    body = expect_error(r, 409, "invalid_transition")
+    assert body["error"]["details"] == {"status": "in_progress"}
+    assert get_ticket(client, admin["headers"], t4) == before
+
+
+def test_ac_44_actions_who(client, store, new_user, new_project, new_ticket):
+    """11.4, 5.4: who may unblock, cancel and reopen."""
+    admin = new_user(role="admin")
+    m = new_user(role="member")
+    proj = new_project(key="AC44K", grants={m["id"]: "member"})
+    viewer = new_user(role="member")
+    new_project(key="AC44K2", grants={viewer["id"]: "viewer"})
+    none_user = new_user(role="member")
+    new_project(key="AC44K3", grants={none_user["id"]: "none"})
+    w = api_agent(client, admin)
+    verifier = api_agent(client, admin, role="verifier")
+    unknown = {"id": "00000000-0000-0000-0000-000000000000"}
+    for action, status in (("unblock", "blocked"), ("cancel", "open"),
+                           ("reopen", "done")):
+        t = new_ticket(proj, status=status)
+        before = get_ticket(client, admin["headers"], t)
+        r = ticket_action(client, viewer, t, action)
+        expect_error(r, 403, "forbidden")
+        r = ticket_action(client, w, t, action)
+        expect_error(r, 403, "forbidden")
+        r = ticket_action(client, verifier, t, action)
+        expect_error(r, 403, "forbidden")
+        r = ticket_action(client, none_user, t, action)
+        expect_error(r, 404, "not_found")
+        r = ticket_action(client, m, unknown, action)
+        expect_error(r, 404, "not_found")
+        r = client.post("/api/v1/tickets/{}/{}".format(t["id"], action),
+                        json={})
+        expect_error(r, 401, "unauthenticated")
+        r = ticket_action(client, m, t, action, {"x": 1})
+        expect_error(r, 422, "unprocessable")
+        assert get_ticket(client, admin["headers"], t) == before
+        # control: M gets 200
+        r = ticket_action(client, m, t, action)
+        assert r.status_code == 200, r.text
+    # for cancel, the worker that holds the ticket is also 403
+    t = new_ticket(proj)
+    r = claim(client, w, t)
+    assert r.status_code == 201, r.text
+    r = ticket_action(client, w, t, "cancel")
+    expect_error(r, 403, "forbidden")

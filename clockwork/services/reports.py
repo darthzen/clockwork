@@ -102,7 +102,10 @@ def cost_report(store, principal, group_by: str | None, date_from: str | None,
 
         to = _parse_ts(date_to, "to") if date_to is not None else tx.now
         if date_from is None:
-            date_from = (to - timedelta(days=30)).isoformat()
+            try:
+                date_from = (to - timedelta(days=30)).isoformat()
+            except OverflowError:
+                raise _validation("to", "Must be later than from.")
         date_from_dt = _parse_ts(date_from, "from")
         if to <= date_from_dt:
             raise _validation("to", "Must be later than from.")

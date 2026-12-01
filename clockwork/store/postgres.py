@@ -312,6 +312,16 @@ FOR UPDATE OF t SKIP LOCKED;""",
         if "mismatch" in filters and filters["mismatch"] is not None:
             parts.append("r.mismatch = %s")
             params.append(filters["mismatch"])
+        if filters.get("awaiting") == "check":
+            parts.append("r.state = 'completed' AND r.result IS NULL AND r.machine_check_command IS NOT NULL"
+                         " AND t.status = 'in_review' AND t.claimant_run_id = r.id"
+                         " AND NOT EXISTS (SELECT 1 FROM check_results c WHERE c.run_id = r.id)")
+        elif filters.get("awaiting") == "verdict":
+            parts.append("r.state = 'completed' AND r.result IS NULL AND r.requires_verdict"
+                         " AND t.status = 'in_review' AND t.claimant_run_id = r.id"
+                         " AND NOT EXISTS (SELECT 1 FROM verdicts v WHERE v.run_id = r.id)"
+                         " AND (r.machine_check_command IS NULL"
+                         " OR EXISTS (SELECT 1 FROM check_results c WHERE c.run_id = r.id AND c.passed))")
         if before is not None:
             parts.append("r.id < %s")
             params.append(before)
@@ -337,6 +347,12 @@ FOR UPDATE OF t SKIP LOCKED;""",
         return {rid: {"check_result": check_map.get(rid),
                       "verdict": verdict_map.get(rid)}
                 for rid in run_ids}
+
+    def next_higher_tier(self, min_tier: int) -> int | None:
+        row = self.conn.execute(
+            "SELECT min(tier) FROM agents WHERE role = 'worker' AND is_active AND tier > %s",
+            (min_tier,)).fetchone()
+        return row["min"] if row else None
 
 
 class PostgresStore:

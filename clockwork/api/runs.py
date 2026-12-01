@@ -5,10 +5,11 @@ from fastapi import APIRouter, Depends, Query, Response
 from clockwork import runtime
 from clockwork.api.deps import get_principal
 from clockwork.auth import Principal
-from clockwork.schemas import (ClaimNextBody, CompleteBody, EmptyBody,
-                               FailBody, HeartbeatBody, ReleaseBody,
-                               RunUsageBody)
+from clockwork.schemas import (CheckResultBody, ClaimNextBody, CompleteBody,
+                               EmptyBody, FailBody, HeartbeatBody,
+                               ReleaseBody, RunUsageBody, VerdictBody)
 from clockwork.services import runs as service
+from clockwork.services import signals as signal_service
 
 router = APIRouter(prefix="/api/v1", tags=["runs"])
 
@@ -90,3 +91,19 @@ def release_run(run_id: str, body: ReleaseBody,
     return service.release_run(runtime.get_store(), principal, run_id,
                                body.model_dump()["reason"],
                                body.model_dump()["usage"])
+
+
+@router.post("/runs/{run_id}/check-result", status_code=201)
+def check_result(run_id: str, body: CheckResultBody,
+                 principal: Principal = Depends(get_principal)) -> dict:
+    d = body.model_dump()
+    return signal_service.record_check_result(runtime.get_store(), principal, run_id,
+                                       d["exit_code"], d["output_tail"])
+
+
+@router.post("/runs/{run_id}/verdict", status_code=201)
+def verdict(run_id: str, body: VerdictBody,
+            principal: Principal = Depends(get_principal)) -> dict:
+    d = body.model_dump()
+    return signal_service.record_verdict(runtime.get_store(), principal, run_id,
+                                  d["passed"], d["score"], d["notes"])

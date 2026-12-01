@@ -402,7 +402,7 @@ def test_ac_47_nothing_but_a_signal_closes_it(client, store, new_user,
     assert r.status_code == 200, r.text
     clock.set_for_tests(FIXED + timedelta(days=1))
     assert get_ticket(client, A["headers"], t)["status"] == "in_review"
-    # another worker cannot claim
+    # another worker cannot claim (project active, ticket in_review)
     r = claim(client, W2, t)
     body = expect_error(r, 409, "ticket_not_open")
     assert body["error"]["details"] == {"status": "in_review"}
@@ -687,7 +687,7 @@ def test_ac_48_neither_complete_is_done(client, store, new_user, new_project):
     last = assert_event(events[-1])
     assert last["detail"] == {"status_from": "in_progress",
                               "status_to": "done"}
-    # a claim on it: 409
+    # a claim on it: 409 (project active, ticket done)
     r = claim(client, W2, t)
     body = expect_error(r, 409, "ticket_not_open")
     assert body["error"]["details"] == {"status": "done"}
@@ -1121,12 +1121,15 @@ def test_ac_52_archived_project_fail(client, store, new_user, new_project):
     A = new_user(role="admin")
     M = new_user(role="member")
     W = api_agent(client, A)
-    proj = new_project(key="AC52I", grants={M["id"]: "member"},
-                       status="archived")
+    proj = new_project(key="AC52I", grants={M["id"]: "member"})
     t = policy_ticket(client, M, proj)
     r = claim(client, W, t)
     assert r.status_code == 201, r.text
     run_id = r.json()["run"]["id"]
+    # the project is archived while the run holds the ticket (4.7)
+    r = client.patch("/api/v1/projects/{}".format(proj["id"]),
+                     headers=A["headers"], json={"status": "archived"})
+    assert r.status_code == 200, r.text
     r = fail(client, W, run_id)
     assert r.status_code == 200, r.text
     ticket = assert_ticket(r.json()["ticket"])

@@ -3051,3 +3051,161 @@ def test_ac_58_c_only_the_claimant_run(client, store, new_user, new_project):
     # M cancels again: empty
     assert ticket_action(client, M, t, "cancel").status_code == 200
     assert awaiting(client, A["headers"], "check") == set()
+
+
+def test_ac_58_d_the_other_filters(client, store, new_user, new_project):
+    """5.5: the other filters combine with AND, and limit and cursor
+    paginate."""
+    clock.set_for_tests(FIXED)
+    A = new_user(role="admin")
+    M = new_user(role="member")
+    W1 = api_agent(client, A)
+    W2 = api_agent(client, A)
+    proj1 = new_project(key="AC58D1", grants={M["id"]: "member"})
+    proj2 = new_project(key="AC58D2", grants={M["id"]: "member"})
+
+    def waiting_run(project, worker):
+        t = policy_ticket(client, M, project)
+        r = claim(client, worker, t)
+        assert r.status_code == 201, r.text
+        run_id = r.json()["run"]["id"]
+        assert complete(client, worker, run_id).status_code == 200
+        return run_id
+
+    run1 = waiting_run(proj1, W1)
+    run2 = waiting_run(proj2, W2)
+    assert awaiting(client, A["headers"], "verdict") == {run1, run2}
+    # project_id
+    assert awaiting(client, A["headers"], "verdict",
+                    project_id=proj1["key"]) == {run1}
+    assert awaiting(client, A["headers"], "verdict",
+                    project_id=proj2["key"]) == {run2}
+    # agent_id
+    assert awaiting(client, A["headers"], "verdict",
+                    agent_id=W1["id"]) == {run1}
+    assert awaiting(client, A["headers"], "verdict",
+                    agent_id=W2["id"]) == {run2}
+    # agent_id=me asked by the worker itself
+    assert awaiting(client, W1["headers"], "verdict",
+                    agent_id="me") == {run1}
+    assert awaiting(client, W2["headers"], "verdict",
+                    agent_id="me") == {run2}
+    # state=running with awaiting=verdict: none
+    assert awaiting(client, A["headers"], "verdict",
+                    state="running") == set()
+    # limit and cursor
+    r = client.get("/api/v1/runs", headers=A["headers"],
+                   params={"awaiting": "verdict", "limit": 1})
+    assert r.status_code == 200, r.text
+    page = r.json()
+    assert set(page.keys()) == {"items", "next_cursor"}
+    assert len(page["items"]) == 1
+    assert page["next_cursor"] is not None
+    r = client.get("/api/v1/runs", headers=A["headers"],
+                   params={"awaiting": "verdict", "limit": 1,
+                           "cursor": page["next_cursor"]})
+    assert r.status_code == 200, r.text
+    page2 = r.json()
+    assert len(page2["items"]) == 1
+    assert page2["next_cursor"] is None
+    assert {item["id"] for item in page["items"]} | \
+           {item["id"] for item in page2["items"]} == {run1, run2}
+
+
+def test_ac_58_e_visibility(client, store, new_user, new_project):
+    """5.5: a member with a none grant sees only the runs of the project
+    they can see; an agent sees everything; a global none sees nothing."""
+    clock.set_for_tests(FIXED)
+    A = new_user(role="admin")
+    M = new_user(role="member")
+    W1 = api_agent(client, A)
+    W2 = api_agent(client, A)
+    V = api_agent(client, A, role="verifier")
+    H = new_user(role="member")
+    N = new_user(role="none")
+    proj1 = new_project(key="AC58E1", grants={M["id"]: "member",
+                                              H["id"]: "member"})
+    proj2 = new_project(key="AC58E2", grants={M["id"]: "member",
+                                              H["id"]: "none"})
+
+    def waiting_run(project, worker):
+        t = policy_ticket(client, M, project)
+        r = claim(client, worker, t)
+        assert r.status_code == 201, r.text
+        run_id = r.json()["run"]["id"]
+        assert complete(client, worker, run_id).status_code == 200
+        return t, run_id
+
+    t1, run1 = waiting_run(proj1, W1)
+    t2, run2 = waiting_run(proj2, W2)
+    # H sees only run1
+    assert awaiting(client, H["headers"], "verdict") == {run1}
+    # with the hidden run's agent or ticket: still only run1
+    assert awaiting(client, H["headers"], "verdict",
+                    agent_id=W2["id"]) == set()
+    assert awaiting(client, H["headers"], "verdict",
+                    ticket_id=t2["ref"]) == set()
+    # V (an agent) sees both
+    assert awaiting(client, V["headers"], "verdict") == {run1, run2}
+    # a user whose global role is none sees an empty page
+    r = client.get("/api/v1/runs", headers=N["headers"],
+                   params={"awaiting": "verdict", "limit": 200})
+    assert r.status_code == 200, r.text
+    assert r.json()["items"] == []
+
+
+def test_ac_58_f_awaiting_is_checked(client, store, new_user, new_project):
+    """5.5: awaiting takes check or verdict, case-sensitive."""
+    clock.set_for_tests(FIXED)
+    A = new_user(role="admin")
+    M = new_user(role="member")
+    W = api_agent(client, A)
+    proj = new_project(key="AC58F", grants={M["id"]: "member"})
+    t = policy_ticket(client, M, proj, check=True)
+    run_id = in_review(client, W, t)
+    # control: awaiting=check is 200
+    assert awaiting(client, A["headers"], "check") == {run_id}
+    # 422 for bogus and CHECK, naming awaiting
+    r = client.get("/api/v1/runs", headers=A["headers"],
+                   params={"awaiting": "bogus", "limit": 200})
+    body = expect_error(r, 422, "validation_failed")
+    assert named_fields(body) == ["awaiting"]
+    r = client.get("/api/v1/runs", headers=A["headers"],
+                   params={"awaiting": "CHECK", "limit": 200})
+    body = expect_error(r, 422, "validation_failed")
+    assert named_fields(body) == ["awaiting"]
+    # no token: 401
+    r = client.get("/api/v1/runs", headers={},
+                   params={"awaiting": "check", "limit": 200})
+    expect_error(r, 401, "unauthenticated")
+
+
+def test_ac_58_g_the_verifiers_loop(client, store, new_user, new_project):
+    """12.3: the verifier's loop. Read the list, judge every run, read
+    again: empty."""
+    clock.set_for_tests(FIXED)
+    A = new_user(role="admin")
+    M = new_user(role="member")
+    W = api_agent(client, A)
+    V = api_agent(client, A, role="verifier")
+    proj = new_project(key="AC58G", grants={M["id"]: "member"})
+    tickets = []
+    for _ in range(3):
+        t = policy_ticket(client, M, proj)
+        run_id = in_review(client, W, t)
+        tickets.append((t, run_id))
+    run_ids = [run_id for _, run_id in tickets]
+    assert awaiting(client, V["headers"], "verdict") == set(run_ids)
+    # judge: two pass, one fails
+    r = verdict(client, V, run_ids[0], passed=True)
+    assert r.status_code == 201, r.text
+    r = verdict(client, V, run_ids[1], passed=True)
+    assert r.status_code == 201, r.text
+    r = verdict(client, V, run_ids[2], passed=False)
+    assert r.status_code == 201, r.text
+    # read again: empty
+    assert awaiting(client, V["headers"], "verdict") == set()
+    # the three tickets: done, done, open
+    assert get_ticket(client, A["headers"], tickets[0][0])["status"] == "done"
+    assert get_ticket(client, A["headers"], tickets[1][0])["status"] == "done"
+    assert get_ticket(client, A["headers"], tickets[2][0])["status"] == "open"

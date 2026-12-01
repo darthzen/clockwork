@@ -1159,3 +1159,247 @@ def in_review(client, worker, ticket):
     r = complete(client, worker, run_id)
     assert r.status_code == 200, r.text
     return run_id
+
+
+# --- AC-49: a passing verdict closes a run without a machine check ----------
+
+
+def test_ac_49_passing_verdict_closes(client, store, new_user, new_project):
+    """4.4: a verdict-only ticket is closed by a passing verdict alone."""
+    from datetime import timedelta
+    clock.set_for_tests(FIXED)
+    A = new_user(role="admin")
+    M = new_user(role="member")
+    W = api_agent(client, A)
+    V = api_agent(client, A, role="verifier")
+    proj = new_project(key="AC49A", grants={M["id"]: "member"})
+    t = policy_ticket(client, M, proj)
+    r = claim(client, W, t)
+    assert r.status_code == 201, r.text
+    run_id = r.json()["run"]["id"]
+    clock.set_for_tests(FIXED + timedelta(hours=1))
+    r = complete(client, W, run_id)
+    assert r.status_code == 200, r.text
+    clock.set_for_tests(FIXED + timedelta(hours=2))
+    r = verdict(client, V, run_id, passed=True, score=87.5,
+                notes="meets all criteria")
+    assert r.status_code == 201, r.text
+    body = r.json()
+    assert list(body.keys()) == ["verdict", "ticket", "run"]
+    v = assert_verdict(body["verdict"])
+    assert v["run_id"] == run_id
+    assert v["passed"] is True
+    assert v["score"] == 87.5
+    assert v["notes"] == "meets all criteria"
+    assert v["created_by"] == V["ref"]
+    assert v["created_at"] == ts(FIXED + timedelta(hours=2))
+    ticket = assert_ticket(body["ticket"])
+    assert ticket["status"] == "done"
+    assert ticket["completed_at"] == ts(FIXED + timedelta(hours=2))
+    assert ticket["claimant_run_id"] == run_id
+    assert ticket["attempt_count"] == 0
+    assert ticket["min_tier"] == 2
+    run = assert_run(body["run"])
+    assert run["state"] == "completed"
+    assert run["result"] == "passed"
+    assert run["finished_at"] == ts(FIXED + timedelta(hours=1))
+    assert run["verdict"] == v
+    assert run["check_result"] is None
+    got = get_run(client, A["headers"], run_id)
+    assert got["verdict"] == v
+    assert got["check_result"] is None
+    assert got["result"] == "passed"
+    events = events_of(client, A["headers"], t)
+    assert [e["kind"] for e in events] == ["created", "claimed",
+                                           "run_completed",
+                                           "verdict_recorded"]
+    last = assert_event(events[-1])
+    assert last["run_id"] == run_id
+    assert last["created_by"] == V["ref"]
+    assert last["detail"] == {"verdict_id": v["id"], "passed": True,
+                              "score": 87.5, "status_from": "in_review",
+                              "status_to": "done", "attempt_count": 0}
+
+
+def test_ac_49_a_person_may_judge(client, store, new_user, new_project):
+    """11.4: a member records a verdict; created_by is the person."""
+    from datetime import timedelta
+    clock.set_for_tests(FIXED)
+    A = new_user(role="admin")
+    M = new_user(role="member")
+    W = api_agent(client, A)
+    proj = new_project(key="AC49B", grants={M["id"]: "member"})
+    t = policy_ticket(client, M, proj)
+    run_id = in_review(client, W, t)
+    clock.set_for_tests(FIXED + timedelta(hours=2))
+    r = verdict(client, M, run_id, passed=True)
+    assert r.status_code == 201, r.text
+    body = r.json()
+    assert list(body.keys()) == ["verdict", "ticket", "run"]
+    v = assert_verdict(body["verdict"])
+    assert v["created_by"] == M["ref"]
+    assert v["passed"] is True
+    assert assert_ticket(body["ticket"])["status"] == "done"
+    assert assert_run(body["run"])["result"] == "passed"
+
+
+def test_ac_49_score_never_decides(client, store, new_user, new_project):
+    """3.11 line 446: passed decides, score is extra information."""
+    from datetime import timedelta
+    clock.set_for_tests(FIXED)
+    A = new_user(role="admin")
+    M = new_user(role="member")
+    W = api_agent(client, A)
+    V = api_agent(client, A, role="verifier")
+    proj = new_project(key="AC49C", grants={M["id"]: "member"})
+    # passed true with score 0 still closes
+    t = policy_ticket(client, M, proj)
+    run_id = in_review(client, W, t)
+    clock.set_for_tests(FIXED + timedelta(hours=2))
+    r = verdict(client, V, run_id, passed=True, score=0)
+    assert r.status_code == 201, r.text
+    assert assert_ticket(r.json()["ticket"])["status"] == "done"
+    # notes absent and null both store ""
+    t2 = policy_ticket(client, M, proj)
+    run2 = in_review(client, W, t2)
+    r = verdict(client, V, run2, passed=True)
+    assert r.status_code == 201, r.text
+    assert assert_verdict(r.json()["verdict"])["notes"] == ""
+    t3 = policy_ticket(client, M, proj)
+    run3 = in_review(client, W, t3)
+    r = verdict(client, V, run3, passed=True, notes=None)
+    assert r.status_code == 201, r.text
+    assert assert_verdict(r.json()["verdict"])["notes"] == ""
+    # score 100 is accepted
+    t4 = policy_ticket(client, M, proj)
+    run4 = in_review(client, W, t4)
+    r = verdict(client, V, run4, passed=True, score=100)
+    assert r.status_code == 201, r.text
+    assert assert_verdict(r.json()["verdict"])["score"] == 100
+
+
+def test_ac_49_verdict_validation(client, store, new_user, new_project):
+    """5.6 line 209, 2.10: the verdict body rules, one 422 each."""
+    from datetime import timedelta
+    clock.set_for_tests(FIXED)
+    A = new_user(role="admin")
+    M = new_user(role="member")
+    W = api_agent(client, A)
+    V = api_agent(client, A, role="verifier")
+    proj = new_project(key="AC49D", grants={M["id"]: "member"})
+    t = policy_ticket(client, M, proj)
+    run_id = in_review(client, W, t)
+    # no passed (names passed)
+    r = run_action(client, V, run_id, "verdict", {"score": 50})
+    body = expect_error(r, 422, "validation_failed")
+    assert "passed" in named_fields(body)
+    # passed null
+    r = run_action(client, V, run_id, "verdict",
+                   {"passed": None, "score": 50})
+    body = expect_error(r, 422, "validation_failed")
+    assert "passed" in named_fields(body)
+    # passed "true"
+    r = run_action(client, V, run_id, "verdict",
+                   {"passed": "true", "score": 50})
+    body = expect_error(r, 422, "validation_failed")
+    assert "passed" in named_fields(body)
+    # passed 1
+    r = run_action(client, V, run_id, "verdict",
+                   {"passed": 1, "score": 50})
+    body = expect_error(r, 422, "validation_failed")
+    assert "passed" in named_fields(body)
+    # no score (names score)
+    r = run_action(client, V, run_id, "verdict", {"passed": True})
+    body = expect_error(r, 422, "validation_failed")
+    assert "score" in named_fields(body)
+    # score null
+    r = run_action(client, V, run_id, "verdict",
+                   {"passed": True, "score": None})
+    body = expect_error(r, 422, "validation_failed")
+    assert "score" in named_fields(body)
+    # score -0.1
+    r = run_action(client, V, run_id, "verdict",
+                   {"passed": True, "score": -0.1})
+    body = expect_error(r, 422, "validation_failed")
+    assert "score" in named_fields(body)
+    # score 100.1
+    r = run_action(client, V, run_id, "verdict",
+                   {"passed": True, "score": 100.1})
+    body = expect_error(r, 422, "validation_failed")
+    assert "score" in named_fields(body)
+    # notes of 4001 characters
+    r = run_action(client, V, run_id, "verdict",
+                   {"passed": True, "score": 50, "notes": "x" * 4001})
+    body = expect_error(r, 422, "validation_failed")
+    assert "notes" in named_fields(body)
+    # unknown fields: the request names no verifier
+    r = run_action(client, V, run_id, "verdict",
+                   {"passed": True, "score": 50, "verifier_id": "a"})
+    body = expect_error(r, 422, "validation_failed")
+    assert "verifier_id" in named_fields(body)
+    r = run_action(client, V, run_id, "verdict",
+                   {"passed": True, "score": 50, "created_by": V["ref"]})
+    body = expect_error(r, 422, "validation_failed")
+    assert "created_by" in named_fields(body)
+    # the run is untouched and the ticket in_review
+    got = get_run(client, A["headers"], run_id)
+    assert got["verdict"] is None
+    assert got["check_result"] is None
+    assert got["result"] is None
+    assert got["state"] == "completed"
+    assert get_ticket(client, A["headers"], t)["status"] == "in_review"
+    # control
+    r = verdict(client, V, run_id, passed=True)
+    assert r.status_code == 201, r.text
+    assert assert_ticket(r.json()["ticket"])["status"] == "done"
+
+
+def test_ac_49_verdict_who(client, store, new_user, new_project):
+    """11.4, 2.7, 4.7: who may send a verdict, and archived projects."""
+    from datetime import timedelta
+    clock.set_for_tests(FIXED)
+    A = new_user(role="admin")
+    M = new_user(role="member")
+    W = api_agent(client, A)
+    V = api_agent(client, A, role="verifier")
+    viewer = new_user(role="member")
+    none_user = new_user(role="member")
+    proj = new_project(key="AC49E", grants={M["id"]: "member",
+                                            viewer["id"]: "viewer",
+                                            none_user["id"]: "none"})
+    t = policy_ticket(client, M, proj)
+    run_id = in_review(client, W, t)
+    # a project viewer: 403 forbidden
+    r = verdict(client, viewer, run_id, passed=True)
+    body = expect_error(r, 403, "forbidden")
+    assert body["error"]["details"] is None
+    # a none grant: 404
+    r = verdict(client, none_user, run_id, passed=True)
+    expect_error(r, 404, "not_found")
+    # an unknown run id: 404
+    r = verdict(client, V, "00000000-0000-0000-0000-000000000000",
+                passed=True)
+    expect_error(r, 404, "not_found")
+    # no token: 401
+    r = client.post("/api/v1/runs/{}/verdict".format(run_id),
+                    json={"passed": True, "score": 90})
+    expect_error(r, 401, "unauthenticated")
+    # the run is untouched after each
+    got = get_run(client, A["headers"], run_id)
+    assert got["verdict"] is None
+    assert got["result"] is None
+    assert got["state"] == "completed"
+    assert get_ticket(client, A["headers"], t)["status"] == "in_review"
+    # control
+    r = verdict(client, V, run_id, passed=True)
+    assert r.status_code == 201, r.text
+    # an archived project: the verdict still lands and closes
+    proj2 = new_project(key="AC49E2", grants={M["id"]: "member"})
+    t2 = policy_ticket(client, M, proj2)
+    run2 = in_review(client, W, t2)
+    r = client.patch("/api/v1/projects/{}".format(proj2["id"]),
+                     headers=A["headers"], json={"status": "archived"})
+    assert r.status_code == 200, r.text
+    r = verdict(client, V, run2, passed=True)
+    assert r.status_code == 201, r.text
+    assert assert_ticket(r.json()["ticket"])["status"] == "done"

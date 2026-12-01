@@ -691,3 +691,71 @@ def test_ac_35_not_finished_or_not_openrouter(store):
     for value in (returned, row):
         assert value["verification_state"] == "not_applicable"
     assert events(store, seeded2) == []
+
+
+def _mismatch_reasons(run, verified_cost, models_verified):
+    from clockwork.services.verification import mismatch_reasons
+    return mismatch_reasons(run, verified_cost, models_verified)
+
+
+def test_ac_36_example_8_3_has_no_reasons(store):
+    run = run_dict(model_used_reported="vendor/model-x", cost_reported_usd=0.01145)
+    assert _mismatch_reasons(run, 0.01161, ["vendor/model-x"]) == []
+
+
+def test_ac_36_model_reason(store):
+    run = run_dict(model_used_reported="vendor/model-x", cost_reported_usd=0.01145)
+    assert _mismatch_reasons(run, 0.01161, ["other/model"]) == ["model"]
+    # the comparison is exact and case-sensitive.
+    assert _mismatch_reasons(run, 0.01161, ["Vendor/Model-X"]) == ["model"]
+    # no reported model: no model reason.
+    run = run_dict(cost_reported_usd=0.01145)
+    run["model_used_reported"] = None
+    assert _mismatch_reasons(run, 0.01161, ["other/model"]) == []
+    # the reported model is among the verified models.
+    run = run_dict(model_used_reported="vendor/model-x", cost_reported_usd=0.01145)
+    assert _mismatch_reasons(run, 0.01161,
+                             ["other/model", "vendor/model-x"]) == []
+
+
+def test_ac_36_cost_reason(store):
+    # verified 1.0: more than 5% off is flagged, within 5% is not.
+    # a difference of exactly 5% is not tested: floats make 1.05 against 1.0
+    # come out just above 0.05.
+    run = run_dict(cost_reported_usd=1.06)
+    run["model_used_reported"] = None
+    assert _mismatch_reasons(run, 1.0, ["vendor/model-x"]) == ["cost"]
+    run = run_dict(cost_reported_usd=1.04)
+    run["model_used_reported"] = None
+    assert _mismatch_reasons(run, 1.0, ["vendor/model-x"]) == []
+    run = run_dict(cost_reported_usd=0.94)
+    run["model_used_reported"] = None
+    assert _mismatch_reasons(run, 1.0, ["vendor/model-x"]) == ["cost"]
+    run = run_dict(cost_reported_usd=0.96)
+    run["model_used_reported"] = None
+    assert _mismatch_reasons(run, 1.0, ["vendor/model-x"]) == []
+    # no reported cost: no cost reason.
+    run = run_dict()
+    run["cost_reported_usd"] = None
+    assert _mismatch_reasons(run, 1.0, ["vendor/model-x"]) == []
+
+
+def test_ac_36_verified_cost_zero(store):
+    run = run_dict(cost_reported_usd=0.000002)
+    run["model_used_reported"] = None
+    # above one millionth of a dollar is flagged.
+    assert _mismatch_reasons(run, 0, ["vendor/model-x"]) == ["cost"]
+    run = run_dict(cost_reported_usd=0.0000005)
+    run["model_used_reported"] = None
+    assert _mismatch_reasons(run, 0, ["vendor/model-x"]) == []
+    run = run_dict(cost_reported_usd=0.0)
+    run["model_used_reported"] = None
+    assert _mismatch_reasons(run, 0, ["vendor/model-x"]) == []
+    run = run_dict()
+    run["cost_reported_usd"] = None
+    assert _mismatch_reasons(run, 0, ["vendor/model-x"]) == []
+
+
+def test_ac_36_both_reasons_in_order(store):
+    run = run_dict(model_used_reported="vendor/model-x", cost_reported_usd=2.0)
+    assert _mismatch_reasons(run, 1.0, ["other/model"]) == ["model", "cost"]

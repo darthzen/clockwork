@@ -1,0 +1,34 @@
+{% extends "base.html" %}
+{% block body %}
+<div id="ticket" hx-get="/ui/fragments/tickets/{{ ticket.ref }}" hx-trigger="every 10s" hx-swap="innerHTML">
+  {% include "fragments/ticket.html" %}
+</div>
+{% if can_write %}
+<section id="actions">
+  <h2>Actions</h2>
+  <p><a href="/ui/tickets/{{ ticket.ref }}/edit">Edit</a></p>
+  {% if "block" in actions %}
+  <form method="post" action="/ui/tickets/{{ ticket.ref }}/block"><input type="hidden" name="next" value="/ui/tickets/{{ ticket.ref }}"><input name="reason" value=""><button>Block</button></form>
+  {% endif %}
+  {% if "unblock" in actions %}
+  <form method="post" action="/ui/tickets/{{ ticket.ref }}/unblock"><input type="hidden" name="next" value="/ui/tickets/{{ ticket.ref }}"><button>Unblock</button></form>
+  {% endif %}
+  {% if "cancel" in actions %}
+  <form method="post" action="/ui/tickets/{{ ticket.ref }}/cancel"><input type="hidden" name="next" value="/ui/tickets/{{ ticket.ref }}"><button>Cancel</button></form>
+  {% endif %}
+  {% if "reopen" in actions %}
+  <form method="post" action="/ui/tickets/{{ ticket.ref }}/reopen"><input type="hidden" name="next" value="/ui/tickets/{{ ticket.ref }}"><button>Reopen</button></form>
+  {% endif %}
+  {% if running_run %}
+  <form method="post" action="/ui/runs/{{ running_run.id }}/release"><input type="hidden" name="next" value="/ui/tickets/{{ ticket.ref }}"><input name="reason" value=""><button>Release run</button></form>
+  {% endif %}
+  {% if show_verdict %}
+  <form method="post" action="/ui/runs/{{ review_run.id }}/verdict"><input type="hidden" name="next" value="/ui/tickets/{{ ticket.ref }}"><select name="passed"><option value="yes">yes</option><option value="no">no</option></select><input name="score" value=""><textarea name="notes"></textarea><button>Record verdict</button></form>
+  {% endif %}
+  {% if show_check %}
+  <form method="post" action="/ui/runs/{{ review_run.id }}/check-result"><input type="hidden" name="next" value="/ui/tickets/{{ ticket.ref }}"><input name="exit_code" value=""><textarea name="output_tail"></textarea><button>Record check result</button></form>
+  {% endif %}
+  <form method="post" action="/ui/tickets/{{ ticket.ref }}/comments"><input type="hidden" name="next" value="/ui/tickets/{{ ticket.ref }}"><textarea name="body"></textarea><button>Add comment</button></form>
+</section>
+{% endif %}
+{% endblock %}

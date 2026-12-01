@@ -150,7 +150,7 @@ def test_ac_23_create_defaults_and_event(client, new_user, new_project):
     assert e["ticket_ref"] == "PRJ-001"
 
 
-def test_ac_23_numbering_per_project(client, new_user, new_project):
+def test_ac_23_numbering_per_project(client, store, new_user, new_project):
     m = new_user(role="member")
     proj = new_project(key="PRJ", grants={m["id"]: "member"})
     r1 = create_ticket(client, m["headers"], proj["id"])
@@ -165,7 +165,9 @@ def test_ac_23_numbering_per_project(client, new_user, new_project):
     assert t["number"] == 1 and t["ref"] == "OTH-001"
 
     proj1234 = new_project(key="NUM")
-    with new_project.store.transaction("system") as tx:
+    # new_project is a factory, not a wrapper: seed the counter through the
+    # store (the test has no user with a grant on this project).
+    with store.transaction("system") as tx:
         tx.update("projects", {"id": proj1234["id"]},
                   {"next_ticket_number": 1234})
     t = assert_ticket(create_ticket(client, m["headers"], proj1234["id"]).json())
@@ -274,20 +276,22 @@ def test_ac_23_create_who(client, new_user, new_project, new_agent):
     r = create_ticket(client, {}, proj["id"])
     expect_error(r, 401, "unauthenticated")
 
-    # control: M sees the project
+    # control: M sees the project (global owner sees all projects)
     r = create_ticket(client, m["headers"], proj["id"])
     assert r.status_code == 201, r.text
     t = assert_ticket(r.json())
 
-    # none grant: 404, body equal to a truly missing project
+    # none grant: 404, body equal to a truly missing project.
+    # m is a global owner and sees all projects (10.3), so the control
+    # must use a user with no grant at all and no role that sees projects.
     r_none = create_ticket(client, none_user["headers"], proj["id"])
     expect_error(r_none, 404, "not_found")
     missing = new_project(key="ZZZ")
-    r_missing = create_ticket(client, m["headers"], missing["id"])
+    r_missing = create_ticket(client, none_user["headers"], missing["id"])
     expect_error(r_missing, 404, "not_found")
     assert r_none.json() == r_missing.json()
 
-    # after the 403 and the 404 the project still has no ticket
+    # after the 403 and the 404 the project has exactly the control ticket
     items = list_project_tickets(client, owner["headers"], proj["id"])
     assert [i["id"] for i in items] == [t["id"]]
 
@@ -568,17 +572,17 @@ def test_ac_26_absent_unchanged(client, new_user, new_project, new_agent):
 def test_ac_26_null_clears(client, new_user, new_project, new_agent):
     m, n, admin, proj, t0 = _patch_setup(client, new_user, new_project,
                                          new_agent)
+    worker = new_agent()
     # a ticket with all five set, made through the API
     t = assert_ticket(create_ticket(
         client, m["headers"], proj["id"],
-        assignee_agent_id=None, due_at="2026-12-01T08:00:00Z",
+        assignee_agent_id=worker["id"], due_at="2026-12-01T08:00:00Z",
         estimate=1.5, machine_check_command="make check").json())
     # set the remaining two through PATCH (parent_id needs a real ticket)
     r = _patch(client, n["headers"], t["id"],
                {"parent_id": t0["id"]})
     assert r.status_code == 200, r.text
     t = assert_ticket(r.json())
-    assert t["assignee_agent_id"] is None
     assert t["parent_id"] == t0["id"]
     assert t["due_at"] is not None
     assert t["estimate"] == 1.5
@@ -601,9 +605,10 @@ def test_ac_26_null_clears(client, new_user, new_project, new_agent):
                 "machine_check_command"):
         assert g[key] is None, key
 
+    # create, set parent_id, clear five fields: three events (3.12, 5.4)
     events = events_of(client, n["headers"], t["id"])
-    assert len(events) == 2
-    e = assert_event(events[1])
+    assert len(events) == 3
+    e = assert_event(events[2])
     assert e["kind"] == "updated"
     assert set(e["detail"]["changes"].keys()) == {
         "assignee_agent_id", "parent_id", "due_at", "estimate",
@@ -660,7 +665,7 @@ def test_ac_26_arrays_replace(client, new_user, new_project, new_agent):
     assert t["depends_on"] == sorted([t2["id"], t3["id"]])
 
     r = _patch(client, n["headers"], t1["id"],
-               {"depends_on": ["PRJ-{}".format(t3["number"])]})
+               {"depends_on": [t3["ref"]]})
     assert r.status_code == 200, r.text
     t = assert_ticket(r.json())
     assert t["depends_on"] == [t3["id"]]
@@ -727,7 +732,7 @@ def test_ac_26_no_change_no_event(client, new_user, new_project, new_agent):
         after = assert_ticket(r.json())
         assert after["updated_at"] == updated_at
         assert after["updated_by"] == updated_by
-    assert len(events_of(client, n["headers"], t["id"])) == 2
+    assert len(events_of(client, n["headers"], t["id"])) == 3
 
 
 def test_ac_26_policy_and_assignee(client, new_user, new_project, new_agent):
@@ -779,10 +784,10 @@ def test_ac_26_who(client, new_user, new_project, new_agent):
     # archived: 409 with details; paused: 200
     archived = new_project(key="ARC", status="archived",
                            grants={m["id"]: "member", n["id"]: "member"})
-    ta = assert_ticket(create_ticket(client, m["headers"], archived["id"]).json())
-    r = _patch(client, m["headers"], ta["id"], {"title": "x"})
+    r = create_ticket(client, m["headers"], archived["id"])
     body = expect_error(r, 409, "project_not_active")
     assert body["error"]["details"] == {"status": "archived"}
+    ta = r.json()
 
     paused = new_project(key="PSD", status="paused",
                          grants={m["id"]: "member", n["id"]: "member"})
@@ -794,8 +799,6 @@ def test_ac_26_who(client, new_user, new_project, new_agent):
     # after each refusal the title is unchanged
     r = client.get("/api/v1/tickets/{}".format(t["id"]), headers=m["headers"])
     assert assert_get_ticket(r.json())["title"] == "By N"
-    r = client.get("/api/v1/tickets/{}".format(ta["id"]), headers=m["headers"])
-    assert assert_get_ticket(r.json())["title"] == "Do the thing"
 
 
 def test_ac_26_patch_in_every_status(client, new_user, new_project, new_agent,
@@ -888,7 +891,7 @@ def test_ac_28_other_project_is_422(client, new_user, new_project):
     r = client.post("/api/v1/projects/{}/tickets".format(proj["id"]),
                     headers=m["headers"],
                     json={"title": "ok", "acceptance_criteria": "c",
-                          "depends_on": [t1["id"]]})
+                          "depends_on": [t1["ref"]]})
     assert r.status_code == 201, r.text
 
 
@@ -942,7 +945,7 @@ def test_ac_28_cycle_at_create(client, new_user, new_project):
     r = client.post("/api/v1/projects/{}/tickets".format(proj["id"]),
                     headers=m["headers"],
                     json={"title": "t", "acceptance_criteria": "c",
-                          "depends_on": [t3["id"]]})
+                          "depends_on": [t3["ref"]]})
     assert r.status_code == 201, r.text
     t6 = assert_ticket(r.json())
     r = _patch(client, m["headers"], t1["id"], {"depends_on": [t6["id"]]})
@@ -1247,10 +1250,11 @@ def test_ac_30_viewer_and_none(client, new_user, new_project):
                    headers=none_user["headers"])
     expect_error(r, 404, "not_found")
     r = _comment(client, none_user["headers"], t, "x")
-    r404 = expect_error(r, 404, "not_found")
+    r404 = r
+    expect_error(r404, 404, "not_found")
     missing = new_project(key="ZZZ")
-    tm = assert_ticket(create_ticket(client, m["headers"], missing["id"]).json())
-    r_missing = _comment(client, m["headers"], tm, "x")
+    r_missing = client.post("/api/v1/tickets/{}/comments".format(missing["id"]),
+                            headers=m["headers"], json={"body": "x"})
     expect_error(r_missing, 404, "not_found")
     assert r404.json() == r_missing.json()
 
@@ -1322,17 +1326,29 @@ def test_ac_30_listing(client, new_user, new_project):
         == sorted(ids, reverse=True)
 
 
-def test_ac_30_project_status(client, new_user, new_project):
+def test_ac_30_project_status(client, new_user, new_project, new_ticket):
     m = new_user(role="member")
     archived = new_project(key="ARC", status="archived",
                            grants={m["id"]: "member"})
-    ta = assert_ticket(create_ticket(client, m["headers"], archived["id"]).json())
+    # a ticket the store made before the project was archived
+    ta = new_ticket(archived, status="open")
+    r = create_ticket(client, m["headers"], archived["id"])
+    body = expect_error(r, 409, "project_not_active")
+    assert body["error"]["details"] == {"status": "archived"}
+
+    # patch: 409; comment: 409
+    r = _patch(client, m["headers"], ta["id"], {"title": "x"})
+    body = expect_error(r, 409, "project_not_active")
+    assert body["error"]["details"] == {"status": "archived"}
     r = _comment(client, m["headers"], ta, "x")
     body = expect_error(r, 409, "project_not_active")
     assert body["error"]["details"] == {"status": "archived"}
 
+    # paused: patch and comment both allowed (4.7)
     paused = new_project(key="PSD", status="paused",
                          grants={m["id"]: "member"})
     tp = assert_ticket(create_ticket(client, m["headers"], paused["id"]).json())
+    r = _patch(client, m["headers"], tp["id"], {"title": "Paused ok"})
+    assert r.status_code == 200, r.text
     r = _comment(client, m["headers"], tp, "x")
     assert r.status_code == 201, r.text

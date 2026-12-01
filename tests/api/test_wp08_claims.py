@@ -993,3 +993,163 @@ def test_ac_39_ticket_started_at_first_claim_only(client, store, new_user,
     other_run = r.json()["run"]["id"]
     g = get_ticket(client, admin["headers"], t)
     assert other_run not in {x["id"] for x in g["runs"]}
+
+
+# --- AC-41: heartbeat ---------------------------------------------------------
+
+
+def test_ac_41_heartbeat_ok(client, store, new_user, new_project):
+    """5.5 line 149: a heartbeat on a running run returns ok and moves last_heartbeat_at."""
+    from datetime import timedelta
+    clock.set_for_tests(FIXED)
+    admin = new_user(role="admin")
+    m = new_user(role="member")
+    proj = new_project(key="AC41A", grants={m["id"]: "member"})
+    w = api_agent(client, admin)
+    t = api_ticket(client, m, proj)
+    r = claim(client, w, t)
+    assert r.status_code == 201, r.text
+    run_id = r.json()["run"]["id"]
+    events_before = [e["seq"] for e in events_of(client, admin["headers"], t)]
+    clock.set_for_tests(FIXED + timedelta(seconds=45))
+    r = run_action(client, w, run_id, "heartbeat", {})
+    assert r.status_code == 200, r.text
+    assert r.json() == {"ok": True}
+    got = get_run(client, admin["headers"], run_id)
+    assert got["last_heartbeat_at"] == ts(FIXED + timedelta(seconds=45))
+    assert got["state"] == "running"
+    assert got["started_at"] == ts(FIXED)
+    events_after = events_of(client, admin["headers"], t)
+    assert [e["seq"] for e in events_after] == events_before
+
+
+def test_ac_41_heartbeat_with_usage(client, store, new_user, new_project):
+    """5.5 line 149, 8.4: heartbeat with usage merges tokens and costs."""
+    from datetime import timedelta
+    clock.set_for_tests(FIXED)
+    admin = new_user(role="admin")
+    m = new_user(role="member")
+    proj = new_project(key="AC41B", grants={m["id"]: "member"})
+    w = api_agent(client, admin)
+    t = api_ticket(client, m, proj)
+    r = claim(client, w, t)
+    assert r.status_code == 201, r.text
+    run_id = r.json()["run"]["id"]
+    r = run_action(client, w, run_id, "heartbeat", {"usage": LOCAL_USAGE})
+    assert r.status_code == 200, r.text
+    got = get_run(client, admin["headers"], run_id)
+    assert got["tokens_input"] == 12500
+    assert got["tokens_output"] == 3200
+    assert got["inference_time_s"] == 90
+    assert got["cost_computed_usd"] == pytest.approx(0.00875, abs=1e-8)
+    assert got["throughput_tps"] == pytest.approx(174.4444, abs=1e-4)
+    assert got["shadow_cost_per_mtok"] == pytest.approx(0.55732484, abs=1e-8)
+    assert got["cost_usd"] == pytest.approx(0.00875, abs=1e-8)
+    assert got["state"] == "running"
+    # null usage member is a no-op
+    r = run_action(client, w, run_id, "heartbeat", {"usage": None})
+    assert r.status_code == 200, r.text
+    got = get_run(client, admin["headers"], run_id)
+    assert got["tokens_input"] == 12500
+    assert got["tokens_output"] == 3200
+    assert got["cost_computed_usd"] == pytest.approx(0.00875, abs=1e-8)
+
+
+def test_ac_41_late_heartbeat_ok(client, store, new_user, new_project):
+    """D22: a heartbeat 10 minutes late is still accepted (sweeper is WP-10)."""
+    from datetime import timedelta
+    clock.set_for_tests(FIXED)
+    admin = new_user(role="admin")
+    m = new_user(role="member")
+    proj = new_project(key="AC41C", grants={m["id"]: "member"})
+    w = api_agent(client, admin)
+    t = api_ticket(client, m, proj)
+    r = claim(client, w, t)
+    assert r.status_code == 201, r.text
+    run_id = r.json()["run"]["id"]
+    clock.set_for_tests(FIXED + timedelta(minutes=10))
+    r = run_action(client, w, run_id, "heartbeat", {})
+    assert r.status_code == 200, r.text
+    got = get_run(client, admin["headers"], run_id)
+    assert got["last_heartbeat_at"] == ts(FIXED + timedelta(minutes=10))
+
+
+def test_ac_41_who(client, store, new_user, new_project):
+    """5.5 line 149, 11-auth 147-169: only the run's agent may heartbeat."""
+    from datetime import timedelta
+    clock.set_for_tests(FIXED)
+    admin = new_user(role="admin")
+    m = new_user(role="member")
+    owner = new_user(role="owner")
+    proj = new_project(key="AC41D", grants={m["id"]: "member"})
+    w = api_agent(client, admin)
+    other_w = api_agent(client, admin)
+    verifier = api_agent(client, admin, role="verifier")
+    t = api_ticket(client, m, proj)
+    r = claim(client, w, t)
+    assert r.status_code == 201, r.text
+    run_id = r.json()["run"]["id"]
+    clock.set_for_tests(FIXED + timedelta(seconds=45))
+    # other worker, verifier, member, owner: 403
+    for caller in (other_w, verifier, m, owner):
+        r = run_action(client, caller, run_id, "heartbeat", {})
+        expect_error(r, 403, "forbidden")
+    # none grant: 404
+    none_user = new_user(role="member")
+    new_project(key="AC41D2", grants={none_user["id"]: "none"})
+    r = run_action(client, none_user, run_id, "heartbeat", {})
+    expect_error(r, 404, "not_found")
+    # unknown run id: 404
+    r = run_action(client, w, "00000000-0000-0000-0000-000000000000", "heartbeat", {})
+    expect_error(r, 404, "not_found")
+    # no token: 401
+    r = client.post("/api/v1/runs/{}/heartbeat".format(run_id), json={})
+    expect_error(r, 401, "unauthenticated")
+    # last_heartbeat_at unchanged
+    got = get_run(client, admin["headers"], run_id)
+    assert got["last_heartbeat_at"] == ts(FIXED)
+    # control: the run's own agent
+    r = run_action(client, w, run_id, "heartbeat", {})
+    assert r.status_code == 200, r.text
+
+
+def test_ac_41_on_released_run(client, store, new_user, new_project):
+    """5.5: heartbeat on a released run is 409 run_not_running."""
+    from datetime import timedelta
+    clock.set_for_tests(FIXED)
+    admin = new_user(role="admin")
+    m = new_user(role="member")
+    proj = new_project(key="AC41E", grants={m["id"]: "member"})
+    w = api_agent(client, admin)
+    t = api_ticket(client, m, proj)
+    r = claim(client, w, t)
+    assert r.status_code == 201, r.text
+    run_id = r.json()["run"]["id"]
+    r = run_action(client, w, run_id, "release", {})
+    assert r.status_code == 200, r.text
+    r = run_action(client, w, run_id, "heartbeat", {"usage": LOCAL_USAGE})
+    body = expect_error(r, 409, "run_not_running")
+    assert body["error"]["details"] == {"state": "released"}
+    got = get_run(client, admin["headers"], run_id)
+    assert got["tokens_input"] == 0
+    assert got["last_heartbeat_at"] == ts(FIXED)
+
+
+def test_ac_41_validation(client, store, new_user, new_project):
+    """5.5: heartbeat body validation: unknown fields and usage shape."""
+    from datetime import timedelta
+    clock.set_for_tests(FIXED)
+    admin = new_user(role="admin")
+    m = new_user(role="member")
+    proj = new_project(key="AC41F", grants={m["id"]: "member"})
+    w = api_agent(client, admin)
+    t = api_ticket(client, m, proj)
+    r = claim(client, w, t)
+    assert r.status_code == 201, r.text
+    run_id = r.json()["run"]["id"]
+    r = run_action(client, w, run_id, "heartbeat", {"usage": {"bogus": 1}})
+    body = expect_error(r, 422, "unprocessable")
+    assert "usage" in named_fields(body)
+    r = run_action(client, w, run_id, "heartbeat", {"extra": 1})
+    body = expect_error(r, 422, "unprocessable")
+    assert "extra" in named_fields(body)

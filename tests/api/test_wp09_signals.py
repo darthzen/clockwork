@@ -2546,3 +2546,121 @@ def test_ac_53_e_counting_restarts_and_release_never_counts(client, store,
     assert first["run_id"] == run2
     assert second["detail"] == {"min_tier_from": 3, "min_tier_to": 4}
     assert second["run_id"] == run3
+
+
+def test_ac_53_f_all_three_kinds_count(client, store, new_user, new_project):
+    """4.4: a fail, a failed check and a failed verdict are all counted
+    failures."""
+    clock.set_for_tests(FIXED)
+    A = new_user(role="admin")
+    M = new_user(role="member")
+    W2 = api_agent(client, A, tier=2)
+    W4 = api_agent(client, A, tier=4)
+    V = api_agent(client, A, role="verifier")
+    R = api_agent(client, A, role="runner")
+    proj = new_project(key="AC53F", grants={M["id"]: "member"})
+    t = policy_ticket(client, M, proj, check=True)
+    # failure 1: fail
+    bodies = fail_times(client, W2, t, 1)
+    assert assert_ticket(bodies[0]["ticket"])["attempt_count"] == 1
+    # failure 2: complete, then a failing check
+    run2 = in_review(client, W2, t)
+    r = check(client, R, run2, exit_code=1)
+    assert r.status_code == 201, r.text
+    assert assert_ticket(r.json()["ticket"])["attempt_count"] == 2
+    # failure 3: complete, then a failing verdict
+    run3 = in_review(client, W2, t)
+    r = verdict(client, V, run3, passed=False)
+    assert r.status_code == 201, r.text
+    assert assert_ticket(r.json()["ticket"])["attempt_count"] == 3
+    # failure 4: fail
+    bodies = fail_times(client, W2, t, 1)
+    assert assert_ticket(bodies[0]["ticket"])["attempt_count"] == 4
+    # failure 5: complete, then V's failing verdict escalates
+    run5 = in_review(client, W2, t)
+    r = verdict(client, V, run5, passed=False)
+    assert r.status_code == 201, r.text
+    body = r.json()
+    ticket = assert_ticket(body["ticket"])
+    assert ticket["status"] == "open"
+    assert ticket["attempt_count"] == 0
+    assert ticket["min_tier"] == 4
+    assert assert_run(body["run"])["result"] == "rejected"
+    events = events_of(client, A["headers"], t)
+    last = assert_event(events[-1])
+    prev = assert_event(events[-2])
+    assert prev["kind"] == "verdict_recorded"
+    assert prev["detail"]["status_to"] == "open"
+    assert prev["detail"]["attempt_count"] == 0
+    assert last["kind"] == "escalated"
+    assert last["run_id"] == run5
+    assert last["created_by"] == V["ref"]
+    assert last["detail"] == {"min_tier_from": 2, "min_tier_to": 4}
+
+
+def test_ac_53_f2_a_failing_check_is_the_fifth(client, store, new_user,
+                                               new_project):
+    """4.4: the fifth counted failure is R's failing check."""
+    clock.set_for_tests(FIXED)
+    A = new_user(role="admin")
+    M = new_user(role="member")
+    W2 = api_agent(client, A, tier=2)
+    W4 = api_agent(client, A, tier=4)
+    V = api_agent(client, A, role="verifier")
+    R = api_agent(client, A, role="runner")
+    proj = new_project(key="AC53F2", grants={M["id"]: "member"})
+    t = policy_ticket(client, M, proj, check=True)
+    # failures 1 to 4
+    bodies = fail_times(client, W2, t, 1)
+    assert assert_ticket(bodies[0]["ticket"])["attempt_count"] == 1
+    run2 = in_review(client, W2, t)
+    r = check(client, R, run2, exit_code=1)
+    assert r.status_code == 201, r.text
+    assert assert_ticket(r.json()["ticket"])["attempt_count"] == 2
+    run3 = in_review(client, W2, t)
+    r = verdict(client, V, run3, passed=False)
+    assert r.status_code == 201, r.text
+    assert assert_ticket(r.json()["ticket"])["attempt_count"] == 3
+    bodies = fail_times(client, W2, t, 1)
+    assert assert_ticket(bodies[0]["ticket"])["attempt_count"] == 4
+    # failure 5: complete, then R's failing check escalates
+    run5 = in_review(client, W2, t)
+    r = check(client, R, run5, exit_code=1)
+    assert r.status_code == 201, r.text
+    ticket = assert_ticket(r.json()["ticket"])
+    assert ticket["status"] == "open"
+    assert ticket["attempt_count"] == 0
+    assert ticket["min_tier"] == 4
+    events = events_of(client, A["headers"], t)
+    last = assert_event(events[-1])
+    prev = assert_event(events[-2])
+    assert prev["kind"] == "check_recorded"
+    assert prev["detail"]["status_to"] == "open"
+    assert prev["detail"]["attempt_count"] == 0
+    assert last["kind"] == "escalated"
+    assert last["run_id"] == run5
+    assert last["created_by"] == R["ref"]
+    assert last["detail"] == {"min_tier_from": 2, "min_tier_to": 4}
+
+
+def test_ac_53_g_a_pass_does_not_escalate(client, store, new_user,
+                                          new_project):
+    """4.4: a pass at any point does not escalate, even with
+    max_attempts 1."""
+    clock.set_for_tests(FIXED)
+    A = new_user(role="admin")
+    M = new_user(role="member")
+    W2 = api_agent(client, A, tier=2)
+    W4 = api_agent(client, A, tier=4)
+    V = api_agent(client, A, role="verifier")
+    proj = new_project(key="AC53G", grants={M["id"]: "member"})
+    t = policy_ticket(client, M, proj, max_attempts=1)
+    run_id = in_review(client, W2, t)
+    r = verdict(client, V, run_id, passed=True)
+    assert r.status_code == 201, r.text
+    ticket = assert_ticket(r.json()["ticket"])
+    assert ticket["status"] == "done"
+    assert ticket["min_tier"] == 2
+    assert ticket["attempt_count"] == 0
+    events = events_of(client, A["headers"], t)
+    assert [e for e in events if e["kind"] == "escalated"] == []

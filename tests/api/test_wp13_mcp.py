@@ -742,14 +742,6 @@ def world(client, new_user, new_project):
     member = new_user(role="member")
     vis = new_project(key="VIS", grants={member["id"]: "member"})
     hid = new_project(key="HID", grants={member["id"]: "none"})
-    r = client.post("/api/v1/projects/{}/permissions".format(vis["id"]),
-                    headers=owner["headers"],
-                    json={"user_id": member["id"], "role": "member"})
-    assert r.status_code in (200, 201), r.text
-    r = client.post("/api/v1/projects/{}/permissions".format(hid["id"]),
-                    headers=owner["headers"],
-                    json={"user_id": member["id"], "role": "none"})
-    assert r.status_code in (200, 201), r.text
     worker = api_agent(client, owner, role="worker")
     verifier = api_agent(client, owner, role="verifier")
     runner = api_agent(client, owner, role="runner")

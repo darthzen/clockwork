@@ -3,7 +3,7 @@ import json
 from datetime import datetime
 from pathlib import Path
 
-from fastapi import APIRouter, Form, Request
+from fastapi import APIRouter, Depends, Form, Request
 from fastapi.responses import RedirectResponse
 from urllib.parse import urlencode
 from starlette.templating import Jinja2Templates
@@ -19,6 +19,11 @@ from clockwork.services import tickets as ticket_service
 from clockwork.services import users as user_service
 from clockwork.services import agents as agent_service
 from clockwork.services import projects as project_service
+from clockwork.services import signals as signal_service
+from clockwork.schemas import (BlockBody, CheckResultBody, CommentBody,
+                               ReleaseBody, TicketCreateBody,
+                               TicketPatchBody, VerdictBody)
+from pydantic import ValidationError
 
 router = APIRouter(prefix="/ui", include_in_schema=False)
 templates = Jinja2Templates(directory=str(Path(__file__).parent / "templates"))
@@ -423,3 +428,34 @@ def ticket_fragment(request: Request, ref: str):
         return _to_login()
     return _render(request, principal, "fragments/ticket.html",
                    **_ticket(principal, ref))
+
+
+def _next(value: str) -> str:
+    if value.startswith("/ui/") and not value.startswith("//"):
+        return value
+    return "/ui/activity"
+
+
+def _with_error(url: str, message: str) -> str:
+    sep = "&" if "?" in url else "?"
+    return url + sep + urlencode({"error": message})
+
+
+def _act(request, ok, fail, fn):
+    principal = _session(request)
+    if principal is None:
+        return _to_login()
+    try:
+        result = fn(runtime.get_store(), principal)
+    except ApiError as err:
+        return RedirectResponse(_with_error(fail, err.message), status_code=303)
+    except ValidationError as err:
+        e = err.errors()[0]
+        text = ".".join(str(part) for part in e["loc"]) + ": " + e["msg"]
+        return RedirectResponse(_with_error(fail, text), status_code=303)
+    except ValueError:
+        return RedirectResponse(_with_error(fail, "A field is not valid."),
+                                status_code=303)
+    if callable(ok):
+        ok = ok(result)
+    return RedirectResponse(ok, status_code=303)

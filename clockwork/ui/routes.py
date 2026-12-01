@@ -758,3 +758,45 @@ def costs(request: Request,
                    model=model, type_=type_,
                    metric_names=metric_names, rows=out_rows, totals=totals,
                    report=report, report_error=report_error)
+
+
+@router.get("/tokens")
+def tokens_page(request: Request):
+    principal = _session(request)
+    if principal is None:
+        return _to_login()
+    tokens = user_service.list_tokens(runtime.get_store(), principal, 200,
+                                      None, None)["items"]
+    return _render(request, principal, "tokens.html", tokens=tokens,
+                   new_token=None)
+
+
+@router.post("/tokens")
+def tokens_create(request: Request, name: str = Form("")):
+    principal = _session(request)
+    if principal is None:
+        return _to_login()
+    try:
+        body = TokenCreateBody(name=name)
+    except ValidationError as err:
+        e = err.errors()[0]
+        text = ".".join(str(part) for part in e["loc"]) + ": " + e["msg"]
+        return RedirectResponse(_with_error("/ui/tokens", text), status_code=303)
+    try:
+        result = user_service.create_token(runtime.get_store(), principal,
+                                           body.name, body.expires_at,
+                                           body.principal)
+    except ApiError as err:
+        return RedirectResponse(_with_error("/ui/tokens", err.message),
+                                status_code=303)
+    tokens = user_service.list_tokens(runtime.get_store(), principal, 200,
+                                      None, None)["items"]
+    return _render(request, principal, "tokens.html", tokens=tokens,
+                   new_token=result["token"])
+
+
+@router.post("/tokens/{token_id}/revoke")
+def tokens_revoke(request: Request, token_id: str, next: str = Form("")):
+    return _act(request, _next(next), _next(next),
+                lambda store, principal: user_service.revoke_token(
+                    store, principal, token_id))

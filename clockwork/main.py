@@ -12,6 +12,7 @@ from clockwork.api.health import router as health_router
 from clockwork.api.projects import router as projects_router
 from clockwork.api.tickets import router as tickets_router
 from clockwork.api.events import router as events_router
+from clockwork.api.runs import router as runs_router
 from clockwork.api.users import router as users_router
 from clockwork.config import Settings
 from clockwork.errors import ApiError, error_response
@@ -71,6 +72,7 @@ def create_app() -> FastAPI:
     app.include_router(agents_router)
     app.include_router(tickets_router)
     app.include_router(events_router)
+    app.include_router(runs_router)
     return app
 
 

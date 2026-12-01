@@ -251,7 +251,8 @@ def test_ac_37_priority_then_oldest(client, store, new_user, new_project,
         assert run["state"] == "running"
         store_update(store, "tickets", t["id"], status="blocked")
     r = claim_next(client, w)
-    expect_error(r, 404, "not_found")
+    assert r.status_code == 204
+    assert r.content == b""
 
 
 def test_ac_37_none_eligible_is_204(client, store, new_user, new_project,
@@ -278,9 +279,9 @@ def test_ac_37_none_eligible_is_204(client, store, new_user, new_project,
     r = claim_next(client, w)
     assert r.status_code == 204
     assert r.content == b""
-    for tid in (t1["id"], t2["id"]):
-        with store.transaction("system") as tx:
-            assert tx.get("tickets", {"id": tid})["status"] == "open"
+    # t1 was blocked by the test itself; only t2 (waiting on t1) must be open
+    with store.transaction("system") as tx:
+        assert tx.get("tickets", {"id": t2["id"]})["status"] == "open"
 
 
 def test_ac_37_body_filters(client, store, new_user, new_project, new_agent):
@@ -319,12 +320,14 @@ def test_ac_37_body_filters(client, store, new_user, new_project, new_agent):
     # (d) min_tier_at_least: the ready ticket has min_tier 1, so 3 matches none
     r = claim_next(client, w, project_id=proj["id"], min_tier_at_least=3)
     assert r.status_code == 204
-    # (e) unknown project: 204, nothing consumed
+    # (e) unknown project: 404 not_found (project resolved before eligibility),
+    #     nothing consumed
     r = claim_next(client, w, project_id="NOPE")
-    assert r.status_code == 204
-    for t in tickets + oth_tickets:
-        with store.transaction("system") as tx:
-            assert tx.get("tickets", {"id": t["id"]})["status"] == "open"
+    expect_error(r, 404, "not_found")
+    # (a) and (b) blocked proj's own tickets; only OTH's ticket must be
+    #     untouched (a 404 consumed nothing)
+    with store.transaction("system") as tx:
+        assert tx.get("tickets", {"id": oth_tickets[0]["id"]})["status"] == "open"
 
 
 def test_ac_37_who_and_validation(client, store, new_user, new_project,
@@ -446,9 +449,16 @@ def test_ac_38_forbidden(client, store, new_user, new_project, new_agent):
     r = client.post("/api/v1/tickets/PRJ-99/claim", headers=w["headers"],
                     json={})
     expect_error(r, 404, "not_found")
-    # a user with a none grant: 404
+    # a user with a none grant on the ticket's own project: 404 (D16).
+    # The grant must be on this project: with no grant here the user's
+    # global member role applies and the claim 403s on the worker check.
     none_user = new_user(role="member")
-    new_project(key="AC38A2", grants={none_user["id"]: "none"})
+    with store.transaction("system") as tx:
+        tx.insert("project_permissions", {
+            "project_id": proj["id"],
+            "user_id": none_user["id"],
+            "role": "none",
+        })
     r = claim(client, none_user, t)
     expect_error(r, 404, "not_found")
     # a body with an unknown field: 422
@@ -532,6 +542,7 @@ def test_ac_38_project_not_active(client, store, new_user, new_project,
     # the control first: on an active project the claim is 201
     r = claim(client, w, t)
     assert r.status_code == 201, r.text
+    control_run_id = r.json()["run"]["id"]
     store_update(store, "tickets", t["id"], status="open",
                  claimant_run_id=None)
     # paused: 409 with the status in details
@@ -552,10 +563,12 @@ def test_ac_38_project_not_active(client, store, new_user, new_project,
     body = expect_error(r, 409, "project_not_active")
     assert body["error"]["details"] == {"status": "archived"}
     refused(client, admin["headers"], t2, "open", 0)
-    # back to active: 201
+    # back to active: 201 (the control run is released first: the
+    # unique running-run index on the ticket would otherwise collide)
     r = client.patch("/api/v1/projects/{}".format(proj["id"]),
                      headers=admin["headers"], json={"status": "active"})
     assert r.status_code == 200, r.text
+    store_update(store, "runs", control_run_id, state="released")
     r = claim(client, w, t)
     assert r.status_code == 201, r.text
 

@@ -30,6 +30,8 @@ from clockwork.schemas import (BlockBody, CheckResultBody, CommentBody,
                                ReleaseBody, TicketCreateBody,
                                TicketPatchBody, VerdictBody)
 from pydantic import ValidationError
+from clockwork.schemas import (EndpointPatchBody, PermissionBody,
+                               PriceBody, ProjectPatchBody)
 
 router = APIRouter(prefix="/ui", include_in_schema=False)
 templates = Jinja2Templates(directory=str(Path(__file__).parent / "templates"))
@@ -956,3 +958,60 @@ def endpoints_page(request: Request):
     items = agent_service.list_endpoints(runtime.get_store(), principal, 200,
                                          None)["items"]
     return _render(request, principal, "endpoints.html", endpoints=items)
+
+
+@router.get("/endpoints/{name}")
+def endpoint_detail_page(request: Request, name: str):
+    principal = _session(request)
+    if principal is None:
+        return _to_login()
+    endpoint = agent_service.get_endpoint(runtime.get_store(), principal, name)
+    prices = agent_service.list_prices(runtime.get_store(), principal, name)["items"]
+    return _render(request, principal, "endpoint_detail.html", e=endpoint,
+                   prices=prices)
+
+
+@router.post("/endpoints/{name}/edit")
+def endpoint_edit(request: Request, name: str, base_url: str = Form(""),
+                  provider_api: str = Form(""), per_gpu_hour_usd: str = Form(""),
+                  gpu_count: str = Form(""), is_active: str = Form(""),
+                  next: str = Form("")):
+    def fn(store, principal):
+        changes = {}
+        for field, value in (("base_url", base_url),
+                             ("provider_api", provider_api),
+                             ("per_gpu_hour_usd", per_gpu_hour_usd),
+                             ("gpu_count", gpu_count)):
+            if value != "":
+                changes[field] = value
+        if is_active in ("true", "false"):
+            changes["is_active"] = is_active == "true"
+        body = EndpointPatchBody(**changes)
+        return agent_service.patch_endpoint(store, principal, name,
+                                            body.model_dump(exclude_unset=True))
+    return _act(request, _next(next), "/ui/endpoints/" + name, fn)
+
+
+@router.post("/endpoints/{name}/prices")
+def endpoint_add_price(request: Request, name: str, model: str = Form(""),
+                       input_per_mtok: str = Form(""),
+                       output_per_mtok: str = Form(""),
+                       cache_read_per_mtok: str = Form(""),
+                       next: str = Form("")):
+    def fn(store, principal):
+        changes = {"model": model, "input_per_mtok": input_per_mtok,
+                   "output_per_mtok": output_per_mtok}
+        if cache_read_per_mtok != "":
+            changes["cache_read_per_mtok"] = cache_read_per_mtok
+        body = PriceBody(**changes)
+        return agent_service.put_price(store, principal, name,
+                                       body.model_dump())
+    return _act(request, _next(next), "/ui/endpoints/" + name, fn)
+
+
+@router.post("/endpoints/{name}/prices/{price_id}/delete")
+def endpoint_delete_price(request: Request, name: str, price_id: str,
+                          next: str = Form("")):
+    def fn(store, principal):
+        return agent_service.delete_price(store, principal, name, price_id)
+    return _act(request, _next(next), "/ui/endpoints/" + name, fn)

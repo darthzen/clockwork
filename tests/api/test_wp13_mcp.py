@@ -607,3 +607,120 @@ def test_s61_redirect(client):
     r = client.post("/mcp", json={}, follow_redirects=False)
     assert r.status_code == 307
     assert r.headers["location"].endswith("/mcp/")
+
+
+# --- AC-76: errors -------------------------------------------------------------
+
+
+def test_ac_76_unauthenticated(client, mcp_port, new_user, new_project):
+    owner = new_user(role="owner")
+    project = new_project()
+    worker = api_agent(client, owner)
+    t = api_ticket(client, owner, project)
+    headers_list = [NO_TOKEN, {"Authorization": "Bearer cwk_nope"},
+                    {"Authorization": "Basic abc"}]
+    for h in headers_list:
+        mcp_err(mcp_port, h, "whoami", "unauthenticated")
+        mcp_err(mcp_port, h, "list_tickets", "unauthenticated")
+        mcp_err(mcp_port, h, "claim_next", "unauthenticated")
+        mcp_err(mcp_port, h, "add_comment", "unauthenticated",
+                ticket_id=t["ref"], body="x")
+    r = client.get("/api/v1/tickets/{}/comments".format(t["id"]),
+                   headers=owner["headers"])
+    assert r.status_code == 200, r.text
+    assert r.json()["items"] == []
+    r = client.get("/api/v1/tickets/{}".format(t["id"]),
+                   headers=owner["headers"])
+    assert r.status_code == 200, r.text
+    assert r.json()["status"] == "open"
+
+
+def test_ac_76_self_verification(client, mcp_port, new_user, new_project):
+    owner = new_user(role="owner")
+    project = new_project()
+    worker = api_agent(client, owner)
+    t = policy_ticket(client, owner, project)
+    run_id = in_review(client, worker, t)
+    mcp_err(mcp_port, bearer(worker), "record_verdict", "self_verification",
+            run_id=run_id, passed=True, score=90)
+    assert get_run(client, owner["headers"], run_id)["verdict"] is None
+    r = client.get("/api/v1/tickets/{}".format(t["id"]),
+                   headers=owner["headers"])
+    assert r.status_code == 200, r.text
+    assert r.json()["status"] == "in_review"
+    verifier = api_agent(client, owner, role="verifier")
+    out = mcp_ok(mcp_port, verifier, "record_verdict", run_id=run_id,
+                 passed=True, score=90)
+    assert list(out.keys()) == ["verdict", "ticket", "run"]
+    assert out["verdict"]["passed"] is True
+    assert out["verdict"]["score"] == 90
+    assert out["ticket"]["status"] == "done"
+
+
+def test_ac_76_forbidden_is_an_error_not_a_hidden_tool(client, mcp_port,
+                                                        new_user, new_project):
+    owner = new_user(role="owner")
+    project = new_project()
+    worker = api_agent(client, owner)
+    t = api_ticket(client, owner, project)
+    verifier = api_agent(client, owner, role="verifier")
+    mcp_err(mcp_port, bearer(verifier), "claim_next", "forbidden")
+    viewer = new_user(role="viewer")
+    member = new_user(role="member")
+    member_headers = member["headers"]
+    r = client.post("/api/v1/projects/{}/permissions".format(project["id"]),
+                    headers=owner["headers"],
+                    json={"user_id": member["id"], "role": "member"})
+    assert r.status_code in (200, 201), r.text
+    mcp_err(mcp_port, bearer(viewer), "add_comment", "forbidden",
+            ticket_id=t["ref"], body="x")
+    mcp_err(mcp_port, member_headers, "claim_ticket", "forbidden",
+            ticket_id=t["ref"])
+    r = client.get("/api/v1/tickets/{}/comments".format(t["id"]),
+                   headers=owner["headers"])
+    assert r.status_code == 200, r.text
+    assert r.json()["items"] == []
+    r = client.get("/api/v1/tickets/{}".format(t["id"]),
+                   headers=owner["headers"])
+    assert r.status_code == 200, r.text
+    assert r.json()["status"] == "open"
+
+
+def test_ac_76_not_found_before_forbidden(client, mcp_port, new_user,
+                                          new_project):
+    owner = new_user(role="owner")
+    viewer = new_user(role="viewer")
+    hid = new_project(grants={viewer["id"]: "none"})
+    hid_ticket = api_ticket(client, owner, hid)
+    vis = new_project(grants={viewer["id"]: "viewer"})
+    vis_ticket = api_ticket(client, owner, vis)
+    mcp_err(mcp_port, bearer(viewer), "get_ticket", "not_found",
+            ticket_id=hid_ticket["ref"])
+    mcp_err(mcp_port, bearer(viewer), "add_comment", "not_found",
+            ticket_id=hid_ticket["ref"], body="x")
+    out = mcp_ok(mcp_port, viewer, "get_ticket", ticket_id=vis_ticket["ref"])
+    assert out["id"] == vis_ticket["id"]
+    mcp_err(mcp_port, bearer(viewer), "add_comment", "forbidden",
+            ticket_id=vis_ticket["ref"], body="x")
+    mcp_err(mcp_port, bearer(viewer), "get_ticket", "not_found",
+            ticket_id="NOPE-1")
+    mcp_err(mcp_port, bearer(viewer), "get_run", "not_found", run_id="nope")
+
+
+def test_ac_76_conflict_codes(client, mcp_port, new_user, new_project):
+    owner = new_user(role="owner")
+    project = new_project()
+    worker = api_agent(client, owner)
+    t = api_ticket(client, owner, project)
+    r = claim(client, worker, t)
+    assert r.status_code == 201, r.text
+    run_id = r.json()["run"]["id"]
+    text = mcp_err(mcp_port, bearer(worker), "claim_ticket", "ticket_not_open",
+                   ticket_id=t["ref"])
+    assert len(text.split(": ", 2)[2]) > 0
+    r = complete(client, worker, run_id)
+    assert r.status_code == 200, r.text
+    text = mcp_err(mcp_port, bearer(worker), "complete_run",
+                   "run_not_running", run_id=run_id,
+                   result_summary="again")
+    assert len(text.split(": ", 2)[2]) > 0

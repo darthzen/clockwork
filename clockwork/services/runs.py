@@ -121,6 +121,7 @@ def claim_ticket(store, principal, ticket: str) -> dict:
         if principal.kind == "user":
             role = auth.effective_role(tx, principal.row, found["project_id"])
             if auth.RANK[role] < auth.RANK["viewer"]:
+                # D16: a user below viewer in this project cannot see it
                 raise ApiError("not_found", "No such resource.")   # hidden project (D16)
         row = tx.get("tickets", {"id": found["id"]}, for_update=True)
         if principal.kind != "agent" or principal.row.get("role") != "worker":

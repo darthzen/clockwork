@@ -1,0 +1,40 @@
+{% extends "base.html" %}
+{% block body %}
+<h1>Tokens</h1>
+{% if new_token %}
+<p id="new-token">{{ new_token }} Copy this token now. It cannot be shown again.</p>
+{% endif %}
+<table id="tokens">
+  <tr>
+    <th>name</th>
+    <th>kind</th>
+    <th>created</th>
+    <th>last used</th>
+    <th>expires</th>
+    <th>revoked</th>
+  </tr>
+  {% for t in tokens %}
+  <tr>
+    <td>{{ t.name }}</td>
+    <td>{{ t.kind }}</td>
+    <td>{{ t.created_at | minute }}</td>
+    <td>{{ t.last_used_at | minute }}</td>
+    <td>{{ t.expires_at | minute }}</td>
+    <td>{{ t.revoked_at | minute }}</td>
+    {% if t.revoked_at is none %}
+    <td>
+      <form method="post" action="/ui/tokens/{{ t.id }}/revoke">
+        <input type="hidden" name="next" value="/ui/tokens">
+        <button>Revoke</button>
+      </form>
+    </td>
+    {% endif %}
+  </tr>
+  {% endfor %}
+</table>
+<form method="post" action="/ui/tokens" id="create-token">
+  <input type="hidden" name="next" value="/ui/tokens">
+  <input name="name" placeholder="name">
+  <button>Create</button>
+</form>
+{% endblock %}

@@ -26,6 +26,70 @@ def _adapt(value):
     return Jsonb(value) if isinstance(value, (dict, list)) else value
 
 
+DIMENSION_SQL = {
+    "model": "COALESCE(r.model_used, 'unknown')",
+    "parameters": "r.parameters_hash",
+    "agent": "r.agent_id",
+    "project": "t.project_id",
+    "ticket_type": "t.type",
+    "endpoint": "r.endpoint_id",
+    "endpoint_kind": "e.kind",
+    "tier": "r.tier::text",
+    "day": "to_char(r.finished_at AT TIME ZONE 'UTC', 'YYYY-MM-DD')",
+}
+
+_REPORT_BODY = """\
+       count(*) AS runs,
+       count(*) FILTER (WHERE r.state = 'completed') AS runs_completed,
+       count(*) FILTER (WHERE r.state = 'failed') AS runs_failed,
+       count(*) FILTER (WHERE r.state = 'released') AS runs_released,
+       count(*) FILTER (WHERE r.state = 'abandoned') AS runs_abandoned,
+       count(*) FILTER (WHERE r.result = 'passed') AS runs_passed,
+       count(*) FILTER (WHERE r.result = 'rejected') AS runs_rejected,
+       count(c.id) AS checks_recorded,
+       count(c.id) FILTER (WHERE c.passed) AS checks_passed,
+       count(v.id) AS verdicts_recorded,
+       count(v.id) FILTER (WHERE v.passed) AS verdicts_passed,
+       avg(v.score) AS verdict_score_avg,
+       COALESCE(sum(r.cost_usd), 0) AS cost_usd,
+       COALESCE(sum(r.tokens_input), 0) AS tokens_input,
+       COALESCE(sum(r.tokens_output), 0) AS tokens_output,
+       COALESCE(sum(r.tokens_cache_read), 0) AS tokens_cache_read,
+       percentile_cont(0.5) WITHIN GROUP (ORDER BY r.latency_ms) AS latency_p50_ms,
+       percentile_cont(0.95) WITHIN GROUP (ORDER BY r.latency_ms) AS latency_p95_ms,
+       count(*) FILTER (WHERE r.mismatch) AS mismatch_count,
+       count(*) FILTER (WHERE r.verification_state = 'verified') AS runs_verified,
+       count(*) FILTER (WHERE r.verification_state IN ('pending','failed')) AS runs_unverified
+FROM runs r
+JOIN tickets t ON t.id = r.ticket_id
+JOIN projects p ON p.id = t.project_id
+JOIN model_endpoints e ON e.id = r.endpoint_id
+LEFT JOIN check_results c ON c.run_id = r.id
+LEFT JOIN verdicts v ON v.run_id = r.id
+WHERE r.state <> 'running'
+  AND r.finished_at >= %(date_from)s AND r.finished_at < %(date_to)s
+  AND (%(project_ids)s::text[] IS NULL OR t.project_id = ANY(%(project_ids)s::text[]))
+  AND (%(agent_id)s::text IS NULL OR r.agent_id = %(agent_id)s)
+  AND (%(endpoint_id)s::text IS NULL OR r.endpoint_id = %(endpoint_id)s)
+  AND (%(model)s::text IS NULL OR r.model_used = %(model)s)
+  AND (%(ticket_type)s::text IS NULL OR t.type = %(ticket_type)s)
+"""
+
+def cost_report_sql(dimensions: list[str]) -> tuple[str, str]:
+    """9.5 lines 127-130: the rows and totals statements for the given dimensions."""
+    names = ["g" + str(i) for i in range(1, len(dimensions) + 1)]
+    group = ", ".join(names)
+    select = "SELECT " + DIMENSION_SQL[dimensions[0]] + " AS g1,"
+    for i, dim in enumerate(dimensions[1:], 2):
+        select += "\n" + " " * 7 + DIMENSION_SQL[dim] + " AS g" + str(i) + ","
+    rows = select + "\n" + _REPORT_BODY.rstrip("\n")
+    rows += "\nGROUP BY " + group + "\nORDER BY cost_usd DESC, " + group + "\nLIMIT 1001;"
+    _body = _REPORT_BODY.rstrip("\n")
+    _first, _rest = _body.split("\n", 1)
+    totals = "SELECT " + _first.lstrip() + "\n" + _rest
+    totals += "\nORDER BY cost_usd DESC\nLIMIT 1001;"
+    return rows, totals
+
 class PostgresTx:
     def __init__(self, conn, actor: str, now: datetime):
         self.conn = conn
@@ -377,6 +441,23 @@ FOR UPDATE SKIP LOCKED;""",
             {"run_id": run_id, "now": self.now, "actor": self.actor})
         return result.rowcount
 
+
+    def cost_report(self, dimensions: list[str], filters: dict) -> tuple[list[dict], dict]:
+        """10.3: the rows and totals statements of 9.5 with the given filters."""
+        rows_sql, totals_sql = cost_report_sql(dimensions)
+        rows = self.conn.execute(rows_sql, filters).fetchall()
+        totals = self.conn.execute(totals_sql, filters).fetchone()
+        return rows, totals
+
+    def parameters_by_hash(self, hashes: list[str]) -> dict:
+        """9.3 line 88: one parameters object per distinct hash."""
+        if not hashes:
+            return {}
+        rows = self.conn.execute(
+            """SELECT DISTINCT ON (parameters_hash) parameters_hash, parameters
+FROM runs WHERE parameters_hash = ANY(%(hashes)s) ORDER BY parameters_hash, id DESC""",
+            {"hashes": hashes}).fetchall()
+        return {r["parameters_hash"]: r["parameters"] for r in rows}
 
 class PostgresStore:
     def __init__(self, database_url: str, min_size: int = 2, max_size: int = 10):

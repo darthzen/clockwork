@@ -15,6 +15,7 @@ from clockwork.api.events import router as events_router
 from clockwork.api.runs import router as runs_router
 from clockwork.api.users import router as users_router
 from clockwork.config import Settings
+from clockwork.provider import OpenRouterClient
 from clockwork.errors import ApiError, error_response
 from clockwork.services import users as user_service
 from clockwork.store.postgres import PostgresStore
@@ -32,7 +33,7 @@ async def lifespan(app: FastAPI):
     except BaseException:
         store.close()
         raise
-    runtime.configure(store, None, settings)
+    runtime.configure(store, OpenRouterClient(settings.openrouter_base_url), settings)
     try:
         yield
     finally:

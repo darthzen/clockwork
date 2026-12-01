@@ -360,6 +360,23 @@ AND (r.machine_check_command IS NULL
             (cutoff,)).fetchall()
         return [r["id"] for r in rows]
 
+    def lease_pending_generation(self) -> dict | None:
+        return self.conn.execute(
+            """-- lease_pending_generation
+SELECT *
+FROM run_generations
+WHERE state = 'pending' AND next_attempt_at <= %(now)s
+ORDER BY next_attempt_at, id
+LIMIT 1
+FOR UPDATE SKIP LOCKED;""",
+            {"now": self.now}).fetchone()
+
+    def requeue_failed_generations(self, run_id: str) -> int:
+        result = self.conn.execute(
+            "UPDATE run_generations SET state = 'pending', attempts = 0, next_attempt_at = %(now)s, updated_by = %(actor)s, updated_at = %(now)s WHERE run_id = %(run_id)s AND state = 'failed'",
+            {"run_id": run_id, "now": self.now, "actor": self.actor})
+        return result.rowcount
+
 
 class PostgresStore:
     def __init__(self, database_url: str, min_size: int = 2, max_size: int = 10):

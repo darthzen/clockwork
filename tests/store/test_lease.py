@@ -22,6 +22,7 @@ T = datetime(2026, 11, 30, 12, 0, 0, tzinfo=timezone.utc)
 
 @pytest.fixture(autouse=True)
 def _reset_clock():
+    clock.set_for_tests(T)
     yield
     clock.set_for_tests(None)
 
@@ -97,6 +98,11 @@ def test_contract_12_d_order(store):
     assert second["provider_generation_id"] == "g-d1"
     with store.transaction("system") as tx:
         tx.add_generations(run["id"], ["g-d3", "g-d4"])
+        all_rows = gens_of(tx, run)
+        for g in all_rows:
+            if g["provider_generation_id"] != "g-d3":
+                tx.update("run_generations", {"id": g["id"]},
+                          {"next_attempt_at": T + timedelta(seconds=1)})
     third = lease_at(store, T)
     assert third["provider_generation_id"] == "g-d3"
 
@@ -189,8 +195,9 @@ def test_ac_67_requeue_i_only_failed_generations(store):
                    "tokens_cache_read": 1, "verified_at": T})
         tx.update("run_generations", {"id": p["id"]},
                   {"attempts": 2,
-                   "next_attempt_at": T + timedelta(seconds=30)})
-        tx.update("run_generations", {"id": f2["id"]}, {"state": "failed"})
+                   "next_attempt_at": T + timedelta(seconds=600)})
+        tx.update("run_generations", {"id": f2["id"]},
+                  {"state": "failed", "next_attempt_at": T + timedelta(seconds=30)})
         f, v, p = gens_of(tx, run1)
         (f2,) = gens_of(tx, run2)
     at = T + timedelta(seconds=600)

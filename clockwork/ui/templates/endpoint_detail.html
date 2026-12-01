@@ -1,0 +1,62 @@
+{% extends "base.html" %}
+{% block body %}
+<h1>Endpoint {{ e.name }}</h1>
+<dl id="endpoint">
+  <dt>name</dt><dd>{{ e.name }}</dd>
+  <dt>kind</dt><dd>{{ e.kind }}</dd>
+  <dt>base url</dt><dd>{{ e.base_url }}</dd>
+  <dt>provider api</dt><dd>{{ e.provider_api }}</dd>
+  <dt>gpu rate</dt><dd>{{ e.per_gpu_hour_usd | usd }}</dd>
+  <dt>gpu count</dt><dd>{{ e.gpu_count if e.gpu_count is not none else "" }}</dd>
+  <dt>active</dt><dd>{{ "yes" if e.is_active else "no" }}</dd>
+</dl>
+<table id="prices">
+  <tr>
+    <th>model</th>
+    <th>input per mtok</th>
+    <th>output per mtok</th>
+    <th>cache read per mtok</th>
+  </tr>
+  {% for p in prices %}
+  <tr class="price">
+    <td>{{ p.model }}</td>
+    <td>{{ p.input_per_mtok }}</td>
+    <td>{{ p.output_per_mtok }}</td>
+    <td>{{ p.cache_read_per_mtok }}</td>
+    {% if is_admin %}
+    <td>
+      <form method="post" action="/ui/endpoints/{{ e.name }}/prices/{{ p.id }}/delete">
+        <input type="hidden" name="next" value="/ui/endpoints/{{ e.name }}">
+        <button>Delete</button>
+      </form>
+    </td>
+    {% endif %}
+  </tr>
+  {% endfor %}
+</table>
+{% if is_admin %}
+<form method="post" action="/ui/endpoints/{{ e.name }}/edit" id="edit-endpoint">
+  <input type="hidden" name="next" value="/ui/endpoints/{{ e.name }}">
+  <input name="base_url" value="{{ e.base_url }}">
+  <select name="provider_api">
+    <option value="none"{% if e.provider_api == "none" %} selected{% endif %}>none</option>
+    <option value="openrouter"{% if e.provider_api == "openrouter" %} selected{% endif %}>openrouter</option>
+  </select>
+  <input name="per_gpu_hour_usd" value="{{ e.per_gpu_hour_usd if e.per_gpu_hour_usd is not none else "" }}">
+  <input name="gpu_count" value="{{ e.gpu_count if e.gpu_count is not none else "" }}">
+  <select name="is_active">
+    <option value="true"{% if e.is_active %} selected{% endif %}>true</option>
+    <option value="false"{% if not e.is_active %} selected{% endif %}>false</option>
+  </select>
+  <button>Save</button>
+</form>
+<form method="post" action="/ui/endpoints/{{ e.name }}/prices" id="add-price">
+  <input type="hidden" name="next" value="/ui/endpoints/{{ e.name }}">
+  <input name="model" placeholder="model">
+  <input name="input_per_mtok" placeholder="input per mtok">
+  <input name="output_per_mtok" placeholder="output per mtok">
+  <input name="cache_read_per_mtok" placeholder="cache read per mtok">
+  <button>Add</button>
+</form>
+{% endif %}
+{% endblock %}

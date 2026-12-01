@@ -1275,7 +1275,9 @@ def admin_scene(client, store, new_user, new_agent, new_project, new_ticket):
     new_ticket(oth, title="oth one")
     t3 = new_ticket(hid, title="hid one")
     t4 = new_ticket(hid, title="hid two")
-    agent2 = new_agent()
+    # t4 is only claimed, so the second agent may be the same fixture agent;
+    # a second new_agent() would make a second endpoint and break row_of.
+    agent2 = agent
     run2 = claim(client, agent2, t4)
     return {"owner": owner, "admin": admin, "member": member,
             "viewer": viewer, "projects": {"VIS": vis, "OTH": oth, "HID": hid},
@@ -1573,7 +1575,9 @@ def test_ac_86_endpoint_pages_and_forms(client, store, new_user, new_agent,
     r = client.get("/api/v1/agents/{}".format(s["agent"]["id"]),
                    headers=viewer["headers"])
     assert r.status_code == 200, r.text[:300]
-    ep = r.json()["endpoint"]
+    # 5.7: GET /agents/{id} answers the agent, which carries endpoint_name,
+    # not a nested endpoint object. The routes below accept the name.
+    ep = {"name": r.json()["endpoint_name"], "id": r.json()["endpoint_id"]}
     t = page(client, viewer, "/ui/endpoints/" + ep["name"])
     assert forms(t) == ["/ui/logout"]
     r = post(client, admin, "/ui/endpoints/{}/edit".format(ep["name"]),

@@ -176,28 +176,30 @@ def seed_96(store):
                 t = tx.update("tickets", {"id": t["id"]}, {"type": "bug"})
             tickets.append(t)
         # (ticket_num, agent, state, result, cost, tin, tout, tcache, latency, verif, mismatch, finished_at)
+        # (ticket_num, agent, state, result, cost, tin, tout, tcache, latency, verif, mismatch, finished_at)
+        # ticket numbers per spec 9.6: runs 1-11 map to tickets 1,2,3,3,2,4,4,5,5,6,4
         R = [
             (1, agent_x, "completed", "passed", 0.0200, 10000, 2000, 5000, 60000, "verified", False, datetime(2026,11,28,10,0,tzinfo=timezone.utc)),
             (2, agent_x, "completed", "rejected", 0.0300, 15000, 3000, 0, 90000, "verified", True, datetime(2026,11,28,11,0,tzinfo=timezone.utc)),
             (3, agent_x, "failed", None, 0.0100, 5000, 500, 0, 30000, "failed", False, datetime(2026,11,28,12,0,tzinfo=timezone.utc)),
-            (4, agent_x, "completed", "passed", 0.0250, 12000, 2500, 6000, 120000, "verified", False, datetime(2026,11,29,9,0,tzinfo=timezone.utc)),
-            (5, agent_q, "completed", "passed", 0.00875, 12500, 3200, 0, 90000, "not_applicable", False, datetime(2026,11,29,10,0,tzinfo=timezone.utc)),
-            (6, agent_q, "completed", "rejected", 0.0050, 8000, 1500, 0, 52000, "not_applicable", False, datetime(2026,11,28,13,0,tzinfo=timezone.utc)),
-            (7, agent_q, "abandoned", None, 0, 2000, 100, 0, None, "not_applicable", False, datetime(2026,11,28,14,0,tzinfo=timezone.utc)),
-            (8, agent_q, "released", None, 0.0010, 1000, 200, 0, 10000, "not_applicable", False, datetime(2026,11,29,11,0,tzinfo=timezone.utc)),
-            (9, agent_q, "completed", "passed", 0.0070, 10000, 2500, 0, 72000, "not_applicable", False, datetime(2026,11,29,12,0,tzinfo=timezone.utc)),
-            (10, agent_x, "completed", None, 0.0150, 7000, 1500, 0, 45000, "pending", False, datetime(2026,11,29,13,0,tzinfo=timezone.utc)),
-            (11, agent_q, "running", None, 0, 500, 50, 0, None, "not_applicable", False, None),
+            (3, agent_x, "completed", "passed", 0.0250, 12000, 2500, 6000, 120000, "verified", False, datetime(2026,11,29,9,0,tzinfo=timezone.utc)),
+            (2, agent_q, "completed", "passed", 0.00875, 12500, 3200, 0, 90000, "not_applicable", False, datetime(2026,11,29,10,0,tzinfo=timezone.utc)),
+            (4, agent_q, "completed", "rejected", 0.0050, 8000, 1500, 0, 52000, "not_applicable", False, datetime(2026,11,28,13,0,tzinfo=timezone.utc)),
+            (4, agent_q, "abandoned", None, 0, 2000, 100, 0, None, "not_applicable", False, datetime(2026,11,28,14,0,tzinfo=timezone.utc)),
+            (5, agent_q, "released", None, 0.0010, 1000, 200, 0, 10000, "not_applicable", False, datetime(2026,11,29,11,0,tzinfo=timezone.utc)),
+            (5, agent_q, "completed", "passed", 0.0070, 10000, 2500, 0, 72000, "not_applicable", False, datetime(2026,11,29,12,0,tzinfo=timezone.utc)),
+            (6, agent_x, "completed", None, 0.0150, 7000, 1500, 0, 45000, "pending", False, datetime(2026,11,29,13,0,tzinfo=timezone.utc)),
+            (4, agent_q, "running", None, 0, 500, 50, 0, None, "not_applicable", False, None),
         ]
         runs = []
-        for num, agent, state, result, cost, tin, tout, tcache, lat, verif, mismatch, at in R:
+        for tnum, agent, state, result, cost, tin, tout, tcache, lat, verif, mismatch, at in R:
             model = "vendor/model-x" if agent["id"] == agent_x["id"] else "qwen3.8-27b"
             ep = cloud if agent["id"] == agent_x["id"] else local
             cols = {"result": result, "cost_usd": cost, "tokens_input": tin,
                     "tokens_output": tout, "tokens_cache_read": tcache,
                     "latency_ms": lat, "verification_state": verif,
                     "mismatch": mismatch, "model_used": model}
-            run = finished(tx, tickets[num-1], agent, ep, state, at, **cols)
+            run = finished(tx, tickets[tnum-1], agent, ep, state, at, **cols)
             runs.append(run)
         # check results: run1 exit 0, run5 exit 0, run6 exit 2
         for ri, ec in [(0, 0), (4, 0), (5, 2)]:

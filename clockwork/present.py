@@ -84,6 +84,7 @@ def event(row: dict, ticket_ref: str) -> dict:
     out["ticket_ref"] = ticket_ref
     return out
 
+
 def check_result(row: dict) -> dict:
     """3.11: the check_results row in column order, datetimes via ts."""
     return {k: ts(v) if k.endswith("_at") else v for k, v in row.items()}

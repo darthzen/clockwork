@@ -6,6 +6,7 @@ import os
 import socket
 import threading
 import time
+from datetime import datetime, timezone
 
 import pytest
 import uvicorn
@@ -15,6 +16,7 @@ from mcp.client.streamable_http import streamable_http_client
 from mcp.shared._httpx_utils import create_mcp_http_client
 
 from clockwork import clock
+from tests.api.test_wp08_claims import run_action
 
 TICKET_KEYS = ["id", "project_id", "number", "title", "description",
                "acceptance_criteria", "type", "status", "priority",
@@ -295,7 +297,7 @@ def in_review(client, worker, ticket):
     r = claim(client, worker, ticket)
     assert r.status_code == 201, r.text
     run_id = r.json()["run"]["id"]
-    r = complete(client, worker, run_id)
+    r = run_action(client, worker, run_id, "complete", {"result_summary": "did it"})
     assert r.status_code == 200, r.text
     return run_id
 
@@ -824,16 +826,15 @@ def test_s63_get_ticket(client, mcp_port, new_user, new_project):
         assert out == rest(client, owner, "/tickets/{}".format(ticket["id"]))
         out = mcp_ok(mcp_port, owner, "get_ticket", ticket_id=ticket["id"])
         assert out == rest(client, owner, "/tickets/{}".format(ticket["id"]))
-    ticket = rest(client, owner,
-                  "/tickets/{}".format(w["hid_open"]["id"]))
-    out = mcp_ok(mcp_port, owner, "get_ticket",
-                 ticket_id=w["hid_open"]["ref"])
-    assert out == ticket
-    # the in_review ticket's runs list has one run with state completed
-    t = w["vis_open"]
-    in_review_ticket = get_ticket(client, owner["headers"], t)
-    assert len(in_review_ticket["runs"]) == 1
-    assert in_review_ticket["runs"][0]["state"] == "completed"
+    # the ticket that was claimed and completed (in_review): its runs list
+    # has one run with state completed
+    run = w["hid_run"]
+    ticket = rest(client, owner, "/runs/{}".format(run))
+    tref = ticket["ticket_ref"]
+    out = mcp_ok(mcp_port, owner, "get_ticket", ticket_id=tref)
+    assert out == rest(client, owner, "/tickets/{}".format(tref))
+    assert len(out["runs"]) == 1
+    assert out["runs"][0]["state"] == "completed"
 
 
 def test_s63_list_runs_and_get_run(client, mcp_port, new_user, new_project):

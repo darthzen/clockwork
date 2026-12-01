@@ -415,6 +415,40 @@ def test_ac_37_twenty_at_once(client, store, new_user, new_project,
     assert len(items) == 10
 
 
+def test_ac_37_type_and_tier_filters(client, store, new_user, new_project,
+                                     new_agent):
+    """5.5 lines 162-168: the type and min_tier_at_least body filters pick
+    the ticket they say they pick, on open tickets."""
+    admin = new_user(role="admin")
+    proj = new_project(key="AC37T")
+    oth = new_project(key="AC37U")
+    w = api_agent(client, admin, tier=4)
+    # P: an older task (min_tier 1), then a bug (min_tier 1), then a task
+    #    (min_tier 3); all open.  Second project: one older bug.
+    p_tickets = build_tickets(store, proj, [
+        ("medium", "task", 1, None, []),
+        ("medium", "bug", 1, None, []),
+        ("medium", "task", 3, None, []),
+    ])
+    oth_tickets = build_tickets(store, oth, [
+        ("medium", "bug", 1, None, []),
+    ])
+    # (1) type: only P's bug matches
+    r = claim_next(client, w, project_id=proj["id"], type="bug")
+    assert r.status_code == 200, r.text
+    assert r.json()["ticket"]["id"] == p_tickets[1]["id"]
+    store_update(store, "tickets", p_tickets[1]["id"], status="blocked")
+    # (2) min_tier_at_least: the min_tier 3 task, not the older min_tier 1
+    #     task
+    r = claim_next(client, w, project_id=proj["id"], min_tier_at_least=3)
+    assert r.status_code == 200, r.text
+    assert r.json()["ticket"]["id"] == p_tickets[2]["id"]
+    # the older task of P and the other project's bug were never touched
+    with store.transaction("system") as tx:
+        assert tx.get("tickets", {"id": p_tickets[0]["id"]})["status"] == "open"
+        assert tx.get("tickets", {"id": oth_tickets[0]["id"]})["status"] == "open"
+
+
 # --- AC-38: the guards of POST /tickets/{id}/claim ----------------------------
 
 
@@ -1104,11 +1138,15 @@ def test_ac_41_who(client, store, new_user, new_project):
     for caller in (other_w, verifier, m, owner):
         r = run_action(client, caller, run_id, "heartbeat", {})
         expect_error(r, 403, "forbidden")
-    # none grant: 404
+    # none grant: 404 (D16: a hidden resource is never 403; the grant is on
+    # the run's own project, as in test_ac_45_usage_who)
     none_user = new_user(role="member")
-    new_project(key="AC41D2", grants={none_user["id"]: "none"})
+    with store.transaction("system") as tx:
+        tx.insert("project_permissions",
+                  {"project_id": proj["id"], "user_id": none_user["id"],
+                   "role": "none"})
     r = run_action(client, none_user, run_id, "heartbeat", {})
-    expect_error(r, 403, "forbidden")
+    expect_error(r, 404, "not_found")
     # unknown run id: 404
     r = run_action(client, w, "00000000-0000-0000-0000-000000000000", "heartbeat", {})
     expect_error(r, 404, "not_found")

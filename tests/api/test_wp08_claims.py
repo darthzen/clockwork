@@ -109,10 +109,11 @@ def api_agent(client, admin, *, role="worker", tier=2, provider_api="none",
     assert r.status_code == 201, r.text
     agent = r.json()
     if parameters is not None:
-        assert agent["parameters_hash"] == canonical.parameters_hash(
-            canonical.canonical_parameters(parameters))
+        from clockwork import canonical
+        assert agent["parameters_hash"] == canonical.parameters_hash(parameters)
     else:
-        assert agent["parameters_hash"] == "abc123"  # fake, set in the store
+        from clockwork import canonical
+        assert agent["parameters_hash"] == canonical.parameters_hash({})
     if not is_active:
         r = client.patch("/api/v1/agents/{}".format(agent["id"]),
                          headers=admin["headers"],
@@ -842,3 +843,153 @@ def assert_check_result(obj):
 def assert_verdict(obj):
     assert list(obj.keys()) == VERDICT_KEYS
     return obj
+
+
+# --- AC-39: what a claim creates ----------------------------------------------
+
+
+def test_ac_39_claim_copies_and_ticket(client, store, new_user, new_project):
+    """4.8 step 1-3, 3.9, 15 AC-39: the run copies the agent and the ticket."""
+    clock.set_for_tests(FIXED)
+    admin = new_user(role="admin")
+    m = new_user(role="member")
+    proj = new_project(key="AC39A", grants={m["id"]: "member"})
+    w = api_agent(client, admin, tier=3,
+                  parameters={"temperature": 0.8, "top_k": 40, "min_p": 0.05})
+    t = api_ticket(client, m, proj, acceptance_criteria="AC one",
+                   machine_check_command="pytest -q", requires_verdict=True)
+    r = claim(client, w, t)
+    assert r.status_code == 201, r.text
+    body = r.json()
+    assert list(body.keys()) == ["ticket", "run"]
+    ticket = assert_ticket(body["ticket"])
+    run = assert_run(body["run"])
+    assert run["id"] is not None
+    assert run["state"] == "running"
+    assert run["ticket_id"] == t["id"]
+    assert run["agent_id"] == w["id"]
+    assert run["endpoint_id"] == w["endpoint_id"]
+    assert run["tier"] == 3
+    assert run["acceptance_criteria"] == "AC one"
+    assert run["machine_check_command"] == "pytest -q"
+    assert run["requires_verdict"] is True
+    assert run["last_heartbeat_at"] == ts(FIXED)
+    assert run["started_at"] == ts(FIXED)
+    assert run["model_requested"] == "vendor/model-x"
+    assert run["model_used"] == "vendor/model-x"
+    assert run["parameters"] == w["parameters"]
+    assert run["parameters_hash"] == w["parameters_hash"]
+    assert run["verification_state"] == "not_applicable"
+    for key in ("result", "model_used_reported", "finished_at", "error",
+                "success_claimed", "result_summary", "release_reason",
+                "cost_reported_usd", "cost_computed_usd", "latency_ms",
+                "rounds", "check_result", "verdict"):
+        assert run[key] is None
+    assert run["tokens_input"] == 0
+    assert run["tokens_output"] == 0
+    assert run["tokens_cache_read"] == 0
+    assert run["cost_usd"] == pytest.approx(0.0, abs=1e-8)
+    assert run["mismatch"] is False
+    assert run["mismatch_reasons"] == []
+    assert run["artifacts"] == []
+    assert run["ticket_ref"] == t["ref"]
+    assert run["agent_name"] == w["name"]
+    assert run["created_by"] == w["ref"]
+    assert ticket["status"] == "in_progress"
+    assert ticket["claimant_run_id"] == run["id"]
+    assert ticket["started_at"] == ts(FIXED)
+    got = get_run(client, admin["headers"], run["id"])
+    assert got["id"] == run["id"]
+    assert got["state"] == "running"
+    assert got["acceptance_criteria"] == "AC one"
+    assert got["started_at"] == ts(FIXED)
+    assert got["generations"] == []
+
+
+def test_ac_39_openrouter_run_is_pending(client, store, new_user,
+                                         new_project):
+    """4.8 step 1: an openrouter endpoint starts the run pending."""
+    admin = new_user(role="admin")
+    m = new_user(role="member")
+    proj = new_project(key="AC39B", grants={m["id"]: "member"})
+    w = openrouter_worker(client, admin)
+    t = api_ticket(client, m, proj)
+    r = claim(client, w, t)
+    assert r.status_code == 201, r.text
+    run = assert_run(r.json()["run"])
+    assert run["verification_state"] == "pending"
+
+
+def test_ac_39_copies_do_not_follow_edits(client, store, new_user,
+                                          new_project):
+    """3.9: later edits of the ticket and the agent do not change the run."""
+    admin = new_user(role="admin")
+    m = new_user(role="member")
+    proj = new_project(key="AC39C", grants={m["id"]: "member"})
+    w = api_agent(client, admin, tier=3,
+                  parameters={"temperature": 0.8, "top_k": 40, "min_p": 0.05})
+    t = api_ticket(client, m, proj, acceptance_criteria="AC one",
+                   machine_check_command="pytest -q", requires_verdict=True)
+    r = claim(client, w, t)
+    assert r.status_code == 201, r.text
+    run = r.json()["run"]
+    old_hash = run["parameters_hash"]
+    r = client.patch("/api/v1/tickets/{}".format(t["id"]),
+                     headers=m["headers"],
+                     json={"acceptance_criteria": "AC two",
+                           "machine_check_command": None,
+                           "requires_verdict": False})
+    assert r.status_code == 200, r.text
+    r = client.patch("/api/v1/agents/{}".format(w["id"]),
+                     headers=admin["headers"],
+                     json={"tier": 4, "model": "other/model",
+                           "parameters": {}})
+    assert r.status_code == 200, r.text
+    got = get_run(client, admin["headers"], run["id"])
+    assert got["acceptance_criteria"] == "AC one"
+    assert got["machine_check_command"] == "pytest -q"
+    assert got["requires_verdict"] is True
+    assert got["tier"] == 3
+    assert got["model_requested"] == "vendor/model-x"
+    assert got["parameters_hash"] == old_hash
+
+
+def test_ac_39_ticket_started_at_first_claim_only(client, store, new_user,
+                                                  new_project, new_agent):
+    """4.8 step 2: the ticket's started_at is set by the first claim only."""
+    from datetime import timedelta
+    clock.set_for_tests(FIXED)
+    admin = new_user(role="admin")
+    m = new_user(role="member")
+    proj = new_project(key="AC39D", grants={m["id"]: "member"})
+    oth = new_project(key="AC39O", grants={m["id"]: "member"})
+    w = new_agent()
+    t = api_ticket(client, m, proj)
+    other = api_ticket(client, m, oth)
+    r = claim(client, w, t)
+    assert r.status_code == 201, r.text
+    run1 = r.json()["run"]
+    clock.set_for_tests(FIXED + timedelta(hours=1))
+    r = run_action(client, w, run1["id"], "release", {})
+    assert r.status_code == 200, r.text
+    clock.set_for_tests(FIXED + timedelta(hours=2))
+    r = claim(client, w, t)
+    assert r.status_code == 201, r.text
+    run2 = r.json()["run"]
+    assert run2["id"] != run1["id"]
+    assert run2["started_at"] == ts(FIXED + timedelta(hours=2))
+    g = get_ticket(client, admin["headers"], t)
+    assert g["started_at"] == ts(FIXED)
+    assert len(g["runs"]) == 2
+    assert g["runs"][0]["id"] == run1["id"]
+    assert g["runs"][1]["id"] == run2["id"]
+    assert "generations" not in g["runs"][0]
+    assert "generations" not in g["runs"][1]
+    assert assert_run(g["runs"][0])["state"] == "released"
+    assert assert_run(g["runs"][1])["state"] == "running"
+    # a run of another ticket is in neither list
+    r = claim(client, w, other)
+    assert r.status_code == 201, r.text
+    other_run = r.json()["run"]["id"]
+    g = get_ticket(client, admin["headers"], t)
+    assert other_run not in {x["id"] for x in g["runs"]}

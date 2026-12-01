@@ -912,3 +912,86 @@ def test_ac_64_d_one_of_two(client, store, new_user, new_project):
     by_id = {g["provider_generation_id"]: g for g in got["generations"]}
     assert by_id["gen-a"]["state"] == "verified"
     assert by_id["gen-a"]["attempts"] == 1
+
+
+# --- AC-65: a permanent error -------------------------------------------------
+
+
+def test_ac_65_a_permanent_error_fails_at_once(client, store, new_user,
+                                               new_project):
+    at(0)
+    A = new_user(role="admin")
+    M = new_user(role="member")
+    proj = new_project(key="PRJ", grants={M["id"]: "member"})
+    usage = {"cost_reported_usd": 0.5, "generation_ids": ["gen-x"]}
+    t, run_id, w = finished(client, A, M, proj, usage=usage)
+    R = Recorder(fake({"gen-x": perr("401", False)}))
+    at(0)
+    assert step(store, R) is True
+    got = get_run(client, M["headers"], run_id)
+    g = got["generations"][0]
+    assert g["state"] == "failed"
+    assert g["attempts"] == 1
+    assert g["error"] == "401"
+    assert got["verification_state"] == "failed"
+    assert got["verification_error"] == "1 of 1 generation records unavailable"
+    assert len(cost_events(client, M["headers"], t)) == 1
+    assert len(R.calls) == 1
+    at(0)
+    assert step(store, R) is False
+    at(100000)
+    assert step(store, R) is False
+
+
+def test_ac_65_b_beside_a_good_one(client, store, new_user, new_project):
+    at(0)
+    A = new_user(role="admin")
+    M = new_user(role="member")
+    proj = new_project(key="PRJ", grants={M["id"]: "member"})
+    usage = {"cost_reported_usd": 0.5,
+             "generation_ids": ["gen-a", "gen-x"]}
+    t, run_id, w = finished(client, A, M, proj, usage=usage)
+    R = Recorder(fake({"gen-a": rec(0.2), "gen-x": perr("403", False)}))
+    at(0)
+    assert drain(store, R) == 2
+    got = get_run(client, M["headers"], run_id)
+    assert got["verification_state"] == "failed"
+    assert got["verification_error"] == \
+        "1 of 2 generation records unavailable"
+    assert got["cost_verified_usd"] is None
+    assert got["cost_usd"] == pytest.approx(0.5, abs=1e-8)
+    by_id = {g["provider_generation_id"]: g for g in got["generations"]}
+    assert by_id["gen-a"]["state"] == "verified"
+    assert by_id["gen-a"]["cost_usd"] == pytest.approx(0.2, abs=1e-8)
+
+
+def test_ac_65_c_the_real_client_without_a_key(client, store, new_user,
+                                               new_project, monkeypatch):
+    at(0)
+    A = new_user(role="admin")
+    M = new_user(role="member")
+    proj = new_project(key="PRJ", grants={M["id"]: "member"})
+    w = openrouter_worker(client, A)
+    E = w["endpoint_id"]
+    t = api_ticket(client, M, proj)
+    r = claim(client, w, t)
+    assert r.status_code == 201, r.text
+    run_id = r.json()["run"]["id"]
+    r = run_action(client, w, run_id, "release",
+                   {"usage": {"cost_reported_usd": 0.5,
+                              "generation_ids": ["gen-x"]}})
+    assert r.status_code == 200, r.text
+    client_, calls = or_client(ok(data()))
+    with store.transaction("system") as tx:
+        ep = tx.get("model_endpoints", {"id": E})
+    name = ep["name"].upper()
+    name = "".join(ch if ch.isalnum() else "_" for ch in name)
+    monkeypatch.delenv("CLOCKWORK_PROVIDER_KEY_" + name, raising=False)
+    at(0)
+    assert step(store, client_) is True
+    got = get_run(client, M["headers"], run_id)
+    g = got["generations"][0]
+    assert g["state"] == "failed"
+    assert g["attempts"] == 1
+    assert g["error"] == "provider key not configured"
+    assert calls == []

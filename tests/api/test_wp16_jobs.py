@@ -365,3 +365,147 @@ def spy_start_jobs(monkeypatch):
     monkeypatch.setattr(clockwork.main, "start_jobs", spy)
     return calls
 
+
+# --- group A: start_jobs called by the test ---------------------------------
+
+def test_ac_87_a_two_daemon_threads_start_and_stop(client, store, new_user, new_project, monkeypatch):
+    from clockwork.jobs import start_jobs
+    at(0)
+    sweep_calls = []
+    verify_calls = []
+
+    def fake_sweep(s, st):
+        sweep_calls.append(1)
+
+    def fake_verify(s, p):
+        verify_calls.append(1)
+        return False
+
+    monkeypatch.setattr("clockwork.jobs.sweep_once", fake_sweep)
+    monkeypatch.setattr("clockwork.jobs.verify_once", fake_verify)
+    with running_jobs(store, None, job_settings()) as (stop, threads):
+        assert isinstance(threads, list) and len(threads) == 2
+        for thread in threads:
+            assert isinstance(thread, threading.Thread)
+            assert thread.daemon is True
+            assert thread.is_alive()
+        assert not stop.is_set()
+        assert wait_until(lambda: len(sweep_calls) >= 1)
+        assert wait_until(lambda: len(verify_calls) >= 1)
+    assert stop.is_set()
+    assert not any(t.is_alive() for t in threads)
+
+
+def test_ac_87_b_stop_ends_a_long_wait(client, store, new_user, new_project, monkeypatch):
+    from clockwork.jobs import start_jobs
+    at(0)
+    sweep_calls = []
+    verify_calls = []
+
+    def fake_sweep(s, st):
+        sweep_calls.append(1)
+
+    def fake_verify(s, p):
+        verify_calls.append(1)
+        return False
+
+    monkeypatch.setattr("clockwork.jobs.sweep_once", fake_sweep)
+    monkeypatch.setattr("clockwork.jobs.verify_once", fake_verify)
+    with running_jobs(store, None, job_settings(sweep_interval_seconds=3600,
+                                               verify_interval_seconds=3600)) as (stop, threads):
+        pass
+    assert sweep_calls == []
+    assert verify_calls == []
+    assert not any(t.is_alive() for t in threads)
+
+
+def test_ac_87_c_stale_run_abandoned_by_the_thread(client, store, new_user, new_project):
+    from clockwork.jobs import start_jobs
+    at(0)
+    A = new_user(role="admin")
+    M = new_user(role="member")
+    P = new_project(grants={M["id"]: "member"})
+    t1, run1, w1 = hold(client, A, M, P)
+    run1_id = run1["id"]
+    at(100)
+    t2, run2, w2 = hold(client, A, M, P)
+    run2_id = run2["id"]
+    with running_jobs(store, fake({}), job_settings()):
+        at(121)
+        assert wait_until(lambda: get_run(client, A["headers"], run1_id)["state"] == "abandoned")
+        r1 = get_run(client, A["headers"], run1_id)
+        assert r1["finished_at"] == ts(T + timedelta(seconds=121))
+        tk1 = get_ticket(client, A["headers"], t1)
+        assert tk1["status"] == "open"
+        assert tk1["claimant_run_id"] is None
+        assert tk1["timeout_count"] == 1
+        assert tk1["attempt_count"] == 0
+        ev = [e for e in events_of(client, A["headers"], t1) if e["kind"] == "run_abandoned"]
+        assert len(ev) == 1
+        assert ev[0]["created_by"] == "system"
+        r2 = get_run(client, A["headers"], run2_id)
+        assert r2["state"] == "running"
+        tk2 = get_ticket(client, A["headers"], t2)
+        assert tk2["status"] == "in_progress"
+
+
+def test_ac_87_d_timeout_setting_is_used(client, store, new_user, new_project):
+    from clockwork.jobs import start_jobs
+    at(0)
+    A = new_user(role="admin")
+    M = new_user(role="member")
+    P = new_project(grants={M["id"]: "member"})
+    t1, run1, w1 = hold(client, A, M, P)
+    run1_id = run1["id"]
+    at(5)
+    t2, run2, w2 = hold(client, A, M, P)
+    run2_id = run2["id"]
+    with running_jobs(store, fake({}), job_settings(heartbeat_timeout_seconds=10)):
+        at(11)
+        assert wait_until(lambda: get_run(client, A["headers"], run1_id)["state"] == "abandoned")
+        assert get_run(client, A["headers"], run2_id)["state"] == "running"
+
+
+def test_s137_a_failed_pass_is_logged_and_the_next_pass_runs(client, store, new_user, new_project, monkeypatch, caplog):
+    from clockwork.jobs import start_jobs
+    at(0)
+    second = threading.Event()
+
+    def fake_sweep(s, st):
+        if not second.is_set():
+            raise RuntimeError("boom")
+        second.set()
+
+    def fake_verify(s, p):
+        return False
+
+    monkeypatch.setattr("clockwork.jobs.sweep_once", fake_sweep)
+    monkeypatch.setattr("clockwork.jobs.verify_once", fake_verify)
+    with running_jobs(store, None, job_settings()) as (stop, threads):
+        assert second.wait(timeout=10)
+        assert all(t.is_alive() for t in threads)
+    recs = [r for r in caplog.records
+            if r.name == "clockwork.jobs" and r.levelname == "ERROR"
+            and r.getMessage() == "job pass failed" and r.exc_info]
+    assert recs
+
+
+def test_s137_b_verify_thread_verifies_the_83_run(client, store, new_user, new_project):
+    from clockwork.jobs import start_jobs
+    at(0)
+    A = new_user(role="admin")
+    M = new_user(role="member")
+    P = new_project(grants={M["id"]: "member"})
+    t, run_id, w = finished(client, A, M, P, usage=U81)
+    assert get_run(client, A["headers"], run_id)["verification_state"] == "pending"
+    at(60)
+    with running_jobs(store, fake(records_83()), job_settings()):
+        assert wait_until(lambda: get_run(client, A["headers"], run_id)["verification_state"] == "verified")
+    r = get_run(client, A["headers"], run_id)
+    assert r["cost_verified_usd"] == pytest.approx(0.01161, abs=1e-8)
+    assert r["cost_usd"] == pytest.approx(0.01161, abs=1e-8)
+    assert r["mismatch"] is False
+    for gen in r["generations"]:
+        assert gen["state"] == "verified"
+    ev = [e for e in events_of(client, A["headers"], t) if e["kind"] == "cost_verified"]
+    assert len(ev) == 1

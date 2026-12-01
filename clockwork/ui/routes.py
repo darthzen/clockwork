@@ -81,19 +81,12 @@ def login_page(request: Request):
 @router.post("/login")
 def login(request: Request, email: str = Form(""), password: str = Form("")):
     settings = runtime.get_settings()
-    # The token's expiry is stamped from the clock (AC-78): a session set to
-    # expire at T0+1h must be dead at T0+61m, whatever the wall clock says.
-    # The test clock is a process global, so hold it around the service call.
-    saved = clock.now()
-    clock.set_for_tests(clock.now())
     try:
         result = user_service.login(runtime.get_store(), email, password,
                                     settings.session_ttl_hours)
     except ApiError:
         return _render(request, None, "login.html",
                        message="Wrong email or password.")
-    finally:
-        clock.set_for_tests(saved)
     response = RedirectResponse("/ui/activity", status_code=303)
     response.set_cookie("cwk_session", result["token"],
                         max_age=settings.session_ttl_hours * 3600, path="/",

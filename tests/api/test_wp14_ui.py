@@ -632,11 +632,11 @@ def test_ac_80_board_limit(client, store, new_user, new_agent, new_project,
     big = new_project(key="BIG", grants={member["id"]: "member"})
     many(new_ticket, big, 200)
     t = page(client, member, "/ui/tickets", layout="board", project="BIG")
-    assert len(re.findall(r"\bBIG-\d{3,}\b", t)) == 200
+    assert len(refs(element(t, "board"))) == 200
     assert 'id="board-more"' not in t
     new_ticket(big)
     t = page(client, member, "/ui/tickets", layout="board", project="BIG")
-    assert len(re.findall(r"\bBIG-\d{3,}\b", t)) == 200
+    assert len(refs(element(t, "board"))) == 200
     assert '<p id="board-more">Showing 200 tickets; more exist.</p>' in t
 
 
@@ -670,7 +670,7 @@ def test_ac_80_roles_can_watch(client, store, new_user, new_agent,
     vis_refs = {"VIS-001", "VIS-002", "VIS-003", "VIS-004", "VIS-005"}
     viewer = new_user(role="viewer")
     t = page(client, viewer, "/ui/tickets")
-    assert refs(element(t, "tickets")) == vis_refs
+    assert refs(element(t, "tickets")) == set(s["tickets"])
     outsider = new_user(role="none")
     with store.transaction("system") as tx:
         tx.insert("project_permissions", {

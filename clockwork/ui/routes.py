@@ -6,6 +6,8 @@ from pathlib import Path
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Form, Query, Request
+from clockwork.services import reports as report_service
+from clockwork.services.reports import DIMENSIONS
 from fastapi.responses import RedirectResponse
 from urllib.parse import urlencode
 from starlette.templating import Jinja2Templates
@@ -23,6 +25,7 @@ from clockwork.services import agents as agent_service
 from clockwork.services import projects as project_service
 from clockwork.services import signals as signal_service
 from clockwork.schemas import (BlockBody, CheckResultBody, CommentBody,
+                               TokenCreateBody, UserCreateBody, UserPatchBody,
                                ReleaseBody, TicketCreateBody,
                                TicketPatchBody, VerdictBody)
 from pydantic import ValidationError
@@ -667,3 +670,91 @@ def run_check_result(request: Request, run_id: str,
         return signal_service.record_check_result(
             store, principal, run_id, int(exit_code), output_tail or None)
     return _act(request, _next(next), _next(next), fn)
+
+
+PRESETS = [
+    ("Which model gives the best result for the money?", "model"),
+    ("Which parameter settings pay off?", "model,parameters"),
+    ("Which agent burns the most per accepted result?", "agent"),
+    ("Where does each project's money go?", "project,agent"),
+    ("Which kinds of work are expensive?", "ticket_type,model"),
+    ("Local or cloud for the same kind of work?", "endpoint_kind,ticket_type"),
+    ("How is it trending?", "day,model"),
+]
+
+MONEY = ("cost_usd", "cost_per_run_usd", "cost_per_pass_usd", "cost_per_mtok")
+
+
+def _cost_cell(name: str, value) -> str:
+    if value is None:
+        return ""
+    if name in MONEY:
+        return "${:.4f}".format(value)
+    return str(value)
+
+
+@router.get("/costs")
+def costs(request: Request,
+          group_by: list[str] = Query([]),
+          from_: str = Query("", alias="from"),
+          to: str = Query(""),
+          project_id: str = Query(""),
+          agent_id: str = Query(""),
+          endpoint_id: str = Query(""),
+          model: str = Query(""),
+          type_: str = Query("", alias="type")):
+    principal = _session(request)
+    if principal is None:
+        return _to_login()
+    dims = [d for d in group_by if d] or ["model"]
+    report = None
+    report_error = None
+    try:
+        report = report_service.cost_report(
+            runtime.get_store(), principal, ",".join(dims),
+            from_ or None, to or None, project_id or None,
+            agent_id or None, endpoint_id or None,
+            model or None, type_ or None)
+    except ApiError as err:
+        report_error = err.message
+        fields = (err.details or {}).get("fields")
+        if fields:
+            report_error = report_error + ": " + fields[0]["field"]
+    dims = (list(report["group_by"]) if report is not None else dims)
+    metric_names = (list(report["totals"].keys()) if report is not None
+                    else [])
+    out_rows = []
+    totals = []
+    if report is not None:
+        largest = 0.0
+        for r in report["rows"]:
+            c = r["metrics"]["cost_usd"]
+            if c is not None and c > largest:
+                largest = c
+        for r in report["rows"]:
+            groups = []
+            for dim in dims:
+                value = r["group"][dim]
+                if dim in ("agent", "project", "endpoint"):
+                    value = report["labels"][dim].get(value, value)
+                groups.append(value)
+            cells = [_cost_cell(name, r["metrics"][name])
+                     for name in metric_names]
+            if largest > 0:
+                bar = "{:.1f}%".format(100 * (r["metrics"]["cost_usd"]
+                                              or 0) / largest)
+            else:
+                bar = "0.0%"
+            out_rows.append({"groups": groups, "cells": cells, "bar": bar})
+        totals = [_cost_cell(name, report["totals"][name])
+                  for name in metric_names]
+    preset_links = [(q, urlencode([("group_by", d)]))
+                    for q, d in PRESETS]
+    return _render(request, principal, "costs.html", dims=dims,
+                   dimensions=list(DIMENSIONS),
+                   preset_links=preset_links,
+                   from_=from_, to=to, project_id=project_id,
+                   agent_id=agent_id, endpoint_id=endpoint_id,
+                   model=model, type_=type_,
+                   metric_names=metric_names, rows=out_rows, totals=totals,
+                   report=report, report_error=report_error)

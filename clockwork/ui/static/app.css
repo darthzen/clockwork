@@ -64,3 +64,7 @@ th {
   padding: 0.5em;
   margin-bottom: 0.5em;
 }
+.bar {
+  height: 0.8em;
+  background: #2b3a55;
+}

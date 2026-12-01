@@ -9,13 +9,11 @@ from starlette.templating import Jinja2Templates
 
 from clockwork import clock, runtime
 from clockwork.api.deps import get_principal
-from clockwork import auth
-from clockwork.auth import Principal, RANK
+from clockwork.auth import Principal
 from clockwork.errors import ApiError
 from clockwork.services import events as event_service
 from clockwork.services import runs as run_service
 from clockwork.services import tickets as ticket_service
-from clockwork.services.projects import find_project
 from clockwork.services import users as user_service
 from clockwork.services import agents as agent_service
 from clockwork.services import projects as project_service
@@ -106,52 +104,31 @@ def logout(request: Request):
     return response
 
 
-def _effective_project_ids(store, principal: Principal) -> list[str]:
-    """11.3: visible to a user when the effective role is viewer or higher;
-    `none` hides the project (D16). A grant replaces the global role, so
-    visible_project_ids alone is not enough (a global viewer sees projects
-    they are `none`-granted away from)."""
-    if principal.kind != "user":
-        return None
-    with store.transaction(principal.ref) as tx:
-        return [p["id"] for p in tx.find("projects")
-                if RANK[auth.effective_role(tx, principal.row, p["id"])]
-                >= RANK["viewer"]]
-
-
 def _activity(principal: Principal) -> dict:
     store = runtime.get_store()
-    project_ids = _effective_project_ids(store, principal)
     running_runs = run_service.list_runs(store, principal, None, None, None,
                                          "running", None, None, None, 200,
-                                         None,
-                                         project_ids=project_ids)["items"]
+                                         None)["items"]
     in_progress = ticket_service.list_tickets(store, principal,
                                               {"statuses": ["in_progress"]},
-                                              200, None,
-                                              project_ids=project_ids)["items"]
+                                              200, None)["items"]
     in_review = ticket_service.list_tickets(store, principal,
                                             {"statuses": ["in_review"]}, 200,
-                                            None,
-                                            project_ids=project_ids)["items"]
+                                            None)["items"]
     awaiting_check = run_service.list_runs(store, principal, None, None, None,
                                            None, None, None, "check", 200,
-                                           None,
-                                           project_ids=project_ids)["items"]
+                                           None)["items"]
     awaiting_verdict = run_service.list_runs(store, principal, None, None,
                                              None, None, None, None, "verdict",
-                                             200, None,
-                                             project_ids=project_ids)["items"]
+                                             200, None)["items"]
     attention = ticket_service.list_tickets(store, principal,
                                             {"statuses": ["needs_human",
                                                           "blocked"]}, 200,
-                                            None,
-                                            project_ids=project_ids)["items"]
+                                            None)["items"]
     top = event_service.list_events(store, principal, "latest", None, 1)
     n = top["next_after"]
     window = event_service.list_events(store, principal,
-                                       str(max(n - 200, 0)), None, 200,
-                                       project_ids=project_ids)["items"]
+                                       str(max(n - 200, 0)), None, 200)["items"]
 
     titles = {t["id"]: t["title"] for t in in_progress}
     running = []
@@ -254,36 +231,15 @@ def _tickets(principal: Principal, params: dict) -> dict:
         filters["ready"] = True
     elif params["ready"] == "false":
         filters["ready"] = False
-    # Resolve the project filter against the caller's effective visibility
-    # first: a hidden project answers 404 per project (D16), so it must not
-    # be trusted through list_tickets, and neither its key nor its id may
-    # leak into the echoed filter form or hx-get URL (AC-81). The check runs
-    # in one transaction, together with the visibility list below.
-    project = None
-    project_ids = None
-    if principal.kind == "user":
-        with store.transaction(principal.ref) as tx:
-            project_ids = [p["id"] for p in tx.find("projects")
-                           if RANK[auth.effective_role(
-                               tx, principal.row, p["id"])]
-                           >= RANK["viewer"]]
-            if params["project"]:
-                p = find_project(tx, params["project"])
-                if p is not None and p["id"] in project_ids:
-                    project = p
-    if project is not None:
-        filters["project_id"] = project["id"]
-    elif params["project"]:
-        # Resolved to nothing (unknown or hidden): force an empty page.
-        filters["project_id"] = "00000000-0000-0000-0000-000000000000"
+    if params["project"]:
+        filters["project_id"] = params["project"]
     cursor = None if layout == "board" else (params["cursor"] or None)
     result = ticket_service.list_tickets(store, principal, filters, limit,
-                                         cursor, project_ids=project_ids)
+                                         cursor)
     agents = agent_service.list_agents(store, principal, None, None, 200,
                                        None)["items"]
     projects = project_service.list_projects(store, principal, None, 200,
-                                             None,
-                                             project_ids=project_ids)["items"]
+                                             None)["items"]
     agent_names = {a["id"]: a["name"] for a in agents}
     tickets = []
     for t in result["items"]:
@@ -314,17 +270,16 @@ def _tickets(principal: Principal, params: dict) -> dict:
                 [(k, v) for k, v in paged.items() if v])
         else:
             context["next_url"] = None
-    # assignee is an id and label a free-text value: neither is a value of a
-    # control on this page, so echoing it would leak a hidden project's data
-    # (AC-81) and none is needed to keep the form's state.
+    # project echoes the key of a project the caller can see. Anything else
+    # (hidden, unknown) echoes "-", which is never a key (3.2), so the refresh
+    # stays as empty as the first render and no hidden key or id leaks.
     echo = dict(params)
-    # project echoes the resolved key, and "" when it resolved to nothing:
-    # the raw value would leak a hidden project's key or id (AC-81).
-    echo["project"] = project["key"] if project is not None else ""
-    # assignee and label are never echoed: they are not values of a control
-    # on this page, and a hidden project's label could otherwise leak (AC-81).
-    echo["assignee"] = ""
-    echo["label"] = ""
+    shown = next((p for p in projects
+                  if params["project"] in (p["key"], p["id"])), None)
+    if shown is not None:
+        echo["project"] = shown["key"]
+    elif params["project"]:
+        echo["project"] = "-"
     query_pairs = [(k, echo[k]) for k in TICKET_PARAMS if echo[k]]
     context["query"] = urlencode(query_pairs)
     return context

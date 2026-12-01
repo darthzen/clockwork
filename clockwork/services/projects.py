@@ -20,16 +20,16 @@ def require_project(tx, principal, id_or_key: str, minimum: str) -> dict:
     return row
 
 
-def list_projects(store, principal, status: str | None, limit: int,
-                  cursor: str | None, project_ids: list[str] | None = None) -> dict:
+def list_projects(store, principal, status: str | None, limit: int, cursor: str | None) -> dict:
     with store.transaction(principal.ref) as tx:
         where = {"status": status} if status is not None else None
-        if project_ids is None:
-            project_ids = (tx.visible_project_ids(principal.row)
-                           if principal.kind == "user" else None)
+        if principal.kind == "user":
+            visible = set(tx.visible_project_ids(principal.row))
+        else:
+            visible = None
         rows = tx.find("projects", where, before=cursor)
-        if project_ids is not None:
-            rows = [r for r in rows if r["id"] in set(project_ids)]
+        if visible is not None:
+            rows = [r for r in rows if r["id"] in visible]
         return page(rows[:limit + 1], limit, project)
 
 

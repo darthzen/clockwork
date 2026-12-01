@@ -800,3 +800,42 @@ def tokens_revoke(request: Request, token_id: str, next: str = Form("")):
     return _act(request, _next(next), _next(next),
                 lambda store, principal: user_service.revoke_token(
                     store, principal, token_id))
+
+
+@router.get("/users")
+def users_page(request: Request):
+    principal = _session(request)
+    if principal is None:
+        return _to_login()
+    users = user_service.list_users(runtime.get_store(), principal, 200,
+                                    None)["items"]
+    return _render(request, principal, "users.html", users=users,
+                   roles=list(RANK))
+
+
+@router.post("/users")
+def users_create(request: Request, email: str = Form(""),
+                 display_name: str = Form(""), password: str = Form(""),
+                 role: str = Form(""), next: str = Form("")):
+    def fn(store, principal):
+        body = UserCreateBody(email=email, display_name=display_name,
+                              password=password, role=role)
+        return user_service.create_user(store, principal, body.email,
+                                        body.display_name, body.password,
+                                        body.role)
+    return _act(request, _next(next), _next(next), fn)
+
+
+@router.post("/users/{user_id}/edit")
+def users_edit(request: Request, user_id: str, role: str = Form(""),
+               is_active: str = Form(""), next: str = Form("")):
+    def fn(store, principal):
+        changes = {}
+        if role:
+            changes["role"] = role
+        if is_active in ("true", "false"):
+            changes["is_active"] = is_active == "true"
+        body = UserPatchBody(**changes)
+        return user_service.patch_user(store, principal, user_id,
+                                       body.model_dump(exclude_unset=True))
+    return _act(request, _next(next), _next(next), fn)

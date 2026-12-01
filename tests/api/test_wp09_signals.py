@@ -1820,3 +1820,195 @@ def test_ac_51_every_other_not_in_review(client, store, new_user,
         got = get_run(client, A["headers"], rid)
         assert got["verdict"] is None
         assert got["check_result"] is None
+
+
+# --- AC-55: no agent judges its own work (D6, D13) --------------------------
+
+
+def test_ac_55_the_owner_cannot_judge(client, store, new_user, new_project):
+    """4.4 rule 1: the run's own agent gets self_verification; another
+    worker gets forbidden."""
+    from datetime import timedelta
+    clock.set_for_tests(FIXED)
+    A = new_user(role="admin")
+    M = new_user(role="member")
+    W = api_agent(client, A)
+    W2 = api_agent(client, A)
+    V = api_agent(client, A, role="verifier")
+    proj = new_project(key="AC55A", grants={M["id"]: "member"})
+    t = policy_ticket(client, M, proj, check=True)
+    run_id = in_review(client, W, t)
+    clock.set_for_tests(FIXED + timedelta(hours=2))
+    # W's verdict: self_verification
+    r = verdict(client, W, run_id, passed=True)
+    body = expect_error(r, 403, "self_verification")
+    assert body["error"]["details"] is None
+    # W's check: self_verification
+    r = check(client, W, run_id, exit_code=0)
+    body = expect_error(r, 403, "self_verification")
+    assert body["error"]["details"] is None
+    # another worker: forbidden for both kinds
+    r = verdict(client, W2, run_id, passed=True)
+    expect_error(r, 403, "forbidden")
+    r = check(client, W2, run_id, exit_code=0)
+    expect_error(r, 403, "forbidden")
+    # the run is untouched
+    got = get_run(client, A["headers"], run_id)
+    assert got["verdict"] is None
+    assert got["check_result"] is None
+    assert got["result"] is None
+    assert get_ticket(client, A["headers"], t)["status"] == "in_review"
+    # control: V 201
+    r = verdict(client, V, run_id, passed=True)
+    assert r.status_code == 201, r.text
+
+
+def test_ac_55_self_verification_before_not_in_review(client, store,
+                                                      new_user, new_project):
+    """4.4 line 76: rule 1 is checked before rule 3, so a self signal on a
+    run that is not in review still answers 403, never 409."""
+    from datetime import timedelta
+    clock.set_for_tests(FIXED)
+    A = new_user(role="admin")
+    M = new_user(role="member")
+    W = api_agent(client, A)
+    V = api_agent(client, A, role="verifier")
+    proj = new_project(key="AC55B", grants={M["id"]: "member"})
+    # while the run is still running
+    t = policy_ticket(client, M, proj)
+    r = claim(client, W, t)
+    assert r.status_code == 201, r.text
+    run_id = r.json()["run"]["id"]
+    r = verdict(client, W, run_id, passed=True)
+    expect_error(r, 403, "self_verification")
+    r = check(client, W, run_id, exit_code=0)
+    expect_error(r, 403, "self_verification")
+    # after the ticket is done
+    r = complete(client, W, run_id)
+    assert r.status_code == 200, r.text
+    r = verdict(client, V, run_id, passed=True)
+    assert r.status_code == 201, r.text
+    assert assert_ticket(r.json()["ticket"])["status"] == "done"
+    r = verdict(client, W, run_id, passed=True)
+    expect_error(r, 403, "self_verification")
+    # a check on W's own verdict-only run (no command): 403, not 409
+    t2 = policy_ticket(client, M, proj)
+    run2 = in_review(client, W, t2)
+    r = check(client, W, run2, exit_code=0)
+    expect_error(r, 403, "self_verification")
+
+
+def test_ac_55_the_rule_holds_when_roles_change(client, store, new_user,
+                                                new_project):
+    """11.4 lines 171-174: the self rule follows the run's agent, not its
+    role."""
+    from datetime import timedelta
+    clock.set_for_tests(FIXED)
+    A = new_user(role="admin")
+    M = new_user(role="member")
+    W = api_agent(client, A)
+    W2 = api_agent(client, A)
+    proj = new_project(key="AC55C", grants={M["id"]: "member"})
+    # W becomes a verifier; its old run still answers self_verification
+    t = policy_ticket(client, M, proj)
+    run_id = in_review(client, W, t)
+    store_update(store, "agents", W["id"], role="verifier")
+    clock.set_for_tests(FIXED + timedelta(hours=2))
+    r = verdict(client, W, run_id, passed=True)
+    body = expect_error(r, 403, "self_verification")
+    assert body["error"]["details"] is None
+    got = get_ticket(client, A["headers"], t)
+    assert got["status"] == "in_review"
+    assert get_run(client, A["headers"], run_id)["verdict"] is None
+    # control: with the new role W's verdict on ANOTHER worker's run is 201
+    t2 = policy_ticket(client, M, proj)
+    run2 = in_review(client, W2, t2)
+    r = verdict(client, W, run2, passed=True)
+    assert r.status_code == 201, r.text
+    assert assert_ticket(r.json()["ticket"])["status"] == "done"
+    # W becomes a runner; its own check-only run still answers
+    # self_verification
+    W3 = api_agent(client, A)
+    t3 = policy_ticket(client, M, proj, check=True, verdict=False)
+    run3 = in_review(client, W3, t3)
+    store_update(store, "agents", W3["id"], role="runner")
+    r = check(client, W3, run3, exit_code=0)
+    expect_error(r, 403, "self_verification")
+    # control: with that new role W3's check on ANOTHER worker's run is 201
+    t4 = policy_ticket(client, M, proj, check=True, verdict=False)
+    run4 = in_review(client, W2, t4)
+    r = check(client, W3, run4, exit_code=0)
+    assert r.status_code == 201, r.text
+    assert assert_ticket(r.json()["ticket"])["status"] == "done"
+
+
+def test_ac_55_each_role_records_only_its_own_kind(client, store, new_user,
+                                                   new_project):
+    """11.4 lines 161-162: a runner records checks, a verifier verdicts;
+    a member may record both."""
+    from datetime import timedelta
+    clock.set_for_tests(FIXED)
+    A = new_user(role="admin")
+    M = new_user(role="member")
+    W = api_agent(client, A)
+    R = api_agent(client, A, role="runner")
+    V = api_agent(client, A, role="verifier")
+    viewer = new_user(role="member")
+    proj = new_project(key="AC55D", grants={M["id"]: "member",
+                                            viewer["id"]: "viewer"})
+    t = policy_ticket(client, M, proj, check=True)
+    run_id = in_review(client, W, t)
+    clock.set_for_tests(FIXED + timedelta(hours=2))
+    # R's verdict: forbidden
+    r = verdict(client, R, run_id, passed=True)
+    expect_error(r, 403, "forbidden")
+    # V's check: forbidden
+    r = check(client, V, run_id, exit_code=0)
+    expect_error(r, 403, "forbidden")
+    # a project viewer: forbidden for both
+    r = verdict(client, viewer, run_id, passed=True)
+    expect_error(r, 403, "forbidden")
+    r = check(client, viewer, run_id, exit_code=0)
+    expect_error(r, 403, "forbidden")
+    # the run is untouched
+    got = get_run(client, A["headers"], run_id)
+    assert got["verdict"] is None
+    assert got["check_result"] is None
+    assert got["result"] is None
+    assert get_ticket(client, A["headers"], t)["status"] == "in_review"
+    # M's check: 201; on the same run M's verdict: 201 and done
+    r = check(client, M, run_id, exit_code=0)
+    assert r.status_code == 201, r.text
+    assert assert_ticket(r.json()["ticket"])["status"] == "in_review"
+    r = verdict(client, M, run_id, passed=True)
+    assert r.status_code == 201, r.text
+    assert assert_ticket(r.json()["ticket"])["status"] == "done"
+    assert assert_run(r.json()["run"])["result"] == "passed"
+
+
+def test_ac_55_forbidden_before_not_in_review(client, store, new_user,
+                                              new_project):
+    """2.7 line 123: 403 is answered before 409, so a role that may not
+    record this kind of signal gets 403 even on a run that is not in
+    review."""
+    from datetime import timedelta
+    clock.set_for_tests(FIXED)
+    A = new_user(role="admin")
+    M = new_user(role="member")
+    W = api_agent(client, A)
+    R = api_agent(client, A, role="runner")
+    V = api_agent(client, A, role="verifier")
+    proj = new_project(key="AC55E", grants={M["id"]: "member"})
+    t = policy_ticket(client, M, proj, check=True)
+    r = claim(client, W, t)
+    assert r.status_code == 201, r.text
+    run_id = r.json()["run"]["id"]
+    # the run is still running
+    r = verdict(client, V, run_id, passed=True)
+    body = expect_error(r, 403, "forbidden")
+    assert body["error"]["details"] is None
+    r = verdict(client, R, run_id, passed=True)
+    body = expect_error(r, 403, "forbidden")
+    assert body["error"]["details"] is None
+    # the ticket is still in_progress
+    assert get_ticket(client, A["headers"], t)["status"] == "in_progress"

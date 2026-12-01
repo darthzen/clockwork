@@ -64,6 +64,11 @@ def complete(client, agent, run):
                     headers=agent["headers"], json={"result_summary": "done"})
     assert r.status_code == 200, r.text[:300]
 
+def release(client, agent, run):
+    r = client.post("/api/v1/runs/{}/release".format(run["id"]),
+                    headers=agent["headers"], json={"reason": "test"})
+    assert r.status_code == 200, r.text[:300]
+
 
 def agent_name(client, user, agent):
     r = client.get("/api/v1/agents/{}".format(agent["id"]),
@@ -411,7 +416,7 @@ def test_ac_84_forms_follow_the_status(client, store, new_user, new_agent,
     vis = s["projects"]["VIS"]
     expected = {
         "open": {"block", "cancel", "comments"},
-        "in_progress": {"block", "cancel", "comments", "release"},
+        "in_progress": {"block", "cancel", "comments"},
         "in_review": {"cancel", "comments", "verdict", "check-result"},
         "blocked": {"unblock", "cancel", "comments"},
         "needs_human": {"cancel", "reopen", "comments"},
@@ -424,24 +429,35 @@ def test_ac_84_forms_follow_the_status(client, store, new_user, new_agent,
         if status == "in_review":
             fields["machine_check_command"] = "pytest -q"
         t = new_ticket(vis, status=status, **fields)
-        if status == "in_progress":
+        if status in ("in_progress", "in_review"):
+            # claim needs status open (4.6: other status is 409
+            # ticket_not_open), so a store-built ticket goes back to open
+            # first; the previous run is released to free the one-running
+            # run index (3.9).
             agent = new_agent()
-            claim(client, agent, t)
-        if status == "in_review":
-            agent = new_agent()
+            with store.transaction("system") as tx:
+                tx.update("tickets", {"id": t["id"]},
+                          {"status": "open", "claimant_run_id": None})
             run = claim(client, agent, t)
-            complete(client, agent, run)
+            if status == "in_progress":
+                release(client, agent, run)   # 4.7: run released, ticket back to open
+            else:
+                complete(client, agent, run)
         p = page(client, s["member"], "/ui/tickets/{}".format(t["ref"]))
         assert 'href="/ui/tickets/{}/edit"'.format(t["ref"]) in p
         actions = set()
         for action in forms(p):
+            if action == "/ui/logout":
+                continue
             m = re.match(r"^/ui/tickets/[^/]+/([a-z-]+)$", action)
             if m:
                 actions.add(m.group(1))
-            else:
-                assert re.match(r"^/ui/runs/[^/]+/([a-z-]+)$", action), action
+                continue
+            m = re.match(r"^/ui/runs/[^/]+/([a-z-]+)$", action)
+            assert m, action
+            actions.add(m.group(1))
         assert actions == expected[status], (status, actions)
-        for m in re.finditer(r"<form\b[^>]*>", p):
+        for m in re.finditer(r"<form\b[^>]*>.*?</form>", p, re.DOTALL):
             tag = m.group(0)
             if 'method="post"' in tag and 'action="/ui/logout"' not in tag:
                 assert ('<input type="hidden" name="next" '
@@ -449,6 +465,9 @@ def test_ac_84_forms_follow_the_status(client, store, new_user, new_agent,
     t = new_ticket(vis, status="in_review", title="no check",
                    machine_check_command=None)
     agent = new_agent()
+    with store.transaction("system") as tx:
+        tx.update("tickets", {"id": t["id"]},
+                  {"status": "open", "claimant_run_id": None})
     run = claim(client, agent, t)
     complete(client, agent, run)
     p = page(client, s["member"], "/ui/tickets/{}".format(t["ref"]))
@@ -466,10 +485,16 @@ def test_ac_84_no_form_works_a_ticket(client, store, new_user, new_agent,
             fields["machine_check_command"] = "pytest -q"
         t = new_ticket(vis, status=status, **fields)
         if status in ("in_progress", "in_review"):
+            # claim needs status open (4.6: other status is 409
+            # ticket_not_open), so a store-built ticket goes back to open
+            # first.
             agent = new_agent()
+            with store.transaction("system") as tx:
+                tx.update("tickets", {"id": t["id"]},
+                          {"status": "open", "claimant_run_id": None})
             run = claim(client, agent, t)
-            if status == "in_review":
-                complete(client, agent, run)
+        if status == "in_review":
+            complete(client, agent, run)
         p = page(client, s["member"], "/ui/tickets/{}".format(t["ref"]))
         for action in forms(p):
             for word in ("claim", "complete", "fail", "heartbeat", "usage"):

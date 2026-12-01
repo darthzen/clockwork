@@ -269,3 +269,46 @@ def test_ac_32_cloud_zero_tokens_computes_zero(store):
     result = _compute_costs(run, endpoint_dict("cloud"), PRICE_DICT_83)
     assert result["cost_computed_usd"] == pytest.approx(0.0, abs=1e-8)
     assert result["cost_computed_usd"] is not None
+
+
+def test_ac_33_no_price_pure_reported_cost(store):
+    run = run_dict(cost_reported_usd=0.01145)
+    result = _compute_costs(run, endpoint_dict("cloud"), None)
+    assert result["cost_computed_usd"] is None
+    assert result["cost_usd"] == pytest.approx(0.01145, abs=1e-8)
+
+
+def test_ac_33_no_price_nothing_reported(store):
+    result = _compute_costs(run_dict(), endpoint_dict("cloud"), None)
+    assert result["cost_computed_usd"] is None
+    assert result["cost_usd"] == pytest.approx(0.0, abs=1e-8)
+    assert type(result["cost_usd"]) is float
+
+
+def test_ac_33_no_price_row_through_database(store):
+    seeded = seed(store)  # cloud endpoint, no price row
+    returned = call_usage(store, seeded, json.loads(USAGE_81))
+    row = run_row(store, seeded)
+    assert returned["cost_computed_usd"] is None
+    assert row["cost_computed_usd"] is None
+    assert returned["cost_usd"] == pytest.approx(0.01145, abs=1e-8)
+    assert row["cost_usd"] == pytest.approx(0.01145, abs=1e-8)
+
+
+def test_ac_33_price_look_up_uses_model_used(store):
+    seeded = seed(store, price=PRICE_83)  # row for vendor/model-x only
+    # 8.2 line 113: look up by model_used_reported, or model_requested when
+    # nothing was reported yet. openrouter/auto has no row: no computed cost.
+    returned = call_usage(store, seeded, {
+        "model_requested": "openrouter/auto",
+        "tokens": {"input": 12500, "output": 3200, "cache_read": 8000},
+    })
+    row = run_row(store, seeded)
+    assert returned["cost_computed_usd"] is None
+    assert row["cost_computed_usd"] is None
+    # the harness now reports the model that has a price row.
+    returned = call_usage(store, seeded, {"model_used": "vendor/model-x"})
+    row = run_row(store, seeded)
+    assert returned["cost_computed_usd"] == pytest.approx(0.01145, abs=1e-8)
+    assert row["cost_computed_usd"] == pytest.approx(0.01145, abs=1e-8)
+    assert row["model_used"] == "vendor/model-x"

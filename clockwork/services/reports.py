@@ -1,9 +1,11 @@
 """WP-12 services: the cost-performance report (9.1-9.3)."""
 
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
+from clockwork import auth
 from clockwork.errors import ApiError
 from clockwork.present import ts
+from clockwork.provider import ProviderError
 from clockwork.services.projects import find_project
 
 DIMENSIONS = ("model", "parameters", "agent", "project", "ticket_type",
@@ -168,3 +170,64 @@ def cost_report(store, principal, group_by: str | None, date_from: str | None,
                 "from": ts(date_from_dt), "to": ts(to),
                 "rows": out_rows, "totals": _metrics(totals),
                 "labels": labels, "truncated": truncated}
+
+
+PERIODS = ("day", "week", "month", "all")
+
+
+def period_start(period: str, now: datetime) -> datetime | None:
+    day = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    if period == "day":
+        return day
+    if period == "week":
+        return day - timedelta(days=day.weekday())
+    if period == "month":
+        return day.replace(day=1)
+    return None
+
+
+USAGE_FIELD = {"day": "usage_daily", "week": "usage_weekly",
+               "month": "usage_monthly", "all": "usage"}
+
+
+def reconciliation_report(store, provider, principal, period: str | None) -> dict:
+    period = period or "month"
+    if period not in PERIODS:
+        raise _validation("period", "Must be day, week, month or all.")
+    auth.require_global_role(principal, "admin")
+    with store.transaction(principal.ref) as tx:
+        now = tx.now
+        start = period_start(period, now)
+        endpoints = sorted((e for e in tx.find("model_endpoints")
+                            if e["provider_api"] == "openrouter"),
+                           key=lambda e: e["name"])
+        recorded = {}
+        for e in endpoints:
+            filters = {"date_from": start or datetime(1970, 1, 1, tzinfo=timezone.utc),
+                       "date_to": now, "project_ids": None, "agent_id": None,
+                       "endpoint_id": e["id"], "model": None, "ticket_type": None}
+            _rows, totals = tx.cost_report(["endpoint"], filters)
+            recorded[e["id"]] = (round(float(totals["cost_usd"]), 8), int(totals["runs"]))
+
+    # Provider calls happen outside any transaction (as in 8.5).
+    rows = []
+    for e in endpoints:
+        cost, runs = recorded[e["id"]]
+        billed, error = None, None
+        try:
+            usage = provider.fetch_key_usage(e)
+            billed = round(float(getattr(usage, USAGE_FIELD[period])), 8)
+        except ProviderError as err:
+            error = str(err)
+        rows.append({"endpoint_id": e["id"], "endpoint_name": e["name"],
+                     "billed_usd": billed, "recorded_usd": cost, "runs": runs,
+                     "unattributed_usd": None if billed is None else round(billed - cost, 8),
+                     "error": error})
+    ok = [r for r in rows if r["error"] is None]
+    return {"period": period,
+            "from": ts(start) if start else None, "to": ts(now),
+            "rows": rows,
+            "totals": {"billed_usd": round(sum(r["billed_usd"] for r in ok), 8),
+                       "recorded_usd": round(sum(r["recorded_usd"] for r in rows), 8),
+                       "unattributed_usd": round(sum(r["unattributed_usd"] for r in ok), 8),
+                       "endpoints_failed": len(rows) - len(ok)}}

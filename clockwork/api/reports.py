@@ -23,3 +23,11 @@ def cost_report(principal: Principal = Depends(get_principal),
     return service.cost_report(runtime.get_store(), principal, group_by,
                                from_, to, project_id, agent_id,
                                endpoint_id, model, type_)
+
+
+@router.get("/reports/reconciliation")
+def reconciliation_report(principal: Principal = Depends(get_principal),
+                          period: str | None = None) -> dict:
+    return service.reconciliation_report(runtime.get_store(),
+                                         runtime.get_provider(),
+                                         principal, period)

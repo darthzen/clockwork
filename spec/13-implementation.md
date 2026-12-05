@@ -244,7 +244,8 @@ The provider key of an endpoint is read from the variable named
 with every character that is not a letter or digit replaced by an
 underscore. The endpoint `openrouter-main` uses
 `CLOCKWORK_PROVIDER_KEY_OPENROUTER_MAIN`. Keys are never written to the
-database, to a response, or to a log.
+database, to a response, or to a log. One key belongs to one endpoint (D24): two
+agents that must have their spend told apart each get their own endpoint and key.
 
 The listen address and port are arguments of the `uvicorn` command (13.8),
 not settings.

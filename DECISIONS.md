@@ -1,7 +1,7 @@
 # Decisions — Clockwork
 
 The project owner's decisions. They are fixed. Where the spec disagrees, this file wins.
-Sources: owner interview 2026-11-24 (D1), owner interview 2026-11-30 (D2–D10), owner review of the first locked draft 2026-11-30 (D3 and D9 amended, D11–D18 added), owner decisions 2026-11-30 (D19–D23), owner decision 2026-11-30 to build (D2 amended).
+Sources: owner interview 2026-11-24 (D1), owner interview 2026-11-30 (D2–D10), owner review of the first locked draft 2026-11-30 (D3 and D9 amended, D11–D18 added), owner decisions 2026-11-30 (D19–D23), owner decision 2026-11-30 to build (D2 amended), owner decision 2026-12-05 (D24).
 
 - **D1 Scope.** A standalone ticket store, a brand-new service. It does not dispatch work. Its API lets a separate dispatcher list, claim, complete, fail and block tickets.
 - **D2 Deliverable (amended 2026-11-30).** A locked spec, then the implementation, built from the spec one work package at a time (section 14) in this repository beside the spec. *Before the amendment: "A locked spec only. No implementation now."*
@@ -30,3 +30,4 @@ Sources: owner interview 2026-11-24 (D1), owner interview 2026-11-30 (D2–D10),
 - **D21 Cost mismatch threshold.** A run is flagged when its reported cost and its verified cost differ by more than 5% of the verified cost.
 - **D22 Heartbeat and timeouts.** A running run sends a heartbeat at least every 30 seconds. A run is abandoned after 120 seconds of silence. 5 timeouts send a ticket to `needs_human`.
 - **D23 License.** GPL-3.0-only for now. The owner may later loosen it to Apache-2.0, and starts strict because a license can be loosened later more easily than tightened.
+- **D24 Provider key reconciliation.** Reconciling what a provider billed against the run cost the store recorded is part of Clockwork, not of any one adopter's tooling. A provider key belongs to one endpoint (13.4); work whose spend must be told apart, such as two agents with their own keys, gets an endpoint each. For every OpenRouter endpoint the store reports the key's billed spend, the recorded run cost and the difference, which is spend no run accounts for.

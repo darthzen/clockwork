@@ -1451,6 +1451,7 @@ Price changes never alter the stored cost of finished runs.
 | endpoint | who | request | success |
 |---|---|---|---|
 | `GET /reports/cost` | any | query parameters of 9.1 | 200 report object of 9.3 |
+| `GET /reports/reconciliation` | global admin+ | query parameters of 9.7 | 200 reconciliation object of 9.7 |
 
 A user's report covers only the projects that user can see. An agent's
 report covers all projects.
@@ -2149,13 +2150,25 @@ class ProviderError(Exception):
         self.retryable = retryable
 
 
+@dataclass
+class KeyUsage:
+    usage: float          # credit spend of the key since it was created
+    usage_daily: float    # current UTC day
+    usage_weekly: float   # current UTC week
+    usage_monthly: float  # current UTC calendar month
+
+
 class ProviderClient(Protocol):
     def fetch_generation(self, endpoint: dict, generation_id: str) -> GenerationRecord:
         """Return the record, or raise ProviderError."""
+
+    def fetch_key_usage(self, endpoint: dict) -> KeyUsage:
+        """Return the spend of the endpoint's provider key (9.7), or raise ProviderError."""
 ```
 
 - `OpenRouterClient` implements the protocol with `httpx.Client(timeout=10)`, the request and mapping of 8.5, and the provider key of 13.4. A missing key raises `ProviderError("provider key not configured", retryable=False)`.
-- `FakeProviderClient` implements it for tests: it is built from a dictionary that maps a generation id to a `GenerationRecord` or to a `ProviderError` to raise. An id that is not in the dictionary raises `ProviderError("404", retryable=True)`.
+- `FakeProviderClient` implements it for tests: it is built from a dictionary that maps a generation id to a `GenerationRecord` or to a `ProviderError` to raise. An id that is not in the dictionary raises `ProviderError("404", retryable=True)`. Its `fetch_key_usage` looks the endpoint's `name` up in a second, optional dictionary `key_usage` (constructor argument, default empty) that maps a name to a `KeyUsage` or to a `ProviderError` to raise; a name that is not there raises `ProviderError("provider key not configured", retryable=False)`.
+- `OpenRouterClient.fetch_key_usage` sends `GET {CLOCKWORK_OPENROUTER_BASE_URL}/key` with `Authorization: Bearer <provider key of the endpoint>`. A missing key raises `ProviderError("provider key not configured", retryable=False)`; a timeout, a connection error or a status other than 200 raises `ProviderError` with the same messages as `fetch_generation`. The body's `data` member maps `usage`, `usage_daily`, `usage_weekly` and `usage_monthly` to the four fields of `KeyUsage`; a missing or non-numeric field raises `ProviderError("invalid provider response", retryable=False)`.
 - The process-wide client is held in `clockwork.runtime` (13.5), so tests swap it without patching.
 ## 9. Cost-Performance Reports
 
@@ -2432,6 +2445,140 @@ dimension:
 ```
 group_by=model&type=bug    rows: vendor/model-x runs 2 cost_usd 0.035; qwen3.8-27b runs 2 cost_usd 0.008
 group_by=day               rows: 2026-11-28 runs 5 cost_usd 0.065 pass_rate 0.25; 2026-11-29 runs 5 cost_usd 0.05675 pass_rate 1.0
+```
+
+### 9.7 Provider key reconciliation
+
+The cost report adds up what runs recorded. This report sets that against
+what the provider billed each key, so spend that no run accounts for shows
+up (D24). It covers every endpoint whose `provider_api` is `openrouter`,
+active or not, ordered by `name`.
+
+Request: `GET /api/v1/reports/reconciliation?period=` — `global admin+`, because
+a key's spend is not limited to the projects a caller can see.
+
+| parameter | value | default |
+|---|---|---|
+| `period` | `day`, `week`, `month` or `all` | `month` |
+
+Any other `period` is 422 `validation_failed` with field `period`.
+
+Each period pairs one OpenRouter usage field with a run window that ends now:
+
+| period | key usage field | runs whose `finished_at` is on or after |
+|---|---|---|
+| `day` | `usage_daily` | 00:00 UTC today |
+| `week` | `usage_weekly` | 00:00 UTC on Monday of the current ISO week |
+| `month` | `usage_monthly` | 00:00 UTC on the 1st of the current month |
+| `all` | `usage` | no lower bound |
+
+Recorded cost is `totals.cost_usd` of the cost report (9.5) for that endpoint
+and window, over all projects. The run selection is the one of 9.1: every run
+that is not `running`, whatever its state.
+
+Response:
+
+```json
+{
+  "period": "month",
+  "from": "2026-12-01T00:00:00.000Z",
+  "to": "2026-12-05T20:00:00.000Z",
+  "rows": [
+    { "endpoint_id": "01...", "endpoint_name": "openrouter-gwen",
+      "billed_usd": 8.5805, "recorded_usd": 0.0, "runs": 0,
+      "unattributed_usd": 8.5805, "error": null }
+  ],
+  "totals": { "billed_usd": 8.5805, "recorded_usd": 0.0, "unattributed_usd": 8.5805,
+              "endpoints_failed": 0 }
+}
+```
+
+- `from` is null for `all`.
+- When the key usage cannot be fetched, the row has `billed_usd` and `unattributed_usd` null and `error` holds the `ProviderError` message; `recorded_usd` and `runs` are still filled. The report never fails because of a provider; `endpoints_failed` counts such rows.
+- `totals.billed_usd` and `totals.unattributed_usd` add up only the rows without an error. `totals.recorded_usd` adds up every row.
+- Money is rounded to 8 decimal places.
+- A negative `unattributed_usd` means runs recorded more than the key was billed, for example list-price cost reported for a free model.
+
+Reference code, in `clockwork/services/reports.py`:
+
+```python
+PERIODS = ("day", "week", "month", "all")
+
+
+def period_start(period: str, now: datetime) -> datetime | None:
+    day = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    if period == "day":
+        return day
+    if period == "week":
+        return day - timedelta(days=day.weekday())
+    if period == "month":
+        return day.replace(day=1)
+    return None
+
+
+USAGE_FIELD = {"day": "usage_daily", "week": "usage_weekly",
+               "month": "usage_monthly", "all": "usage"}
+
+
+def reconciliation_report(store, provider, principal, period: str | None) -> dict:
+    period = period or "month"
+    if period not in PERIODS:
+        raise _validation("period", "Must be day, week, month or all.")
+    auth.require_global_role(principal, "admin")
+    with store.transaction(principal.ref) as tx:
+        now = tx.now
+        start = period_start(period, now)
+        endpoints = sorted((e for e in tx.find("model_endpoints")
+                            if e["provider_api"] == "openrouter"),
+                           key=lambda e: e["name"])
+        recorded = {}
+        for e in endpoints:
+            filters = {"date_from": start or datetime(1970, 1, 1, tzinfo=timezone.utc),
+                       "date_to": now, "project_ids": None, "agent_id": None,
+                       "endpoint_id": e["id"], "model": None, "ticket_type": None}
+            _rows, totals = tx.cost_report(["endpoint"], filters)
+            recorded[e["id"]] = (round(float(totals["cost_usd"]), 8), int(totals["runs"]))
+
+    # Provider calls happen outside any transaction (as in 8.5).
+    rows = []
+    for e in endpoints:
+        cost, runs = recorded[e["id"]]
+        billed, error = None, None
+        try:
+            usage = provider.fetch_key_usage(e)
+            billed = round(float(getattr(usage, USAGE_FIELD[period])), 8)
+        except ProviderError as err:
+            error = str(err)
+        rows.append({"endpoint_id": e["id"], "endpoint_name": e["name"],
+                     "billed_usd": billed, "recorded_usd": cost, "runs": runs,
+                     "unattributed_usd": None if billed is None else round(billed - cost, 8),
+                     "error": error})
+    ok = [r for r in rows if r["error"] is None]
+    return {"period": period,
+            "from": ts(start) if start else None, "to": ts(now),
+            "rows": rows,
+            "totals": {"billed_usd": round(sum(r["billed_usd"] for r in ok), 8),
+                       "recorded_usd": round(sum(r["recorded_usd"] for r in rows), 8),
+                       "unattributed_usd": round(sum(r["unattributed_usd"] for r in ok), 8),
+                       "endpoints_failed": len(rows) - len(ok)}}
+```
+
+The route in `clockwork/api/reports.py` passes `runtime.get_provider()` as `provider`.
+
+Test data. Endpoints `or-a` and `or-b` (kind `cloud`, provider api `openrouter`)
+and `local-a` (kind `local`). Clock at 2026-12-10T12:00:00Z (a Thursday). Runs on
+`or-a`: one completed 2026-12-10T08:00Z costing 0.25, one failed
+2026-12-02T10:00Z costing 0.50, one completed 2026-11-20T10:00Z costing 1.00,
+and one still `running`. A run on `local-a` costing 0.30 finished 2026-12-09.
+Fake key usage: `or-a` usage 5.0, daily 0.30, weekly 1.0, monthly 2.0; `or-b`
+raises `ProviderError("401", retryable=False)`. Expected:
+
+```
+period=month  or-a billed 2.0 recorded 0.75 runs 2 unattributed 1.25 | or-b billed null recorded 0.0 runs 0 error "401"
+              totals billed 2.0 recorded 0.75 unattributed 1.25 endpoints_failed 1; from 2026-12-01T00:00:00.000Z
+period=week   or-a billed 1.0 recorded 0.25 runs 1 unattributed 0.75; from 2026-12-07T00:00:00.000Z
+period=day    or-a billed 0.30 recorded 0.25 runs 1 unattributed 0.05
+period=all    or-a billed 5.0 recorded 1.75 runs 3 unattributed 3.25; from null
 ```
 ## 10. Storage Interface
 
@@ -3239,7 +3386,8 @@ The provider key of an endpoint is read from the variable named
 with every character that is not a letter or digit replaced by an
 underscore. The endpoint `openrouter-main` uses
 `CLOCKWORK_PROVIDER_KEY_OPENROUTER_MAIN`. Keys are never written to the
-database, to a response, or to a log.
+database, to a response, or to a log. One key belongs to one endpoint (D24): two
+agents that must have their spend told apart each get their own endpoint and key.
 
 The listen address and port are arguments of the `uvicorn` command (13.8),
 not settings.
@@ -3397,7 +3545,7 @@ How the design meets "ready for others to adopt at scale" (D17):
 - Report queries read `runs` by `finished_at` range. Keep report ranges bounded; a deployment with years of runs adds a read replica for reports without changing the service.
 ## 14. Work Packages
 
-The build is split into sixteen work packages, sized so that one package and
+The build is split into seventeen work packages, sized so that one package and
 the subsections it names fit in a single working session of a
 qwen3.8:27b-class model (D11).
 
@@ -3540,6 +3688,14 @@ Each package lists the acceptance criteria of section 15 that its tests must pro
 - Build: `start_jobs` and its wiring in the lifespan, `Dockerfile`, `README.md` (how to configure, run and test, taken from 13.4, 13.5 and 13.8).
 - Tests: `tests/api/test_wp16_jobs.py`; then the whole suite.
 - Proves: AC-87 to AC-89, and that AC-01 to AC-86 still pass together.
+
+### 14.18 WP-17 Provider key reconciliation
+
+- Goal: billed spend per OpenRouter key set against recorded run cost (D24).
+- Read: 9.7, 8.7, 13.4.
+- Build: `KeyUsage` and `fetch_key_usage` in `clockwork/provider.py` (both clients), `PERIODS`, `period_start`, `USAGE_FIELD` and `reconciliation_report` in `services/reports.py`, the route in `api/reports.py`.
+- Tests: `tests/api/test_wp17_reconciliation.py`, built on the test data of 9.7; then the whole suite.
+- Proves: AC-90 to AC-93.
 ## 15. v1 Acceptance Criteria
 
 v1 is accepted when every criterion below is proven by an automated test
@@ -3685,6 +3841,15 @@ only pass or fail; none needs a judgment.
 | AC-87 | WP-16 | With jobs enabled and short intervals, a stale run is abandoned without any direct call to `sweep_once`. With jobs disabled, no job thread exists. |
 | AC-88 | WP-16 | The image builds from the `Dockerfile` of 13.8, and the container answers `/healthz` and `/readyz` when given a PostgreSQL (D17). |
 | AC-89 | WP-16 | The whole suite passes in one run. No file under `tests/store/` contains SQL, and nothing outside `clockwork/store/` imports `psycopg` (D3). |
+
+### 15.11 Reconciliation
+
+| id | package | criterion |
+|---|---|---|
+| AC-90 | WP-17 | With the data of 9.7, `period=month`, `week`, `day` and `all` return the expected billed, recorded, runs and unattributed values for `or-a`, and `from` as listed. `local-a` never appears. |
+| AC-91 | WP-17 | A provider error on one endpoint fills that row's `error`, leaves its billed and unattributed null, and counts it in `endpoints_failed`; the other rows and the status code (200) are unaffected. |
+| AC-92 | WP-17 | A caller below `global admin` gets 403 `forbidden`; an unknown `period` gets 422 `validation_failed` naming `period`. |
+| AC-93 | WP-17 | `OpenRouterClient.fetch_key_usage`, given a mock transport, sends `GET /key` with the endpoint's provider key, maps the four usage fields, and raises `ProviderError("provider key not configured", retryable=False)` when the key variable is unset. |
 ## 16. Open Items
 
 Nothing in this section blocks the build. Every item has a working default
@@ -3725,3 +3890,5 @@ single, named rule.
 - The OpenAPI document describes request bodies. Response shapes are defined by this spec (5.2).
 - The event lock (3.12) bounds ticket actions per second (13.9).
 - Login throttling and rate limiting are left to the reverse proxy (13.8).
+- Reconciliation (9.7) compares OpenRouter credit spend only. Spend through the key's own provider keys (BYOK, `byok_usage_*`) is not compared.
+- OpenRouter documents `usage_monthly` as the current UTC calendar month. That `usage_daily` and `usage_weekly` cover the UTC day and the ISO week starting Monday is assumed, not confirmed.

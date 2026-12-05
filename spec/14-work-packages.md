@@ -1,6 +1,6 @@
 ## 14. Work Packages
 
-The build is split into sixteen work packages, sized so that one package and
+The build is split into seventeen work packages, sized so that one package and
 the subsections it names fit in a single working session of a
 qwen3.8:27b-class model (D11).
 
@@ -143,3 +143,11 @@ Each package lists the acceptance criteria of section 15 that its tests must pro
 - Build: `start_jobs` and its wiring in the lifespan, `Dockerfile`, `README.md` (how to configure, run and test, taken from 13.4, 13.5 and 13.8).
 - Tests: `tests/api/test_wp16_jobs.py`; then the whole suite.
 - Proves: AC-87 to AC-89, and that AC-01 to AC-86 still pass together.
+
+### 14.18 WP-17 Provider key reconciliation
+
+- Goal: billed spend per OpenRouter key set against recorded run cost (D24).
+- Read: 9.7, 8.7, 13.4.
+- Build: `KeyUsage` and `fetch_key_usage` in `clockwork/provider.py` (both clients), `PERIODS`, `period_start`, `USAGE_FIELD` and `reconciliation_report` in `services/reports.py`, the route in `api/reports.py`.
+- Tests: `tests/api/test_wp17_reconciliation.py`, built on the test data of 9.7; then the whole suite.
+- Proves: AC-90 to AC-93.

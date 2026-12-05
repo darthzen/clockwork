@@ -266,6 +266,7 @@ Price changes never alter the stored cost of finished runs.
 | endpoint | who | request | success |
 |---|---|---|---|
 | `GET /reports/cost` | any | query parameters of 9.1 | 200 report object of 9.3 |
+| `GET /reports/reconciliation` | global admin+ | query parameters of 9.7 | 200 reconciliation object of 9.7 |
 
 A user's report covers only the projects that user can see. An agent's
 report covers all projects.

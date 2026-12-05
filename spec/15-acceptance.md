@@ -143,3 +143,12 @@ only pass or fail; none needs a judgment.
 | AC-87 | WP-16 | With jobs enabled and short intervals, a stale run is abandoned without any direct call to `sweep_once`. With jobs disabled, no job thread exists. |
 | AC-88 | WP-16 | The image builds from the `Dockerfile` of 13.8, and the container answers `/healthz` and `/readyz` when given a PostgreSQL (D17). |
 | AC-89 | WP-16 | The whole suite passes in one run. No file under `tests/store/` contains SQL, and nothing outside `clockwork/store/` imports `psycopg` (D3). |
+
+### 15.11 Reconciliation
+
+| id | package | criterion |
+|---|---|---|
+| AC-90 | WP-17 | With the data of 9.7, `period=month`, `week`, `day` and `all` return the expected billed, recorded, runs and unattributed values for `or-a`, and `from` as listed. `local-a` never appears. |
+| AC-91 | WP-17 | A provider error on one endpoint fills that row's `error`, leaves its billed and unattributed null, and counts it in `endpoints_failed`; the other rows and the status code (200) are unaffected. |
+| AC-92 | WP-17 | A caller below `global admin` gets 403 `forbidden`; an unknown `period` gets 422 `validation_failed` naming `period`. |
+| AC-93 | WP-17 | `OpenRouterClient.fetch_key_usage`, given a mock transport, sends `GET /key` with the endpoint's provider key, maps the four usage fields, and raises `ProviderError("provider key not configured", retryable=False)` when the key variable is unset. |

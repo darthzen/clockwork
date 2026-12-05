@@ -377,11 +377,23 @@ class ProviderError(Exception):
         self.retryable = retryable
 
 
+@dataclass
+class KeyUsage:
+    usage: float          # credit spend of the key since it was created
+    usage_daily: float    # current UTC day
+    usage_weekly: float   # current UTC week
+    usage_monthly: float  # current UTC calendar month
+
+
 class ProviderClient(Protocol):
     def fetch_generation(self, endpoint: dict, generation_id: str) -> GenerationRecord:
         """Return the record, or raise ProviderError."""
+
+    def fetch_key_usage(self, endpoint: dict) -> KeyUsage:
+        """Return the spend of the endpoint's provider key (9.7), or raise ProviderError."""
 ```
 
 - `OpenRouterClient` implements the protocol with `httpx.Client(timeout=10)`, the request and mapping of 8.5, and the provider key of 13.4. A missing key raises `ProviderError("provider key not configured", retryable=False)`.
-- `FakeProviderClient` implements it for tests: it is built from a dictionary that maps a generation id to a `GenerationRecord` or to a `ProviderError` to raise. An id that is not in the dictionary raises `ProviderError("404", retryable=True)`.
+- `FakeProviderClient` implements it for tests: it is built from a dictionary that maps a generation id to a `GenerationRecord` or to a `ProviderError` to raise. An id that is not in the dictionary raises `ProviderError("404", retryable=True)`. Its `fetch_key_usage` looks the endpoint's `name` up in a second, optional dictionary `key_usage` (constructor argument, default empty) that maps a name to a `KeyUsage` or to a `ProviderError` to raise; a name that is not there raises `ProviderError("provider key not configured", retryable=False)`.
+- `OpenRouterClient.fetch_key_usage` sends `GET {CLOCKWORK_OPENROUTER_BASE_URL}/key` with `Authorization: Bearer <provider key of the endpoint>`. A missing key raises `ProviderError("provider key not configured", retryable=False)`; a timeout, a connection error or a status other than 200 raises `ProviderError` with the same messages as `fetch_generation`. The body's `data` member maps `usage`, `usage_daily`, `usage_weekly` and `usage_monthly` to the four fields of `KeyUsage`; a missing or non-numeric field raises `ProviderError("invalid provider response", retryable=False)`.
 - The process-wide client is held in `clockwork.runtime` (13.5), so tests swap it without patching.

@@ -38,3 +38,5 @@ single, named rule.
 - The OpenAPI document describes request bodies. Response shapes are defined by this spec (5.2).
 - The event lock (3.12) bounds ticket actions per second (13.9).
 - Login throttling and rate limiting are left to the reverse proxy (13.8).
+- Reconciliation (9.7) compares OpenRouter credit spend only. Spend through the key's own provider keys (BYOK, `byok_usage_*`) is not compared.
+- OpenRouter documents `usage_monthly` as the current UTC calendar month. That `usage_daily` and `usage_weekly` cover the UTC day and the ISO week starting Monday is assumed, not confirmed.

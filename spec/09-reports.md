@@ -274,3 +274,137 @@ dimension:
 group_by=model&type=bug    rows: vendor/model-x runs 2 cost_usd 0.035; qwen3.8-27b runs 2 cost_usd 0.008
 group_by=day               rows: 2026-11-28 runs 5 cost_usd 0.065 pass_rate 0.25; 2026-11-29 runs 5 cost_usd 0.05675 pass_rate 1.0
 ```
+
+### 9.7 Provider key reconciliation
+
+The cost report adds up what runs recorded. This report sets that against
+what the provider billed each key, so spend that no run accounts for shows
+up (D24). It covers every endpoint whose `provider_api` is `openrouter`,
+active or not, ordered by `name`.
+
+Request: `GET /api/v1/reports/reconciliation?period=` — `global admin+`, because
+a key's spend is not limited to the projects a caller can see.
+
+| parameter | value | default |
+|---|---|---|
+| `period` | `day`, `week`, `month` or `all` | `month` |
+
+Any other `period` is 422 `validation_failed` with field `period`.
+
+Each period pairs one OpenRouter usage field with a run window that ends now:
+
+| period | key usage field | runs whose `finished_at` is on or after |
+|---|---|---|
+| `day` | `usage_daily` | 00:00 UTC today |
+| `week` | `usage_weekly` | 00:00 UTC on Monday of the current ISO week |
+| `month` | `usage_monthly` | 00:00 UTC on the 1st of the current month |
+| `all` | `usage` | no lower bound |
+
+Recorded cost is `totals.cost_usd` of the cost report (9.5) for that endpoint
+and window, over all projects. The run selection is the one of 9.1: every run
+that is not `running`, whatever its state.
+
+Response:
+
+```json
+{
+  "period": "month",
+  "from": "2026-12-01T00:00:00.000Z",
+  "to": "2026-12-05T20:00:00.000Z",
+  "rows": [
+    { "endpoint_id": "01...", "endpoint_name": "openrouter-gwen",
+      "billed_usd": 8.5805, "recorded_usd": 0.0, "runs": 0,
+      "unattributed_usd": 8.5805, "error": null }
+  ],
+  "totals": { "billed_usd": 8.5805, "recorded_usd": 0.0, "unattributed_usd": 8.5805,
+              "endpoints_failed": 0 }
+}
+```
+
+- `from` is null for `all`.
+- When the key usage cannot be fetched, the row has `billed_usd` and `unattributed_usd` null and `error` holds the `ProviderError` message; `recorded_usd` and `runs` are still filled. The report never fails because of a provider; `endpoints_failed` counts such rows.
+- `totals.billed_usd` and `totals.unattributed_usd` add up only the rows without an error. `totals.recorded_usd` adds up every row.
+- Money is rounded to 8 decimal places.
+- A negative `unattributed_usd` means runs recorded more than the key was billed, for example list-price cost reported for a free model.
+
+Reference code, in `clockwork/services/reports.py`:
+
+```python
+PERIODS = ("day", "week", "month", "all")
+
+
+def period_start(period: str, now: datetime) -> datetime | None:
+    day = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    if period == "day":
+        return day
+    if period == "week":
+        return day - timedelta(days=day.weekday())
+    if period == "month":
+        return day.replace(day=1)
+    return None
+
+
+USAGE_FIELD = {"day": "usage_daily", "week": "usage_weekly",
+               "month": "usage_monthly", "all": "usage"}
+
+
+def reconciliation_report(store, provider, principal, period: str | None) -> dict:
+    period = period or "month"
+    if period not in PERIODS:
+        raise _validation("period", "Must be day, week, month or all.")
+    auth.require_global_role(principal, "admin")
+    with store.transaction(principal.ref) as tx:
+        now = tx.now
+        start = period_start(period, now)
+        endpoints = sorted((e for e in tx.find("model_endpoints")
+                            if e["provider_api"] == "openrouter"),
+                           key=lambda e: e["name"])
+        recorded = {}
+        for e in endpoints:
+            filters = {"date_from": start or datetime(1970, 1, 1, tzinfo=timezone.utc),
+                       "date_to": now, "project_ids": None, "agent_id": None,
+                       "endpoint_id": e["id"], "model": None, "ticket_type": None}
+            _rows, totals = tx.cost_report(["endpoint"], filters)
+            recorded[e["id"]] = (round(float(totals["cost_usd"]), 8), int(totals["runs"]))
+
+    # Provider calls happen outside any transaction (as in 8.5).
+    rows = []
+    for e in endpoints:
+        cost, runs = recorded[e["id"]]
+        billed, error = None, None
+        try:
+            usage = provider.fetch_key_usage(e)
+            billed = round(float(getattr(usage, USAGE_FIELD[period])), 8)
+        except ProviderError as err:
+            error = str(err)
+        rows.append({"endpoint_id": e["id"], "endpoint_name": e["name"],
+                     "billed_usd": billed, "recorded_usd": cost, "runs": runs,
+                     "unattributed_usd": None if billed is None else round(billed - cost, 8),
+                     "error": error})
+    ok = [r for r in rows if r["error"] is None]
+    return {"period": period,
+            "from": ts(start) if start else None, "to": ts(now),
+            "rows": rows,
+            "totals": {"billed_usd": round(sum(r["billed_usd"] for r in ok), 8),
+                       "recorded_usd": round(sum(r["recorded_usd"] for r in rows), 8),
+                       "unattributed_usd": round(sum(r["unattributed_usd"] for r in ok), 8),
+                       "endpoints_failed": len(rows) - len(ok)}}
+```
+
+The route in `clockwork/api/reports.py` passes `runtime.get_provider()` as `provider`.
+
+Test data. Endpoints `or-a` and `or-b` (kind `cloud`, provider api `openrouter`)
+and `local-a` (kind `local`). Clock at 2026-12-10T12:00:00Z (a Thursday). Runs on
+`or-a`: one completed 2026-12-10T08:00Z costing 0.25, one failed
+2026-12-02T10:00Z costing 0.50, one completed 2026-11-20T10:00Z costing 1.00,
+and one still `running`. A run on `local-a` costing 0.30 finished 2026-12-09.
+Fake key usage: `or-a` usage 5.0, daily 0.30, weekly 1.0, monthly 2.0; `or-b`
+raises `ProviderError("401", retryable=False)`. Expected:
+
+```
+period=month  or-a billed 2.0 recorded 0.75 runs 2 unattributed 1.25 | or-b billed null recorded 0.0 runs 0 error "401"
+              totals billed 2.0 recorded 0.75 unattributed 1.25 endpoints_failed 1; from 2026-12-01T00:00:00.000Z
+period=week   or-a billed 1.0 recorded 0.25 runs 1 unattributed 0.75; from 2026-12-07T00:00:00.000Z
+period=day    or-a billed 0.30 recorded 0.25 runs 1 unattributed 0.05
+period=all    or-a billed 5.0 recorded 1.75 runs 3 unattributed 3.25; from null
+```

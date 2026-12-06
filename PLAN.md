@@ -1169,7 +1169,9 @@ project, with no retry loop.
 A ticket created by an agent always gets `requires_verdict = true` and the
 project's `default_min_tier` and `default_max_attempts`, whatever the request
 says (5.4). An agent can therefore never create work that closes on its own
-word (D6, D13).
+word (D6, D13). One exception: a ticket of type `chat` records usage, not work
+(D25), so an agent creating one gets the project's `default_requires_verdict`
+instead of true. The request's `requires_verdict` is ignored in both cases.
 
 ### 4.9 Locking order
 
@@ -1322,7 +1324,7 @@ Ticket body:
 | `max_attempts` | integer | optional, default from project | D14 |
 | `metadata` | object | optional, default `{}` | 2.10 |
 
-- When an agent creates a ticket, the store sets `requires_verdict` to true and takes `min_tier` and `max_attempts` from the project, ignoring those three request fields (4.8).
+- When an agent creates a ticket, the store sets `requires_verdict` to true and takes `min_tier` and `max_attempts` from the project, ignoring those three request fields (4.8). For type `chat` the store takes `requires_verdict` from the project's `default_requires_verdict` instead (D25).
 - Agents cannot call `PATCH /tickets/{id}`; it is 403 `forbidden` for every agent (D13).
 - `PATCH` appends one `updated` event listing every field whose value changed. A PATCH that changes nothing appends no event.
 - `PATCH` of `acceptance_criteria`, `machine_check_command` or `requires_verdict` does not touch existing runs; the next run copies the new values (3.9).
@@ -3741,7 +3743,7 @@ only pass or fail; none needs a judgment.
 |---|---|---|
 | AC-23 | WP-06 | Tickets of a project are numbered 1, 2, 3 with refs `PRJ-001`, `PRJ-002`, `PRJ-003`. Ten tickets created by ten simultaneous requests receive ten different consecutive numbers. |
 | AC-24 | WP-06 | `GET /tickets/PRJ-7`, `GET /tickets/PRJ-007` and `GET /tickets/<ULID>` return the same ticket. |
-| AC-25 | WP-06 | A ticket created without policy fields copies the project's three defaults (D12, D14). A ticket created by a worker agent has `requires_verdict` true even when the request says false and the project default is false. |
+| AC-25 | WP-06 | A ticket created without policy fields copies the project's three defaults (D12, D14). A ticket created by a worker agent has `requires_verdict` true even when the request says false and the project default is false, unless its type is `chat`: then it has the project default, false or true, whatever the request says (D25). |
 | AC-26 | WP-06 | `PATCH`: an absent field is unchanged; `null` clears a nullable field; `null` on a required field answers 422; `labels` and `depends_on` replace the whole set. One `updated` event lists exactly the changed fields. A `PATCH` that changes nothing appends no event. |
 | AC-27 | WP-06 | `PATCH /tickets/{id}` answers 403 for every agent (D13). |
 | AC-28 | WP-06 | A dependency on a ticket of another project answers 422. A dependency set or a parent that closes a cycle answers 409 `dependency_cycle`. |

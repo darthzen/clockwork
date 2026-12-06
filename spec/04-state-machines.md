@@ -329,7 +329,9 @@ project, with no retry loop.
 A ticket created by an agent always gets `requires_verdict = true` and the
 project's `default_min_tier` and `default_max_attempts`, whatever the request
 says (5.4). An agent can therefore never create work that closes on its own
-word (D6, D13).
+word (D6, D13). One exception: a ticket of type `chat` records usage, not work
+(D25), so an agent creating one gets the project's `default_requires_verdict`
+instead of true. The request's `requires_verdict` is ignored in both cases.
 
 ### 4.9 Locking order
 

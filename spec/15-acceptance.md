@@ -43,7 +43,7 @@ only pass or fail; none needs a judgment.
 |---|---|---|
 | AC-23 | WP-06 | Tickets of a project are numbered 1, 2, 3 with refs `PRJ-001`, `PRJ-002`, `PRJ-003`. Ten tickets created by ten simultaneous requests receive ten different consecutive numbers. |
 | AC-24 | WP-06 | `GET /tickets/PRJ-7`, `GET /tickets/PRJ-007` and `GET /tickets/<ULID>` return the same ticket. |
-| AC-25 | WP-06 | A ticket created without policy fields copies the project's three defaults (D12, D14). A ticket created by a worker agent has `requires_verdict` true even when the request says false and the project default is false. |
+| AC-25 | WP-06 | A ticket created without policy fields copies the project's three defaults (D12, D14). A ticket created by a worker agent has `requires_verdict` true even when the request says false and the project default is false, unless its type is `chat`: then it has the project default, false or true, whatever the request says (D25). |
 | AC-26 | WP-06 | `PATCH`: an absent field is unchanged; `null` clears a nullable field; `null` on a required field answers 422; `labels` and `depends_on` replace the whole set. One `updated` event lists exactly the changed fields. A `PATCH` that changes nothing appends no event. |
 | AC-27 | WP-06 | `PATCH /tickets/{id}` answers 403 for every agent (D13). |
 | AC-28 | WP-06 | A dependency on a ticket of another project answers 422. A dependency set or a parent that closes a cycle answers 409 `dependency_cycle`. |

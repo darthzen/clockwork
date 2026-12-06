@@ -131,7 +131,10 @@ def create_ticket(store, principal, project, body: dict) -> dict:
                            {"status": "archived"})
         number = tx.next_ticket_number(p["id"])
         if principal.kind == "agent":
-            requires_verdict = True
+            # D25 (4.8): a chat ticket records usage, not work, so it takes
+            # the project's verdict default; every other type is forced true.
+            requires_verdict = (p["default_requires_verdict"]
+                                if body["type"] == "chat" else True)
             min_tier = p["default_min_tier"]
             max_attempts = p["default_max_attempts"]
         else:

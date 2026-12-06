@@ -501,6 +501,18 @@ def test_ac_25_explicit_fields_win(client, new_user, new_project):
     assert t["max_attempts"] == 9
 
 
+def _chat_project(client, admin, key, verdict):
+    """A policy project like _policy_project, with the verdict default given
+    and tier 2 / 5 attempts so a tier-2 worker can claim in it (D25 tests)."""
+    r = client.post("/api/v1/projects", headers=admin["headers"],
+                    json={"key": key, "name": "Chat policy",
+                          "default_requires_verdict": verdict,
+                          "default_min_tier": 2,
+                          "default_max_attempts": 5})
+    assert r.status_code == 201, r.text
+    return r.json()
+
+
 def test_ac_25_agent_and_roles(client, new_user, new_project, new_agent):
     admin = new_user(role="admin")
     proj = _policy_project(client, admin)
@@ -533,6 +545,95 @@ def test_ac_25_agent_and_roles(client, new_user, new_project, new_agent):
     items = list_project_tickets(client, admin["headers"], proj["id"])
     assert [i["id"] for i in items] == [t["id"]]
 
+
+def test_ac_25_agent_chat_ticket_takes_project_default(client, new_user,
+                                                       new_project, new_agent):
+    """D25, 4.8, 5.4: an agent-created chat ticket takes the project's
+    default_requires_verdict; the request's value is ignored; every other
+    type an agent creates is still forced to true."""
+    admin = new_user(role="admin")
+    off = _chat_project(client, admin, "CHTOFF", False)
+    on = _chat_project(client, admin, "CHTON", True)
+    worker = new_agent()
+
+    # the false project, the request says true
+    r = create_ticket(client, worker["headers"], off["id"], type="chat",
+                      requires_verdict=True)
+    assert r.status_code == 201, r.text
+    t_off = assert_ticket(r.json())
+    assert t_off["requires_verdict"] is False
+    assert t_off["type"] == "chat"
+    assert t_off["min_tier"] == 2
+    assert t_off["max_attempts"] == 5
+    r = client.get("/api/v1/tickets/{}".format(t_off["id"]),
+                   headers=worker["headers"])
+    assert r.status_code == 200
+    g = assert_get_ticket(r.json())
+    assert g["requires_verdict"] is False
+
+    # the true project, the request says false
+    r = create_ticket(client, worker["headers"], on["id"], type="chat",
+                      requires_verdict=False)
+    assert r.status_code == 201, r.text
+    t_on = assert_ticket(r.json())
+    assert t_on["requires_verdict"] is True
+    assert t_on["type"] == "chat"
+    assert t_on["min_tier"] == 2
+    assert t_on["max_attempts"] == 5
+    r = client.get("/api/v1/tickets/{}".format(t_on["id"]),
+                   headers=worker["headers"])
+    assert r.status_code == 200
+    g = assert_get_ticket(r.json())
+    assert g["requires_verdict"] is True
+
+    # in the false project, another type is still forced to true
+    r = create_ticket(client, worker["headers"], off["id"], type="task",
+                      requires_verdict=False)
+    assert r.status_code == 201, r.text
+    t_task = assert_ticket(r.json())
+    assert t_task["requires_verdict"] is True
+    r = client.get("/api/v1/tickets/{}".format(t_task["id"]),
+                   headers=worker["headers"])
+    assert r.status_code == 200
+    assert assert_get_ticket(r.json())["requires_verdict"] is True
+
+
+def test_ac_25_agent_chat_ticket_closes_on_complete(client, new_user,
+                                                    new_project, new_agent):
+    """D25: in a project whose default is false, an agent-created chat ticket
+    the agent holds closes on completion instead of waiting in in_review."""
+    admin = new_user(role="admin")
+    off = _chat_project(client, admin, "CHTCLOSE", False)
+    worker = new_agent()
+
+    r = create_ticket(client, worker["headers"], off["id"], type="chat",
+                      requires_verdict=True, assignee_agent_id=worker["id"])
+    assert r.status_code == 201, r.text
+    t = assert_ticket(r.json())
+    assert t["requires_verdict"] is False
+
+    r = client.post("/api/v1/tickets/{}/claim".format(t["id"]),
+                    headers=worker["headers"], json={})
+    assert r.status_code == 201, r.text
+    body = r.json()
+    assert_ticket(body["ticket"])
+    run_id = body["run"]["id"]
+
+    r = client.post("/api/v1/runs/{}/complete".format(run_id),
+                    headers=worker["headers"],
+                    json={"result_summary": "conversation recorded"})
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert assert_ticket(body["ticket"])["status"] == "done"
+    assert body["run"]["requires_verdict"] is False
+
+    r = client.get("/api/v1/tickets/{}".format(t["id"]),
+                   headers=worker["headers"])
+    assert r.status_code == 200
+    g = assert_get_ticket(r.json())
+    assert g["status"] == "done"
+    assert g["requires_verdict"] is False
+    assert g["runs"][0]["requires_verdict"] is False
 
 # --- AC-26: PATCH --------------------------------------------------------------
 

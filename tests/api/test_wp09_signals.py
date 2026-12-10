@@ -36,7 +36,7 @@ RUN_KEYS = ["id", "ticket_id", "agent_id", "endpoint_id", "tier", "state",
             "inference_time_s", "throughput_tps", "shadow_cost_per_mtok",
             "rounds", "error", "success_claimed", "result_summary", "artifacts",
             "release_reason", "started_at", "finished_at", "created_by",
-            "created_at", "updated_by", "updated_at", "ticket_ref",
+            "created_at", "updated_by", "updated_at", "confidence", "ticket_ref",
             "agent_name", "check_result", "verdict"]
 
 
@@ -1308,15 +1308,6 @@ def test_ac_49_verdict_validation(client, store, new_user, new_project):
                    {"passed": 1, "score": 50})
     body = expect_error(r, 422, "validation_failed")
     assert "passed" in named_fields(body)
-    # no score (names score)
-    r = run_action(client, V, run_id, "verdict", {"passed": True})
-    body = expect_error(r, 422, "validation_failed")
-    assert "score" in named_fields(body)
-    # score null
-    r = run_action(client, V, run_id, "verdict",
-                   {"passed": True, "score": None})
-    body = expect_error(r, 422, "validation_failed")
-    assert "score" in named_fields(body)
     # score -0.1
     r = run_action(client, V, run_id, "verdict",
                    {"passed": True, "score": -0.1})
@@ -3342,3 +3333,57 @@ def test_s44_b_reopen_after_a_real_done(client, store, new_user,
     ticket = assert_ticket(r.json()["ticket"])
     assert ticket["status"] == "done"
     assert ticket["claimant_run_id"] == r2
+
+
+# --- D26: the run's confidence becomes the verdict score ---------------------
+
+
+def test_d26_complete_stores_confidence(client, store, new_user, new_project):
+    """D26: complete takes an optional confidence 0..100 and stores it."""
+    A = new_user(role="admin")
+    M = new_user(role="member")
+    W = api_agent(client, A)
+    proj = new_project(key="D26A", grants={M["id"]: "member"})
+    t = policy_ticket(client, M, proj)
+    run_id = claim(client, W, t).json()["run"]["id"]
+    for bad in (-0.1, 100.1, "high"):
+        r = complete(client, W, run_id, confidence=bad)
+        body = expect_error(r, 422, "validation_failed")
+        assert "confidence" in named_fields(body)
+    r = complete(client, W, run_id, confidence=72.5)
+    assert r.status_code == 200, r.text
+    assert assert_run(r.json()["run"])["confidence"] == 72.5
+
+
+def test_d26_verdict_without_score_takes_confidence(client, store, new_user,
+                                                    new_project):
+    """D26: a verdict with no score copies the run's confidence; with no
+    confidence either, the score is null. A given score still wins."""
+    A = new_user(role="admin")
+    M = new_user(role="member")
+    W = api_agent(client, A)
+    V = api_agent(client, A, role="verifier")
+    proj = new_project(key="D26B", grants={M["id"]: "member"})
+    # confidence reported, no score given
+    t = policy_ticket(client, M, proj)
+    run_id = claim(client, W, t).json()["run"]["id"]
+    assert complete(client, W, run_id, confidence=64).status_code == 200
+    r = run_action(client, V, run_id, "verdict", {"passed": True})
+    assert r.status_code == 201, r.text
+    assert assert_verdict(r.json()["verdict"])["score"] == 64
+    assert r.json()["ticket"]["status"] == "done"
+    # no confidence, no score: null, and passed still decides
+    t = policy_ticket(client, M, proj)
+    run_id = in_review(client, W, t)
+    r = run_action(client, V, run_id, "verdict",
+                   {"passed": True, "score": None})
+    assert r.status_code == 201, r.text
+    assert assert_verdict(r.json()["verdict"])["score"] is None
+    assert r.json()["ticket"]["status"] == "done"
+    # confidence reported, verifier gives its own score: the score wins
+    t = policy_ticket(client, M, proj)
+    run_id = claim(client, W, t).json()["run"]["id"]
+    assert complete(client, W, run_id, confidence=30).status_code == 200
+    r = verdict(client, V, run_id, passed=False, score=91)
+    assert r.status_code == 201, r.text
+    assert assert_verdict(r.json()["verdict"])["score"] == 91

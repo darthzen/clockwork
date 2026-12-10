@@ -103,14 +103,14 @@ to `None` and are then left out of the service call.
 | `add_comment` | `ticket_id`, `body` | `POST /tickets/{id}/comments` | Add a comment to a ticket. |
 | `claim_next` | `project_id`, `type`, `min_tier_at_least`, all optional | `POST /claims/next` | Claim the most urgent ticket you are allowed to work. Returns the ticket and your run, or nulls when there is nothing to do. |
 | `claim_ticket` | `ticket_id` | `POST /tickets/{id}/claim` | Claim one specific open ticket. |
-| `complete_run` | `run_id`, `result_summary`; optional `artifacts` | `POST /runs/{id}/complete` | Report that your work on the run is finished. Describe what you did and where the result is. An independent check decides whether it passes. |
+| `complete_run` | `run_id`, `result_summary`; optional `artifacts`, `confidence` | `POST /runs/{id}/complete` | Report that your work on the run is finished. Describe what you did and where the result is. Give your confidence from 0 to 100 that the result meets the acceptance criteria, if you have one. An independent check decides whether it passes. |
 | `fail_run` | `run_id`, `error`; optional `result_summary` | `POST /runs/{id}/fail` | Report that you could not do the work, and why. |
 | `release_run` | `run_id`; optional `reason` | `POST /runs/{id}/release` | Give the ticket back without a result, for example when a tool or service is unavailable. |
 | `block_ticket` | `ticket_id`, `reason` | `POST /tickets/{id}/block` | Stop work on your ticket because it needs a person or another ticket first. Say exactly what is needed. |
 | `list_runs` | `ticket_id`, `agent_id`, `state`, `awaiting`, `limit`, `cursor`, all optional | `GET /runs` | List runs. Use awaiting=verdict or awaiting=check to find runs waiting for you. |
 | `get_run` | `run_id` | `GET /runs/{id}` | Get one run with its result summary, artifacts, usage and signals. |
 | `record_check_result` | `run_id`, `exit_code`; optional `output_tail` | `POST /runs/{id}/check-result` | Record the exit code of the machine check you executed for a run. |
-| `record_verdict` | `run_id`, `passed`, `score`; optional `notes` | `POST /runs/{id}/verdict` | Record your independent verdict on a run: whether it meets the ticket's acceptance criteria, and a score from 0 to 100. |
+| `record_verdict` | `run_id`, `passed`; optional `score`, `notes` | `POST /runs/{id}/verdict` | Record your independent verdict on a run: whether it meets the ticket's acceptance criteria. Leave score out to use the run's own confidence; give a score from 0 to 100 only when you have your own. |
 | `get_cost_report` | `group_by`; optional `date_from`, `date_to`, `project_id` | `GET /reports/cost` | Get cost and quality figures grouped by the dimensions in group_by, for example "model". |
 | `list_events` | `after`, `project_id`, `limit`, all optional | `GET /events` | List what changed since event number `after`. |
 

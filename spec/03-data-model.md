@@ -331,7 +331,8 @@ CREATE TABLE runs (
     created_by                 text NOT NULL,
     created_at                 timestamptz NOT NULL,
     updated_by                 text NOT NULL,
-    updated_at                 timestamptz NOT NULL
+    updated_at                 timestamptz NOT NULL,
+    confidence                 double precision CHECK (confidence >= 0 AND confidence <= 100)
 ) WITH (fillfactor = 80);
 CREATE UNIQUE INDEX runs_one_running_per_ticket_idx ON runs (ticket_id) WHERE state = 'running';
 CREATE INDEX runs_running_idx ON runs (id) WHERE state = 'running';
@@ -433,7 +434,7 @@ CREATE TABLE verdicts (
     id         text PRIMARY KEY,
     run_id     text NOT NULL UNIQUE REFERENCES runs(id),
     passed     boolean NOT NULL,
-    score      double precision NOT NULL CHECK (score >= 0 AND score <= 100),
+    score      double precision CHECK (score >= 0 AND score <= 100),
     notes      text NOT NULL DEFAULT '',
     created_by text NOT NULL,
     created_at timestamptz NOT NULL,
@@ -443,7 +444,7 @@ CREATE TABLE verdicts (
 ```
 
 - `check_results.passed` is computed by the store: true exactly when `exit_code = 0`.
-- `verdicts.passed` decides the signal. `score` is extra information for reports and never changes a status.
+- `verdicts.passed` decides the signal. `score` is extra information for reports and never changes a status. A verdict recorded without a score takes the run's `confidence`, and is null when the run has none (D26). `runs.confidence` is added by migration 0002 and so is the last column of the table.
 - `created_by` is the runner or verifier. The request body cannot name a different one (D13).
 
 ### 3.12 ticket_events

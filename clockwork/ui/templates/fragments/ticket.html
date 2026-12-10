@@ -44,6 +44,7 @@
       <div><dt>Latency</dt><dd>{{ run.latency_ms ~ " ms" if run.latency_ms is not none else "—" }}</dd></div>
       <div><dt>Rounds</dt><dd>{{ run.rounds if run.rounds is not none else "—" }}</dd></div>
       <div><dt>Verification</dt><dd>{{ run.verification_state }}</dd></div>
+      <div><dt>Confidence</dt><dd>{{ "%g" | format(run.confidence) if run.confidence is not none else "—" }}</dd></div>
     </dl>
     <p class="run-flags">{% if run.mismatch %}<span class="pill s-bad">mismatch: yes ({{ run.mismatch_reasons | join(", ") }})</span>{% else %}mismatch: no{% endif %}</p>
     {% if run.result_summary %}<p class="run-block"><span class="k">Summary</span>{{ run.result_summary }}</p>{% endif %}

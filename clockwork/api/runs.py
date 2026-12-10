@@ -74,7 +74,8 @@ def complete_run(run_id: str, body: CompleteBody,
                  principal: Principal = Depends(get_principal)) -> dict:
     d = body.model_dump()
     return service.complete_run(runtime.get_store(), principal, run_id,
-                                d["result_summary"], d["artifacts"], d["usage"])
+                                d["result_summary"], d["artifacts"], d["usage"],
+                                d["confidence"])
 
 
 @router.post("/runs/{run_id}/fail")

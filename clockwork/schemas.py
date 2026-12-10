@@ -334,6 +334,7 @@ class CompleteBody(_Base):
     result_summary: str = Field(min_length=1, max_length=20000)
     artifacts: list[ArtifactItem] | None = Field(default=None, max_length=20)
     usage: UsageBody | None = None
+    confidence: float | None = Field(default=None, ge=0, le=100)
 
 
 class FailBody(_Base):
@@ -350,7 +351,8 @@ class CheckResultBody(_Base):
 
 
 class VerdictBody(_Base):
-    """5.6 line 207: passed a strict boolean; score 0 to 100; notes or null."""
+    """5.6 line 207: passed a strict boolean; score 0 to 100 or absent
+    (absent takes the run's confidence, D26); notes or null."""
     passed: StrictBool
-    score: float = Field(ge=0, le=100)
+    score: float | None = Field(default=None, ge=0, le=100)
     notes: str | None = Field(default=None, max_length=4000)

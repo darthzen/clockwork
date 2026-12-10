@@ -36,4 +36,4 @@ def test_ac_04_second_migrate_changes_nothing(store):
         after["rows"] = conn.execute(
             "SELECT version FROM schema_migrations ORDER BY version").fetchall()
     assert before == after
-    assert [r["version"] for r in after["rows"]] == [1]
+    assert [r["version"] for r in after["rows"]] == [1, 2]

@@ -64,6 +64,7 @@ clockwork/
         migrations/
             0001_init.sql
             0002_run_confidence.sql
+            0003_record_only_types.sql
     services/
         __init__.py
         projects.py      projects, permissions
@@ -316,8 +317,8 @@ Test rules:
 ### 13.6 Migrations
 
 Migration files are `clockwork/store/migrations/NNNN_name.sql`, applied in
-numeric order: `0001_init.sql` (section 3) and `0002_run_confidence.sql`
-(D26). Reference code, a
+numeric order: `0001_init.sql` (section 3) `0002_run_confidence.sql`
+(D26) and `0003_record_only_types.sql` (D27). Reference code, a
 method of `PostgresStore`:
 
 ```python

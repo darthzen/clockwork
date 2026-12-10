@@ -1,5 +1,6 @@
 """WP-14: the web UI routes of 7. Job B1: frame, login, activity."""
 import json
+import re
 from datetime import datetime
 from pathlib import Path
 
@@ -1083,9 +1084,13 @@ def project_edit(request: Request, key: str, name: str = Form(""),
                  default_requires_verdict: str = Form(""),
                  default_min_tier: str = Form(""),
                  default_max_attempts: str = Form(""),
+                 record_only_types: str | None = Form(None),
                  next: str = Form("")):
     def fn(store, principal):
         changes = {"description": description}
+        if record_only_types is not None:
+            changes["record_only_types"] = [
+                t for t in re.split(r"[\s,]+", record_only_types.strip()) if t]
         for field, value in (("name", name), ("status", status),
                              ("default_min_tier", default_min_tier),
                              ("default_max_attempts", default_max_attempts)):

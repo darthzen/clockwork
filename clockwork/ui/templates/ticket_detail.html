@@ -1,34 +1,82 @@
 {% extends "base.html" %}
+{% block title %}{{ ticket.ref }} · Clockwork{% endblock %}
 {% block body %}
+<main>
+<div class="ticket-layout">
 <div id="ticket" hx-get="/ui/fragments/tickets/{{ ticket.ref }}" hx-trigger="every 10s" hx-swap="innerHTML">
   {% include "fragments/ticket.html" %}
 </div>
 {% if can_write %}
+{% set next = "/ui/tickets/" ~ ticket.ref %}
 <section id="actions">
-  <h2>Actions</h2>
-  <p><a href="/ui/tickets/{{ ticket.ref }}/edit">Edit</a></p>
-  {% if "block" in actions %}
-  <form method="post" action="/ui/tickets/{{ ticket.ref }}/block"><input type="hidden" name="next" value="/ui/tickets/{{ ticket.ref }}"><input name="reason" value=""><button>Block</button></form>
-  {% endif %}
-  {% if "unblock" in actions %}
-  <form method="post" action="/ui/tickets/{{ ticket.ref }}/unblock"><input type="hidden" name="next" value="/ui/tickets/{{ ticket.ref }}"><button>Unblock</button></form>
-  {% endif %}
-  {% if "cancel" in actions %}
-  <form method="post" action="/ui/tickets/{{ ticket.ref }}/cancel"><input type="hidden" name="next" value="/ui/tickets/{{ ticket.ref }}"><button>Cancel</button></form>
-  {% endif %}
-  {% if "reopen" in actions %}
-  <form method="post" action="/ui/tickets/{{ ticket.ref }}/reopen"><input type="hidden" name="next" value="/ui/tickets/{{ ticket.ref }}"><button>Reopen</button></form>
-  {% endif %}
-  {% if running_run %}
-  <form method="post" action="/ui/runs/{{ running_run.id }}/release"><input type="hidden" name="next" value="/ui/tickets/{{ ticket.ref }}"><input name="reason" value=""><button>Release run</button></form>
-  {% endif %}
   {% if show_verdict %}
-  <form method="post" action="/ui/runs/{{ review_run.id }}/verdict"><input type="hidden" name="next" value="/ui/tickets/{{ ticket.ref }}"><select name="passed"><option value="yes">yes</option><option value="no">no</option></select><input name="score" value=""><textarea name="notes"></textarea><button>Record verdict</button></form>
+  <div class="verdict-panel">
+    <h3>Record verdict</h3>
+    <p>On {{ review_run.agent_name }}'s run <code>{{ review_run.id[:8] }}</code>. Pass marks the ticket done. Fail rejects the run and reopens the ticket for another attempt.</p>
+    <form method="post" action="/ui/runs/{{ review_run.id }}/verdict"><input type="hidden" name="next" value="{{ next }}">
+      <fieldset class="choice"><legend class="field">Result</legend>
+        <div class="opts">
+          <label><input type="radio" name="passed" value="yes" required>Pass</label>
+          <label><input type="radio" name="passed" value="no">Fail</label>
+        </div>
+      </fieldset>
+      <label class="field"><span>Score <span class="hint">required, 0 to 100</span></span><input type="number" name="score" min="0" max="100" step="any" required></label>
+      <label class="field"><span>Notes <span class="hint">optional</span></span><textarea name="notes" rows="4"></textarea></label>
+      <button class="primary">Record verdict</button>
+    </form>
+  </div>
   {% endif %}
   {% if show_check %}
-  <form method="post" action="/ui/runs/{{ review_run.id }}/check-result"><input type="hidden" name="next" value="/ui/tickets/{{ ticket.ref }}"><input name="exit_code" value=""><textarea name="output_tail"></textarea><button>Record check result</button></form>
+  <div class="check-panel">
+    <h3>Record machine check result</h3>
+    <form method="post" action="/ui/runs/{{ review_run.id }}/check-result"><input type="hidden" name="next" value="{{ next }}">
+      <label class="field">Exit code<input type="number" name="exit_code" step="1" required></label>
+      <label class="field"><span>Output tail <span class="hint">optional</span></span><textarea name="output_tail" rows="4"></textarea></label>
+      <button class="primary">Record check result</button>
+    </form>
+  </div>
   {% endif %}
-  <form method="post" action="/ui/tickets/{{ ticket.ref }}/comments"><input type="hidden" name="next" value="/ui/tickets/{{ ticket.ref }}"><textarea name="body"></textarea><button>Add comment</button></form>
+  <h2>Actions</h2>
+  <div class="button-row">
+    <a class="button" href="/ui/tickets/{{ ticket.ref }}/edit">Edit</a>
+    {% if "unblock" in actions %}
+    <form method="post" action="/ui/tickets/{{ ticket.ref }}/unblock"><input type="hidden" name="next" value="{{ next }}"><button>Unblock</button></form>
+    {% endif %}
+    {% if "reopen" in actions %}
+    <form method="post" action="/ui/tickets/{{ ticket.ref }}/reopen"><input type="hidden" name="next" value="{{ next }}"><button>Reopen</button></form>
+    {% endif %}
+    {% if "block" in actions %}
+    <details class="reason-form"><summary class="button">Block…</summary>
+      <form method="post" action="/ui/tickets/{{ ticket.ref }}/block"><input type="hidden" name="next" value="{{ next }}">
+        <label class="field">Reason<input name="reason" value="" required></label>
+        <button>Block ticket</button>
+      </form>
+    </details>
+    {% endif %}
+    {% if running_run %}
+    <details class="reason-form"><summary class="button">Release run…</summary>
+      <form method="post" action="/ui/runs/{{ running_run.id }}/release"><input type="hidden" name="next" value="{{ next }}">
+        <label class="field"><span>Reason <span class="hint">optional</span></span><input name="reason" value=""></label>
+        <button>Release run</button>
+      </form>
+    </details>
+    {% endif %}
+    {% if "cancel" in actions %}
+    <details class="reason-form"><summary class="button">Cancel ticket…</summary>
+      <form method="post" action="/ui/tickets/{{ ticket.ref }}/cancel"><input type="hidden" name="next" value="{{ next }}">
+        <span class="muted">Cancelling stops all work on {{ ticket.ref }}. Reopen undoes it.</span>
+        <button class="danger">Yes, cancel ticket</button>
+      </form>
+    </details>
+    {% endif %}
+  </div>
+  <hr>
+  <form method="post" action="/ui/tickets/{{ ticket.ref }}/comments" class="comment-form"><input type="hidden" name="next" value="{{ next }}">
+    <label class="field">Add a comment<textarea name="body" rows="3" required></textarea></label>
+    <button>Comment</button>
+  </form>
 </section>
 {% endif %}
+</div>
+</main>
 {% endblock %}

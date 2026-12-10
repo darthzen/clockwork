@@ -1,68 +1,88 @@
 {% extends "base.html" %}
+{% block title %}{{ agent.name }} · Agents · Clockwork{% endblock %}
 {% block body %}
-<h1>Agent {{ agent.name }}</h1>
-<dl id="agent">
-  <dt>name</dt><dd>{{ agent.name }}</dd>
-  <dt>role</dt><dd>{{ agent.role }}</dd>
-  <dt>tier</dt><dd>{{ agent.tier }}</dd>
-  <dt>endpoint</dt><dd>{{ agent.endpoint_name }}</dd>
-  <dt>model</dt><dd>{{ agent.model }}</dd>
-  <dt>parameters</dt><dd>{{ agent.parameters_json }}</dd>
-  <dt>tools</dt><dd>{{ agent.tools_text }}</dd>
-  <dt>active</dt><dd>{{ "yes" if agent.is_active else "no" }}</dd>
-  <dt>parameters hash</dt><dd>{{ agent.parameters_hash }}</dd>
-  <dt>created</dt><dd>{{ agent.created_at | minute }}</dd>
-</dl>
-{% if is_admin %}
+<main>
+<div class="crumbs"><a href="/ui/agents">Agents</a></div>
+<div class="page-head"><h1>Agent {{ agent.name }}</h1><span class="pill {{ 's-active' if agent.is_active else 's-inactive' }}">{{ "active" if agent.is_active else "inactive" }}</span></div>
 {% if new_token %}
 <p id="new-token">{{ new_token }} Copy this token now. It cannot be shown again.</p>
 {% endif %}
-<form method="post" action="/ui/agents/{{ agent.name }}/edit" id="edit-agent">
+<div class="detail-grid">
+<div class="panel">
+<h2>Configuration</h2>
+<dl id="agent" class="kv">
+  <div><dt>name</dt><dd>{{ agent.name }}</dd></div>
+  <div><dt>role</dt><dd>{{ agent.role }}</dd></div>
+  <div><dt>tier</dt><dd>{{ agent.tier }}</dd></div>
+  <div><dt>endpoint</dt><dd>{{ agent.endpoint_name }}</dd></div>
+  <div class="wide"><dt>model</dt><dd><code>{{ agent.model }}</code></dd></div>
+  <div class="wide"><dt>parameters</dt><dd><code>{{ agent.parameters_json }}</code></dd></div>
+  <div class="wide"><dt>tools</dt><dd>{{ agent.tools_text or "—" }}</dd></div>
+  <div><dt>active</dt><dd>{{ "yes" if agent.is_active else "no" }}</dd></div>
+  <div><dt>created</dt><dd class="time">{{ agent.created_at | minute }}</dd></div>
+  <div class="wide"><dt>parameters hash</dt><dd><code>{{ agent.parameters_hash }}</code></dd></div>
+</dl>
+</div>
+{% if is_admin %}
+<form method="post" action="/ui/agents/{{ agent.name }}/edit" id="edit-agent" class="panel">
   <input type="hidden" name="next" value="/ui/agents/{{ agent.name }}">
+  <h2>Edit</h2>
+  <div class="form-grid">
+  <label class="field">Endpoint
   <select name="endpoint_id">
     {% for e in endpoints %}
     <option value="{{ e.id }}"{% if e.id == agent.endpoint_id %} selected{% endif %}>{{ e.name }}</option>
     {% endfor %}
-  </select>
-  <input name="model" value="{{ agent.model }}">
-  <textarea name="parameters">{{ agent.parameters_json }}</textarea>
-  <input name="tools" value="{{ agent.tools_text }}">
-  <input name="tier" value="{{ agent.tier }}">
+  </select></label>
+  <label class="field">Tier<input name="tier" value="{{ agent.tier }}" inputmode="numeric"></label>
+  <label class="field wide">Model<input name="model" value="{{ agent.model }}"></label>
+  <label class="field wide"><span>Parameters <span class="hint">JSON</span></span><textarea name="parameters" class="mono" rows="4">{{ agent.parameters_json }}</textarea></label>
+  <label class="field wide"><span>Tools <span class="hint">comma separated</span></span><input name="tools" value="{{ agent.tools_text }}"></label>
+  <label class="field">Active
   <select name="is_active">
     <option value="true"{% if agent.is_active %} selected{% endif %}>true</option>
     <option value="false"{% if not agent.is_active %} selected{% endif %}>false</option>
-  </select>
-  <button>Save</button>
+  </select></label>
+  </div>
+  <div class="form-actions"><button class="primary">Save</button></div>
 </form>
+<div class="panel span-2">
+<h2>Tokens</h2>
+<div class="table-wrap">
 <table id="agent-tokens">
   <tr>
-    <th>name</th>
-    <th>created</th>
-    <th>last used</th>
-    <th>expires</th>
-    <th>revoked</th>
+    <th>Name</th>
+    <th>Created</th>
+    <th>Last used</th>
+    <th>Expires</th>
+    <th>Revoked</th>
+    <th></th>
   </tr>
   {% for t in tokens %}
   <tr>
     <td>{{ t.name }}</td>
-    <td>{{ t.created_at | minute }}</td>
-    <td>{{ t.last_used_at | minute }}</td>
-    <td>{{ t.expires_at | minute }}</td>
-    <td>{{ t.revoked_at | minute }}</td>
+    <td class="time">{{ t.created_at | minute }}</td>
+    <td class="time">{{ t.last_used_at | minute }}</td>
+    <td class="time">{{ t.expires_at | minute }}</td>
+    <td class="time">{{ t.revoked_at | minute }}</td>
     {% if t.revoked_at is none %}
-    <td>
+    <td class="num">
       <form method="post" action="/ui/tokens/{{ t.id }}/revoke">
         <input type="hidden" name="next" value="/ui/agents/{{ agent.name }}">
-        <button>Revoke</button>
+        <button class="small danger">Revoke</button>
       </form>
     </td>
-    {% endif %}
+    {% else %}<td></td>{% endif %}
   </tr>
   {% endfor %}
 </table>
-<form method="post" action="/ui/agents/{{ agent.name }}/tokens" id="create-agent-token">
-  <input name="name" placeholder="name">
-  <button>Create</button>
+</div>
+<form method="post" action="/ui/agents/{{ agent.name }}/tokens" id="create-agent-token" class="form-row" style="margin-top: 16px">
+  <label class="field">New token name<input name="name" placeholder="name"></label>
+  <button>Create token</button>
 </form>
+</div>
 {% endif %}
+</div>
+</main>
 {% endblock %}

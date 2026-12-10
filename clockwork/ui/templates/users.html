@@ -1,52 +1,61 @@
 {% extends "base.html" %}
+{% block title %}Users · Clockwork{% endblock %}
 {% block body %}
-<h1>Users</h1>
+<main>
+<div class="page-head"><h1>Users</h1></div>
+<div class="panel table-wrap">
 <table id="users">
   <tr>
-    <th>email</th>
-    <th>display name</th>
-    <th>role</th>
-    <th>active</th>
-    <th>created</th>
+    <th>Email</th>
+    <th>Display name</th>
+    <th>Status</th>
+    <th>Created</th>
+    <th>Role</th>
+    <th></th>
   </tr>
   {% for u in users %}
   <tr class="user">
     <td>{{ u.email }}</td>
     <td>{{ u.display_name }}</td>
-    <td>{{ u.role }}</td>
-    <td>{{ "yes" if u.is_active else "no" }}</td>
-    <td>{{ u.created_at | minute }}</td>
+    <td><span class="pill {{ 's-active' if u.is_active else 's-inactive' }}">{{ "active" if u.is_active else "inactive" }}</span></td>
+    <td class="time">{{ u.created_at | minute }}</td>
     <td>
-      <form method="post" action="/ui/users/{{ u.id }}/edit">
+      <form method="post" action="/ui/users/{{ u.id }}/edit" class="inline-form">
         <input type="hidden" name="next" value="/ui/users">
-        <select name="role">
+        <select name="role" aria-label="Role for {{ u.email }}">
           {% for r in roles %}
           <option value="{{ r }}"{% if u.role == r %} selected{% endif %}>{{ r }}</option>
           {% endfor %}
         </select>
-        <button>Save role</button>
+        <button class="small">Save role</button>
       </form>
     </td>
-    <td>
+    <td class="num">
       <form method="post" action="/ui/users/{{ u.id }}/edit">
         <input type="hidden" name="next" value="/ui/users">
         <input type="hidden" name="is_active" value="{{ "false" if u.is_active else "true" }}">
-        <button>{{ "Deactivate" if u.is_active else "Activate" }}</button>
+        <button class="small{{ ' danger' if u.is_active else '' }}">{{ "Deactivate" if u.is_active else "Activate" }}</button>
       </form>
     </td>
   </tr>
   {% endfor %}
 </table>
-<form method="post" action="/ui/users" id="create-user">
+</div>
+<form method="post" action="/ui/users" id="create-user" class="panel">
   <input type="hidden" name="next" value="/ui/users">
-  <input name="email" placeholder="email">
-  <input name="display_name" placeholder="display name">
-  <input type="password" name="password" placeholder="password">
+  <h2>Add user</h2>
+  <div class="form-grid">
+  <label class="field">Email<input name="email" type="email" placeholder="email"></label>
+  <label class="field">Display name<input name="display_name" placeholder="display name"></label>
+  <label class="field">Password<input type="password" name="password" placeholder="password" autocomplete="new-password"></label>
+  <label class="field">Role
   <select name="role">
     {% for r in roles %}
     <option value="{{ r }}">{{ r }}</option>
     {% endfor %}
-  </select>
-  <button>Create</button>
+  </select></label>
+  </div>
+  <div class="form-actions"><button class="primary">Create user</button></div>
 </form>
+</main>
 {% endblock %}

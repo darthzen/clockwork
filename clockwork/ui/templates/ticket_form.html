@@ -1,77 +1,99 @@
 {% extends "base.html" %}
+{% block title %}{% if ticket_ref %}Edit {{ ticket_ref }}{% else %}New ticket{% endif %} · Clockwork{% endblock %}
 {% block body %}
-<h1>{% if ticket_ref %}Edit {{ ticket_ref }}{% else %}New ticket{% endif %}</h1>
+<main>
+<div class="crumbs"><a href="/ui/tickets">Tickets</a>{% if ticket_ref %} / <a href="/ui/tickets/{{ ticket_ref }}">{{ ticket_ref }}</a>{% endif %}</div>
+<div class="page-head"><h1>{% if ticket_ref %}Edit {{ ticket_ref }}{% else %}New ticket{% endif %}</h1></div>
 <form method="post" action="{{ action }}">
-  <label>Project
-    <select name="project">
-      <option value="">(none)</option>
-      {% for p in projects %}
-      <option value="{{ p.key }}" {% if p.key == project_key %}selected{% endif %}>{{ p.key }}</option>
-      {% endfor %}
-    </select>
-  </label>
-  <label>Title
-    <input type="text" name="title" value="{{ form.get('title', '') }}">
-  </label>
-  <label>Acceptance criteria
-    <textarea name="acceptance_criteria">{{ form.get('acceptance_criteria', '') }}</textarea>
-  </label>
-  <label>Description
-    <textarea name="description">{{ form.get('description', '') }}</textarea>
-  </label>
-  <label>Type
-    <input type="text" name="type" value="{{ form.get('type', '') }}">
-  </label>
-  <label>Priority
-    <select name="priority">
-      <option value="">(default)</option>
-      {% for priority in priorities %}
-      <option value="{{ priority }}" {% if form.get('priority', '') == priority %}selected{% endif %}>{{ priority }}</option>
-      {% endfor %}
-    </select>
-  </label>
-  <label>Requires verdict
-    <select name="requires_verdict">
-      <option value="">(default)</option>
-      <option value="yes" {% if form.get('requires_verdict', '') == 'yes' %}selected{% endif %}>yes</option>
-      <option value="no" {% if form.get('requires_verdict', '') == 'no' %}selected{% endif %}>no</option>
-    </select>
-  </label>
-  <label>Min tier
-    <input type="text" name="min_tier" value="{{ form.get('min_tier', '') }}">
-  </label>
-  <label>Max attempts
-    <input type="text" name="max_attempts" value="{{ form.get('max_attempts', '') }}">
-  </label>
-  <label>Parent ticket
-    <input type="text" name="parent_id" value="{{ form.get('parent_id', '') }}">
-  </label>
-  <label>Due at
-    <input type="text" name="due_at" value="{{ form.get('due_at', '') }}">
-  </label>
-  <label>Estimate
-    <input type="text" name="estimate" value="{{ form.get('estimate', '') }}">
-  </label>
-  <label>Assignee agent
-    <select name="assignee_agent_id">
-      <option value="">(none)</option>
-      {% for agent in agents %}
-      <option value="{{ agent.id }}" {% if form.get('assignee_agent_id', '') == agent.id %}selected{% endif %}>{{ agent.name }}</option>
-      {% endfor %}
-    </select>
-  </label>
-  <label>Machine check command
-    <input type="text" name="machine_check_command" value="{{ form.get('machine_check_command', '') }}">
-  </label>
-  <label>Labels (comma separated)
-    <input type="text" name="labels" value="{{ form.get('labels', '') }}">
-  </label>
-  <label>Depends on (comma separated)
-    <input type="text" name="depends_on" value="{{ form.get('depends_on', '') }}">
-  </label>
-  <label>Metadata (JSON)
-    <textarea name="metadata">{{ form.get('metadata', '') }}</textarea>
-  </label>
-  <button type="submit">Save</button>
+  <div class="panel">
+    <h2>What</h2>
+    <div class="form-grid">
+      <label class="field">Project
+        <select name="project">
+          <option value="">(none)</option>
+          {% for p in projects %}
+          <option value="{{ p.key }}" {% if p.key == project_key %}selected{% endif %}>{{ p.key }}</option>
+          {% endfor %}
+        </select>
+      </label>
+      <label class="field wide">Title
+        <input type="text" name="title" value="{{ form.get('title', '') }}">
+      </label>
+      <label class="field wide"><span>Description <span class="hint">markdown</span></span>
+        <textarea name="description" rows="12">{{ form.get('description', '') }}</textarea>
+      </label>
+      <label class="field wide"><span>Acceptance criteria <span class="hint">markdown</span></span>
+        <textarea name="acceptance_criteria" rows="5">{{ form.get('acceptance_criteria', '') }}</textarea>
+      </label>
+    </div>
+  </div>
+  <div class="panel">
+    <h2>Routing</h2>
+    <div class="form-grid">
+      <label class="field">Type
+        <input type="text" name="type" value="{{ form.get('type', '') }}" placeholder="task">
+      </label>
+      <label class="field">Priority
+        <select name="priority">
+          <option value="">(default)</option>
+          {% for priority in priorities %}
+          <option value="{{ priority }}" {% if form.get('priority', '') == priority %}selected{% endif %}>{{ priority }}</option>
+          {% endfor %}
+        </select>
+      </label>
+      <label class="field">Assignee agent
+        <select name="assignee_agent_id">
+          <option value="">(none)</option>
+          {% for agent in agents %}
+          <option value="{{ agent.id }}" {% if form.get('assignee_agent_id', '') == agent.id %}selected{% endif %}>{{ agent.name }}</option>
+          {% endfor %}
+        </select>
+      </label>
+      <label class="field">Min tier
+        <input type="text" name="min_tier" value="{{ form.get('min_tier', '') }}" inputmode="numeric">
+      </label>
+      <label class="field">Max attempts
+        <input type="text" name="max_attempts" value="{{ form.get('max_attempts', '') }}" inputmode="numeric">
+      </label>
+      <label class="field">Requires verdict
+        <select name="requires_verdict">
+          <option value="">(default)</option>
+          <option value="yes" {% if form.get('requires_verdict', '') == 'yes' %}selected{% endif %}>yes</option>
+          <option value="no" {% if form.get('requires_verdict', '') == 'no' %}selected{% endif %}>no</option>
+        </select>
+      </label>
+      <label class="field wide">Machine check command
+        <input type="text" name="machine_check_command" value="{{ form.get('machine_check_command', '') }}" placeholder="e.g. pytest -q">
+      </label>
+    </div>
+  </div>
+  <div class="panel">
+    <h2>Planning</h2>
+    <div class="form-grid">
+      <label class="field">Parent ticket
+        <input type="text" name="parent_id" value="{{ form.get('parent_id', '') }}" placeholder="e.g. ILLUS-001">
+      </label>
+      <label class="field"><span>Depends on <span class="hint">comma separated</span></span>
+        <input type="text" name="depends_on" value="{{ form.get('depends_on', '') }}">
+      </label>
+      <label class="field"><span>Labels <span class="hint">comma separated</span></span>
+        <input type="text" name="labels" value="{{ form.get('labels', '') }}">
+      </label>
+      <label class="field">Due at
+        <input type="text" name="due_at" value="{{ form.get('due_at', '') }}" placeholder="YYYY-MM-DD">
+      </label>
+      <label class="field">Estimate
+        <input type="text" name="estimate" value="{{ form.get('estimate', '') }}" inputmode="decimal">
+      </label>
+      <label class="field wide"><span>Metadata <span class="hint">JSON</span></span>
+        <textarea name="metadata" class="mono" rows="4">{{ form.get('metadata', '') }}</textarea>
+      </label>
+    </div>
+    <div class="form-actions">
+      <button type="submit" class="primary">Save</button>
+      <a href="{% if ticket_ref %}/ui/tickets/{{ ticket_ref }}{% else %}/ui/tickets{% endif %}">Discard</a>
+    </div>
+  </div>
 </form>
+</main>
 {% endblock %}

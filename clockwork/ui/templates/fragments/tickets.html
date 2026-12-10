@@ -1,22 +1,25 @@
 {% if layout == "board" %}
 <div id="board">
   {% for status, tickets in columns %}
-  <section class="board-column" data-status="{{ status }}"><h3>{{ status }}</h3>
+  <section class="board-column" data-status="{{ status }}"><h3>{{ status | words }} · {{ tickets | length }}</h3>
     {% for t in tickets %}
-    <div class="card"><a href="/ui/tickets/{{ t.ref }}">{{ t.ref }}</a> {{ t.title }} {{ t.priority }} {{ t.assignee }}</div>
+    <div class="card"><a href="/ui/tickets/{{ t.ref }}">{{ t.ref }}</a><span class="card-title">{{ t.title }}</span><span class="card-meta"><span class="p-{{ t.priority }}">{{ t.priority }}</span>{% if t.assignee %}<span>{{ t.assignee }}</span>{% endif %}</span></div>
     {% endfor %}
   </section>
   {% endfor %}
   {% if more %}<p id="board-more">Showing 200 tickets; more exist.</p>{% endif %}
 </div>
 {% else %}
+<div class="panel table-wrap">
 <table id="ticket-table">
-  <thead><tr><th>Ref</th><th>Title</th><th>Type</th><th>Status</th><th>Priority</th><th>Tier</th><th>Attempts</th><th>Assignee</th><th>Labels</th><th>Updated</th></tr></thead>
+  <thead><tr><th>Ref</th><th>Title</th><th>Status</th><th>Type</th><th>Priority</th><th>Tier</th><th>Attempts</th><th>Assignee</th><th>Labels</th><th>Updated</th></tr></thead>
   <tbody>
   {% for t in tickets %}
-  <tr class="ticket"><td><a href="/ui/tickets/{{ t.ref }}">{{ t.ref }}</a></td><td>{{ t.title }}</td><td>{{ t.type }}</td><td>{{ t.status }}</td><td>{{ t.priority }}</td><td>{{ t.min_tier }}</td><td>{{ t.attempt_count }} of {{ t.max_attempts }}</td><td>{{ t.assignee }}</td><td>{{ t.labels | join(", ") }}</td><td>{{ t.updated_at | minute }}</td></tr>
+  <tr class="ticket"><td><a href="/ui/tickets/{{ t.ref }}">{{ t.ref }}</a></td><td>{{ t.title }}</td><td><span class="pill s-{{ t.status }}">{{ t.status | words }}</span></td><td>{{ t.type }}</td><td class="p-{{ t.priority }}">{{ t.priority }}</td><td>{{ t.min_tier }}</td><td class="mono-cell">{{ t.attempt_count }} of {{ t.max_attempts }}</td><td>{{ t.assignee }}</td><td>{% for l in t.labels %}<span class="pill label">{{ l }}</span> {% endfor %}</td><td class="time">{{ t.updated_at | minute }}</td></tr>
   {% endfor %}
   </tbody>
 </table>
-{% if next_url %}<a id="next-page" href="{{ next_url }}">next page</a>{% endif %}
+{% if not tickets %}<p class="empty">No tickets match these filters.</p>{% endif %}
+</div>
+{% if next_url %}<div class="pager"><a id="next-page" href="{{ next_url }}">Next page →</a></div>{% endif %}
 {% endif %}

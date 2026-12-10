@@ -1,93 +1,110 @@
 <section id="header">
-  <h1>{{ ticket.ref }} — {{ ticket.title }}</h1>
-  <p>
-    status: {{ ticket.status }}; type: {{ ticket.type }}; priority: {{ ticket.priority }};
-    tier: {{ ticket.min_tier }}; attempts: {{ ticket.attempt_count }} of {{ ticket.max_attempts }};
-    timeouts: {{ ticket.timeout_count }};
-    assignee: {{ assignee }};
-    labels: {{ ticket.labels | join(", ") }};
-  </p>
-  <p>
-    parent:
-    {% if parent %}<a href="/ui/tickets/{{ parent[0] }}">{{ parent[0] }}</a> ({{ parent[1] }})
-    {% else %}none{% endif %}
-    ;
-    depends:
-    {% for ref, status in depends %}<a href="/ui/tickets/{{ ref }}">{{ ref }}</a> ({{ status }}) {% endfor %}
-    ;
-    due: {{ ticket.due_at | minute }}
-  </p>
+  <div class="crumbs"><a href="/ui/tickets">Tickets</a> / <a href="/ui/tickets?project={{ ticket.project_key }}">{{ ticket.project_key }}</a></div>
+  <div class="title-row">
+    <span class="ref">{{ ticket.ref }}</span>
+    <h1>{{ ticket.title }}</h1>
+    <span class="pill s-{{ ticket.status }}">{{ ticket.status | words }}</span>
+  </div>
+  <div class="meta">
+    <span>type <b>{{ ticket.type }}</b></span>
+    <span>priority <b class="p-{{ ticket.priority }}">{{ ticket.priority }}</b></span>
+    <span>tier <b>{{ ticket.min_tier }}</b></span>
+    <span>attempts <b>{{ ticket.attempt_count }} of {{ ticket.max_attempts }}</b></span>
+    {% if ticket.timeout_count %}<span>timeouts <b>{{ ticket.timeout_count }}</b></span>{% endif %}
+    {% if parent %}<span>parent <a href="/ui/tickets/{{ parent[0] }}">{{ parent[0] }}</a> <span class="pill s-{{ parent[1] }}">{{ parent[1] }}</span></span>{% endif %}
+    {% if depends %}<span>depends on {% for ref, status in depends %}<a href="/ui/tickets/{{ ref }}">{{ ref }}</a> <span class="pill s-{{ status }}">{{ status }}</span> {% endfor %}</span>{% endif %}
+    {% for l in ticket.labels %}<span class="pill label">{{ l }}</span>{% endfor %}
+  </div>
 </section>
+<div class="tk-main">
 <section id="description">
   <h2>Description</h2>
-  <pre>{{ ticket.description }}</pre>
+  {% if ticket.description %}<div class="prose">{{ ticket.description | markdown }}</div>{% else %}<p class="muted">No description.</p>{% endif %}
   <h2>Acceptance criteria</h2>
-  <pre>{{ ticket.acceptance_criteria }}</pre>
-</section>
-<section id="check">
-  <h2>Machine check</h2>
-  <p>command: {{ ticket.machine_check_command or "none" }}</p>
-  <p>verdict required: {{ "yes" if ticket.requires_verdict else "no" }}</p>
+  {% if ticket.acceptance_criteria %}<div class="prose">{{ ticket.acceptance_criteria | markdown }}</div>{% else %}<p class="muted">None.</p>{% endif %}
 </section>
 <section id="runs">
-  <h2>Runs</h2>
+  <h2>Runs <span class="count">{{ runs | length }}</span></h2>
+  {% if not runs %}<p class="muted">No runs yet.</p>{% endif %}
   {% for run in runs %}
-  <article class="run" id="run-{{ run.id }}">
-    <h3>{{ run.agent_name }} — {{ run.state }}</h3>
-    <p>
-      result: {{ run.result or "—" }};
-      model: {{ run.model_used or run.model_requested or "—" }};
-      parameters: <code>{{ run.parameters_text }}</code>;
-      tokens: input {{ run.tokens_input }}, output {{ run.tokens_output }}, cache read {{ run.tokens_cache_read }};
-      cost: {{ run.cost_usd | usd }} ({{ run.source }});
-      mismatch: {% if run.mismatch %}yes ({{ run.mismatch_reasons | join(", ") }}) {% else %}no{% endif %};
-      verification: {{ run.verification_state }};
-      latency: {{ run.latency_ms or "—" }} ms;
-      rounds: {{ run.rounds or "—" }};
-    </p>
-    {% if run.result_summary %}<p>summary: {{ run.result_summary }}</p>{% endif %}
+  <article class="run" id="run-{{ run.id }}"{% if run.id == ticket.claimant_run_id %} data-current{% endif %}>
+    <div class="run-head">
+      <h3>{{ run.agent_name }}</h3>
+      <span class="pill s-{{ run.state }}">{{ run.state | words }}</span>
+      {% if run.result %}<span class="pill s-{{ run.result }}">{{ run.result }}</span>{% endif %}
+      {% if ticket.status == "in_review" and run.id == ticket.claimant_run_id and run.requires_verdict and not run.verdict %}<span class="pill s-waiting">awaiting verdict</span>{% endif %}
+      <span class="time">{{ run.id[:8] }} · {{ run.started_at | minute }}</span>
+    </div>
+    <dl class="stats">
+      <div class="wide"><dt>Model</dt><dd>{{ run.model_used or run.model_requested or "—" }}</dd></div>
+      <div><dt>Cost</dt><dd>{{ run.cost_usd | usd }} ({{ run.source }})</dd></div>
+      <div><dt>Tokens in</dt><dd>{{ run.tokens_input }}</dd></div>
+      <div><dt>Tokens out</dt><dd>{{ run.tokens_output }}</dd></div>
+      <div><dt>Cache read</dt><dd>{{ run.tokens_cache_read }}</dd></div>
+      <div><dt>Latency</dt><dd>{{ run.latency_ms ~ " ms" if run.latency_ms is not none else "—" }}</dd></div>
+      <div><dt>Rounds</dt><dd>{{ run.rounds if run.rounds is not none else "—" }}</dd></div>
+      <div><dt>Verification</dt><dd>{{ run.verification_state }}</dd></div>
+    </dl>
+    <p class="run-flags">{% if run.mismatch %}<span class="pill s-bad">mismatch: yes ({{ run.mismatch_reasons | join(", ") }})</span>{% else %}mismatch: no{% endif %}</p>
+    {% if run.result_summary %}<p class="run-block"><span class="k">Summary</span>{{ run.result_summary }}</p>{% endif %}
     {% if run.links %}
-    <p>artifacts:
+    <p class="run-block"><span class="k">Artifacts</span>
       {% for a in run.links %}
-      {% if a.is_link %}<a href="{{ a.url }}">{{ a.label }}</a>{% else %}{{ a.label }} ({{ a.url }}){% endif %} {% endfor %}
+      {% if a.is_link %}<a href="{{ a.url }}">{{ a.label }}</a>{% else %}{{ a.label }} (<code>{{ a.url }}</code>){% endif %}{% if not loop.last %} · {% endif %}
+      {% endfor %}
     </p>
     {% endif %}
-    {% if run.error %}<p>error: {{ run.error }}</p>{% endif %}
+    {% if run.error %}<p class="run-error">{{ run.error }}</p>{% endif %}
     {% if run.check_result %}
-    <p>
-      check: exit code {{ run.check_result.exit_code }};
-      passed: {{ "yes" if run.check_result.passed else "no" }}
-    </p>
-    <pre>{{ run.check_result.output_tail }}</pre>
+    <div class="result-box {{ 'pass' if run.check_result.passed else 'fail' }}">
+      <p><b>Machine check</b> · exit code {{ run.check_result.exit_code }} · passed: {{ "yes" if run.check_result.passed else "no" }}</p>
+      {% if run.check_result.output_tail %}<pre>{{ run.check_result.output_tail }}</pre>{% endif %}
+    </div>
     {% endif %}
     {% if run.verdict %}
-    <p>
-      verdict: passed: {{ "yes" if run.verdict.passed else "no" }};
-      score: {{ "%.0f" | format(run.verdict.score) if run.verdict.score == run.verdict.score | int else run.verdict.score }};
-      verifier: {{ run.verdict.created_by }}
-    </p>
-    {% if run.verdict.notes %}<p>notes: {{ run.verdict.notes }}</p>{% endif %}
+    <div class="result-box {{ 'pass' if run.verdict.passed else 'fail' }}">
+      <p><b>Verdict: {{ "passed" if run.verdict.passed else "failed" }}</b>{% if run.verdict.score is not none %} · score: {{ "%.0f" | format(run.verdict.score) if run.verdict.score == run.verdict.score | int else run.verdict.score }}{% endif %} · by {{ run.verdict.created_by }}</p>
+      {% if run.verdict.notes %}<p>{{ run.verdict.notes }}</p>{% endif %}
+    </div>
     {% endif %}
+    <details><summary>Parameters</summary><code>{{ run.parameters_text }}</code></details>
   </article>
   {% endfor %}
 </section>
 <section id="comments">
-  <h2>Comments</h2>
+  <h2>Comments <span class="count">{{ comments | length }}</span></h2>
+  {% if not comments %}<p class="muted">No comments yet.</p>{% endif %}
   {% for c in comments %}
   <div class="comment">
-    <p>{{ c.created_by }} — {{ c.created_at | minute }}</p>
-    <p>{{ c.body }}</p>
+    <p class="who">{{ c.created_by }} · <span class="time">{{ c.created_at | minute }}</span></p>
+    <p class="body">{{ c.body }}</p>
   </div>
   {% endfor %}
+</section>
+</div>
+<div class="tk-side">
+<section id="check">
+  <h2>Details</h2>
+  <dl class="kv">
+    <div><dt>Assignee</dt><dd>{{ assignee or "—" }}</dd></div>
+    <div><dt>Timeouts</dt><dd>{{ ticket.timeout_count }}</dd></div>
+    <div><dt>Due</dt><dd>{{ ticket.due_at | minute or "—" }}</dd></div>
+    <div><dt>Estimate</dt><dd>{{ ticket.estimate if ticket.estimate is not none else "—" }}</dd></div>
+    <div><dt>Created</dt><dd class="time">{{ ticket.created_at | minute }}</dd></div>
+    <div><dt>Updated</dt><dd class="time">{{ ticket.updated_at | minute }}</dd></div>
+    <div class="wide"><dt>Machine check</dt><dd>{% if ticket.machine_check_command %}<code>{{ ticket.machine_check_command }}</code>{% else %}none{% endif %}</dd></div>
+    <div class="wide"><dt>Verdict</dt><dd>verdict required: {{ "yes" if ticket.requires_verdict else "no" }}</dd></div>
+  </dl>
 </section>
 <section id="history">
   <h2>History</h2>
   <table>
-    <thead><tr><th>Time</th><th>Kind</th><th>Actor</th><th>Summary</th></tr></thead>
+    <thead><tr><th>When</th><th>Event</th></tr></thead>
     <tbody>
     {% for e in events %}
-    <tr class="event"><td>{{ e.time | minute }}</td><td>{{ e.kind }}</td><td>{{ e.actor }}</td><td>{{ e.summary }}</td></tr>
+    <tr class="event"><td class="time">{{ e.time | minute }}</td><td><b>{{ e.kind }}</b> · {{ e.actor }}{% if e.summary %}<span class="summary">{{ e.summary }}</span>{% endif %}</td></tr>
     {% endfor %}
     </tbody>
   </table>
 </section>
+</div>

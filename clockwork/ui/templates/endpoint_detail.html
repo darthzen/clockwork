@@ -1,62 +1,85 @@
 {% extends "base.html" %}
+{% block title %}{{ e.name }} · Endpoints · Clockwork{% endblock %}
 {% block body %}
-<h1>Endpoint {{ e.name }}</h1>
-<dl id="endpoint">
-  <dt>name</dt><dd>{{ e.name }}</dd>
-  <dt>kind</dt><dd>{{ e.kind }}</dd>
-  <dt>base url</dt><dd>{{ e.base_url }}</dd>
-  <dt>provider api</dt><dd>{{ e.provider_api }}</dd>
-  <dt>gpu rate</dt><dd>{{ e.per_gpu_hour_usd | usd }}</dd>
-  <dt>gpu count</dt><dd>{{ e.gpu_count if e.gpu_count is not none else "" }}</dd>
-  <dt>active</dt><dd>{{ "yes" if e.is_active else "no" }}</dd>
+<main>
+<div class="crumbs"><a href="/ui/endpoints">Endpoints</a></div>
+<div class="page-head"><h1>Endpoint {{ e.name }}</h1><span class="pill {{ 's-active' if e.is_active else 's-inactive' }}">{{ "active" if e.is_active else "inactive" }}</span></div>
+<div class="detail-grid">
+<div class="panel">
+<h2>Configuration</h2>
+<dl id="endpoint" class="kv">
+  <div><dt>name</dt><dd>{{ e.name }}</dd></div>
+  <div><dt>kind</dt><dd>{{ e.kind }}</dd></div>
+  <div class="wide"><dt>base url</dt><dd><code>{{ e.base_url }}</code></dd></div>
+  <div><dt>provider api</dt><dd>{{ e.provider_api }}</dd></div>
+  <div><dt>active</dt><dd>{{ "yes" if e.is_active else "no" }}</dd></div>
+  <div><dt>gpu rate</dt><dd>{{ e.per_gpu_hour_usd | usd }}</dd></div>
+  <div><dt>gpu count</dt><dd>{{ e.gpu_count if e.gpu_count is not none else "" }}</dd></div>
 </dl>
+</div>
+{% if is_admin %}
+<form method="post" action="/ui/endpoints/{{ e.name }}/edit" id="edit-endpoint" class="panel">
+  <input type="hidden" name="next" value="/ui/endpoints/{{ e.name }}">
+  <h2>Edit</h2>
+  <div class="form-grid">
+  <label class="field wide">Base URL<input name="base_url" value="{{ e.base_url }}"></label>
+  <label class="field">Provider API
+  <select name="provider_api">
+    <option value="none"{% if e.provider_api == "none" %} selected{% endif %}>none</option>
+    <option value="openrouter"{% if e.provider_api == "openrouter" %} selected{% endif %}>openrouter</option>
+  </select></label>
+  <label class="field">Active
+  <select name="is_active">
+    <option value="true"{% if e.is_active %} selected{% endif %}>true</option>
+    <option value="false"{% if not e.is_active %} selected{% endif %}>false</option>
+  </select></label>
+  <label class="field"><span>GPU rate <span class="hint">USD per hour</span></span><input name="per_gpu_hour_usd" value="{{ e.per_gpu_hour_usd if e.per_gpu_hour_usd is not none else "" }}" inputmode="decimal"></label>
+  <label class="field">GPU count<input name="gpu_count" value="{{ e.gpu_count if e.gpu_count is not none else "" }}" inputmode="numeric"></label>
+  </div>
+  <div class="form-actions"><button class="primary">Save</button></div>
+</form>
+{% endif %}
+<div class="panel span-2">
+<h2>Prices <span class="sub muted">USD per million tokens</span></h2>
+<div class="table-wrap">
 <table id="prices">
   <tr>
-    <th>model</th>
-    <th>input per mtok</th>
-    <th>output per mtok</th>
-    <th>cache read per mtok</th>
+    <th>Model</th>
+    <th class="num">Input</th>
+    <th class="num">Output</th>
+    <th class="num">Cache read</th>
+    {% if is_admin %}<th></th>{% endif %}
   </tr>
   {% for p in prices %}
   <tr class="price">
-    <td>{{ p.model }}</td>
-    <td>{{ p.input_per_mtok }}</td>
-    <td>{{ p.output_per_mtok }}</td>
-    <td>{{ p.cache_read_per_mtok }}</td>
+    <td class="mono-cell">{{ p.model }}</td>
+    <td class="num">{{ p.input_per_mtok }}</td>
+    <td class="num">{{ p.output_per_mtok }}</td>
+    <td class="num">{{ p.cache_read_per_mtok }}</td>
     {% if is_admin %}
-    <td>
+    <td class="num">
       <form method="post" action="/ui/endpoints/{{ e.name }}/prices/{{ p.id }}/delete">
         <input type="hidden" name="next" value="/ui/endpoints/{{ e.name }}">
-        <button>Delete</button>
+        <button class="small danger">Delete</button>
       </form>
     </td>
     {% endif %}
   </tr>
   {% endfor %}
 </table>
+{% if not prices %}<p class="empty">No prices.</p>{% endif %}
+</div>
 {% if is_admin %}
-<form method="post" action="/ui/endpoints/{{ e.name }}/edit" id="edit-endpoint">
+<form method="post" action="/ui/endpoints/{{ e.name }}/prices" id="add-price" class="form-row" style="margin-top: 16px">
   <input type="hidden" name="next" value="/ui/endpoints/{{ e.name }}">
-  <input name="base_url" value="{{ e.base_url }}">
-  <select name="provider_api">
-    <option value="none"{% if e.provider_api == "none" %} selected{% endif %}>none</option>
-    <option value="openrouter"{% if e.provider_api == "openrouter" %} selected{% endif %}>openrouter</option>
-  </select>
-  <input name="per_gpu_hour_usd" value="{{ e.per_gpu_hour_usd if e.per_gpu_hour_usd is not none else "" }}">
-  <input name="gpu_count" value="{{ e.gpu_count if e.gpu_count is not none else "" }}">
-  <select name="is_active">
-    <option value="true"{% if e.is_active %} selected{% endif %}>true</option>
-    <option value="false"{% if not e.is_active %} selected{% endif %}>false</option>
-  </select>
-  <button>Save</button>
-</form>
-<form method="post" action="/ui/endpoints/{{ e.name }}/prices" id="add-price">
-  <input type="hidden" name="next" value="/ui/endpoints/{{ e.name }}">
-  <input name="model" placeholder="model">
-  <input name="input_per_mtok" placeholder="input per mtok">
-  <input name="output_per_mtok" placeholder="output per mtok">
-  <input name="cache_read_per_mtok" placeholder="cache read per mtok">
-  <button>Add</button>
+  <label class="field">Model<input name="model" placeholder="vendor/model"></label>
+  <label class="field">Input<input name="input_per_mtok" inputmode="decimal"></label>
+  <label class="field">Output<input name="output_per_mtok" inputmode="decimal"></label>
+  <label class="field">Cache read<input name="cache_read_per_mtok" inputmode="decimal"></label>
+  <button>Add price</button>
 </form>
 {% endif %}
+</div>
+</div>
+</main>
 {% endblock %}

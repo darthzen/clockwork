@@ -1,6 +1,10 @@
 {% extends "base.html" %}
+{% block title %}Activity · Clockwork{% endblock %}
 {% block body %}
+<main>
+<div class="page-head"><h1>Activity</h1><span class="sub">Refreshes every 10 seconds</span></div>
 <div id="activity" hx-get="/ui/fragments/activity" hx-trigger="every 10s" hx-swap="innerHTML">
   {% include "fragments/activity.html" %}
 </div>
+</main>
 {% endblock %}

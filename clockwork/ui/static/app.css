@@ -271,6 +271,8 @@ td form { margin: 0; }
 #activity { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 20px; }
 #activity > section { grid-column: 1 / -1; padding: 16px 12px 8px; }
 #review { order: 1; border-top: 3px solid var(--amber-text); }
+#review .table-wrap, #events .table-wrap { max-height: 440px; overflow-y: auto; }
+#review thead th, #events thead th { position: sticky; top: 0; background: var(--panel); z-index: 1; }
 #running { order: 2; grid-column: span 3 !important; }
 #attention { order: 3; grid-column: span 2 !important; }
 #events { order: 4; }

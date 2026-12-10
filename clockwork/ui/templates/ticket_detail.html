@@ -20,7 +20,7 @@
           <label><input type="radio" name="passed" value="no">Fail</label>
         </div>
       </fieldset>
-      <label class="field"><span>Score <span class="hint">required, 0 to 100</span></span><input type="number" name="score" min="0" max="100" step="any" required></label>
+      <p class="field">Score <span class="hint">{% if review_run.confidence is not none %}{{ "%g" | format(review_run.confidence) }}, the run's own confidence{% else %}none: the run reported no confidence{% endif %}</span></p>
       <label class="field"><span>Notes <span class="hint">optional</span></span><textarea name="notes" rows="4"></textarea></label>
       <button class="primary">Record verdict</button>
     </form>

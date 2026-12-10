@@ -137,9 +137,10 @@ def claim_ticket(ticket_id: str, ctx: Context) -> dict:
 
 @mcp.tool()
 def complete_run(run_id: str, result_summary: str, ctx: Context,
-                 artifacts: list[dict] | None = None) -> dict:
-    """Report that your work on the run is finished. Describe what you did and where the result is. An independent check decides whether it passes."""
-    return call(ctx, _checked, run_service.complete_run, CompleteBody, {"result_summary": result_summary, "artifacts": artifacts}, run_id)
+                 artifacts: list[dict] | None = None,
+                 confidence: float | None = None) -> dict:
+    """Report that your work on the run is finished. Describe what you did and where the result is. Give your confidence from 0 to 100 that the result meets the acceptance criteria, if you have one. An independent check decides whether it passes."""
+    return call(ctx, _checked, run_service.complete_run, CompleteBody, {"result_summary": result_summary, "artifacts": artifacts, "confidence": confidence}, run_id)
 
 
 @mcp.tool()
@@ -184,9 +185,10 @@ def record_check_result(run_id: str, exit_code: StrictInt, ctx: Context,
 
 
 @mcp.tool()
-def record_verdict(run_id: str, passed: StrictBool, score: float, ctx: Context,
+def record_verdict(run_id: str, passed: StrictBool, ctx: Context,
+                   score: float | None = None,
                    notes: str | None = None) -> dict:
-    """Record your independent verdict on a run: whether it meets the ticket's acceptance criteria, and a score from 0 to 100."""
+    """Record your independent verdict on a run: whether it meets the ticket's acceptance criteria. Leave score out to use the run's own confidence; give a score from 0 to 100 only when you have your own."""
     return call(ctx, _checked, signal_service.record_verdict, VerdictBody, {"passed": passed, "score": score, "notes": notes}, run_id)
 
 

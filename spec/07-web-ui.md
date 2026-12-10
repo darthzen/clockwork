@@ -79,7 +79,7 @@ chosen with `?layout=`:
 1. header: ref, title, status, type, priority, tier, attempts, timeouts, assignee, labels, parent, dependencies with their statuses, due date;
 2. description and acceptance criteria;
 3. machine check command and whether a verdict is required;
-4. runs, oldest first, one panel each: agent, state, result, model used, parameters, tokens (input, output, cache read), cost with its source (verified, reported or computed), mismatch flag and reasons, verification state, latency, rounds, result summary, artifacts as links, error, check result (exit code, passed, output tail), verdict (passed, score, notes, verifier);
+4. runs, oldest first, one panel each: agent, state, result, model used, parameters, tokens (input, output, cache read), cost with its source (verified, reported or computed), mismatch flag and reasons, verification state, latency, rounds, confidence, result summary, artifacts as links, error, check result (exit code, passed, output tail), verdict (passed, score, notes, verifier);
 5. comments, oldest first, with an "add comment" form;
 6. event history, newest first.
 
@@ -94,7 +94,7 @@ the action, and only to member+:
 | Cancel | none | cancel |
 | Reopen | none | reopen |
 | Release run | reason | release, on the running run |
-| Record verdict | passed (yes or no), score, notes | verdict, on the claimant run while `in_review` |
+| Record verdict | passed (yes or no), notes; the score shown is the run's confidence and is not typed (D26) | verdict, on the claimant run while `in_review` |
 | Record check result | exit code, output tail | check result, on the claimant run while `in_review` and a check is defined |
 | Add comment | body | comment |
 

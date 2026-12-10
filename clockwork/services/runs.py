@@ -277,7 +277,8 @@ def report_usage(store, principal, run_id: str, usage: dict) -> dict:
 
 
 def complete_run(store, principal, run_id: str, result_summary: str,
-                 artifacts: list | None, usage: dict | None) -> dict:
+                 artifacts: list | None, usage: dict | None,
+                 confidence: float | None = None) -> dict:
     """POST /runs/{id}/complete (5.5 line 157, 4.2, 4.3, 4.4). Only the run's
     agent; a running run; the done rule lives in signals."""
     from clockwork.services import signals as signal_service
@@ -294,6 +295,8 @@ def complete_run(store, principal, run_id: str, result_summary: str,
                   "success_claimed": True, "result_summary": result_summary}
         if artifacts is not None:
             values["artifacts"] = artifacts
+        if confidence is not None:
+            values["confidence"] = confidence
         run = tx.update("runs", {"id": run["id"]}, values)
         ticket = tx.update("tickets", {"id": ticket["id"]},
                            {"status": "in_review"})

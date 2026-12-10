@@ -47,7 +47,7 @@ RUN_KEYS = ["id", "ticket_id", "agent_id", "endpoint_id", "tier", "state",
             "inference_time_s", "throughput_tps", "shadow_cost_per_mtok",
             "rounds", "error", "success_claimed", "result_summary", "artifacts",
             "release_reason", "started_at", "finished_at", "created_by",
-            "created_at", "updated_by", "updated_at", "ticket_ref",
+            "created_at", "updated_by", "updated_at", "confidence", "ticket_ref",
             "agent_name", "check_result", "verdict"]
 
 

@@ -96,14 +96,17 @@ def record_check_result(store, principal, run_id: str, exit_code: int,
                 "run": tickets.run_objects(tx, [run])[0]}
 
 
-def record_verdict(store, principal, run_id: str, passed: bool, score: float,
-                   notes: str | None) -> dict:
+def record_verdict(store, principal, run_id: str, passed: bool,
+                   score: float | None, notes: str | None) -> dict:
     """POST /runs/{id}/verdict (5.6, 4.4). A verifier or a member of the
-    project; the done rule lives in evaluate_signals."""
+    project; the done rule lives in evaluate_signals. An absent score takes
+    the run's confidence, which may itself be null (D26)."""
     with store.transaction(principal.ref) as tx:
         ticket, run = _load_signal(tx, principal, run_id, "verifier")
         if tx.get("verdicts", {"run_id": run["id"]}) is not None:
             raise ApiError("verdict_exists", "The run already has a verdict.")
+        if score is None:
+            score = run.get("confidence")
         row = tx.insert("verdicts", {
             "id": ids.new_id(), "run_id": run["id"], "passed": passed,
             "score": score, "notes": notes if notes is not None else ""})

@@ -187,7 +187,8 @@ work and reports group on it (D10).
 | `tools` | an array of at most 100 strings |
 | `artifacts` | an array of at most 20 objects, each `{"label": string, "url": string}`, both 1 to 2000 characters |
 | check `output_tail` | the server keeps the last 4096 characters and discards the rest |
-| verdict `score` | number from 0 to 100 inclusive |
+| verdict `score` | number from 0 to 100 inclusive, or null (D26) |
+| run `confidence` | number from 0 to 100 inclusive, or null (D26) |
 | `tier`, `min_tier` | integer from 1 to 4 |
 | `max_attempts` | integer from 1 to 20 |
 | token counts | integer, 0 or greater |

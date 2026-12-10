@@ -17,7 +17,7 @@ one agent with role `worker`. Its loop:
 
 | situation | call | counted as a failed attempt |
 |---|---|---|
-| the model says the work is done | `POST /runs/{id}/complete` with `result_summary`, `artifacts`, final `usage` | decided by the signals (4.4) |
+| the model says the work is done | `POST /runs/{id}/complete` with `result_summary`, `artifacts`, final `usage`, and its `confidence` 0 to 100 when it has one (D26) | decided by the signals (4.4) |
 | the model could not do the work | `POST /runs/{id}/fail` with `error`, final `usage` | yes |
 | the harness cannot continue for a reason that says nothing about the model: provider outage, rate limit, shutdown | `POST /runs/{id}/release` with `reason`, final `usage` | no |
 | the ticket needs a person or another ticket first | `POST /tickets/{id}/block` with `reason`, final `usage` | no |
@@ -48,7 +48,7 @@ Its loop:
 
 1. Find work: `GET /runs?awaiting=verdict`. On an empty page wait 10 seconds or longer.
 2. For each run, read `GET /runs/{id}`: the `acceptance_criteria` copy on the run, the `result_summary` and the `artifacts`.
-3. Judge the work against the acceptance criteria and record `POST /runs/{id}/verdict` with `passed`, a `score` from 0 to 100, and `notes` that say what was wrong when it failed. The notes are what the next attempt reads.
+3. Judge the work against the acceptance criteria and record `POST /runs/{id}/verdict` with `passed`, a `score` from 0 to 100 only when the verifier has its own, and `notes` that say what was wrong when it failed. The notes are what the next attempt reads.
 4. Treat 409 `verdict_exists` and 409 `not_in_review` as "someone else handled it" and move on.
 
 A verifier that returns a probability, such as Jev, maps it to `score` as the

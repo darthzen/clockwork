@@ -680,10 +680,10 @@ def run_verdict(request: Request, run_id: str, passed: str = Form(""),
     def fn(store, principal):
         if passed not in ("yes", "no"):
             raise ValueError
-        VerdictBody(passed=passed == "yes", score=score, notes=notes)
+        VerdictBody(passed=passed == "yes", score=score or None, notes=notes)
         return signal_service.record_verdict(
             store, principal, run_id, passed == "yes",
-            float(score), notes or None)
+            float(score) if score else None, notes or None)
     return _act(request, _next(next), _next(next), fn)
 
 

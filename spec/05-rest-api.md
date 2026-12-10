@@ -154,7 +154,7 @@ Ticket body:
 | `GET /runs/{id}` | viewer+ | | 200 run with `generations` | |
 | `POST /runs/{id}/heartbeat` | run agent | `{"usage": usage or absent}` | 200 `{"ok": true}` | 409 `run_not_running` |
 | `POST /runs/{id}/usage` | run agent | `{"usage": usage}` | 200 run | |
-| `POST /runs/{id}/complete` | run agent | `{"result_summary": string, "artifacts": array or absent, "usage": usage or absent}` | 200 `{"ticket": ticket, "run": run}` | 409 `run_not_running` |
+| `POST /runs/{id}/complete` | run agent | `{"result_summary": string, "artifacts": array or absent, "usage": usage or absent, "confidence": number or absent}` | 200 `{"ticket": ticket, "run": run}` | 409 `run_not_running` |
 | `POST /runs/{id}/fail` | run agent | `{"error": string, "result_summary": string or absent, "usage": usage or absent}` | 200 `{"ticket": ticket, "run": run}` | 409 `run_not_running` |
 | `POST /runs/{id}/release` | run agent, member+ | `{"reason": string or absent, "usage": usage or absent}` | 200 `{"ticket": ticket, "run": run}` | 409 `run_not_running` |
 | `POST /runs/{id}/verify` | admin+ | `{}` | 200 run | |
@@ -204,7 +204,7 @@ Behaviour:
 | endpoint | who | request | success | specific errors |
 |---|---|---|---|---|
 | `POST /runs/{id}/check-result` | runner, member+ | `{"exit_code": integer, "output_tail": string or absent}` | 201 `{"check_result": check result, "ticket": ticket, "run": run}` | 403 `self_verification`; 409 `not_in_review`, `check_not_defined`, `check_exists` |
-| `POST /runs/{id}/verdict` | verifier, member+ | `{"passed": boolean, "score": number, "notes": string or absent}` | 201 `{"verdict": verdict, "ticket": ticket, "run": run}` | 403 `self_verification`; 409 `not_in_review`, `verdict_exists` |
+| `POST /runs/{id}/verdict` | verifier, member+ | `{"passed": boolean, "score": number or absent, "notes": string or absent}`; an absent or null score takes the run's `confidence` (D26) | 201 `{"verdict": verdict, "ticket": ticket, "run": run}` | 403 `self_verification`; 409 `not_in_review`, `verdict_exists` |
 
 - The runner or verifier is the authenticated principal. No request field names it (D13).
 - The store sets `check_results.passed` from `exit_code` (3.11).

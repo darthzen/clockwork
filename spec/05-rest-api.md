@@ -76,6 +76,7 @@ Project body:
 | `description` | string | optional, default empty | |
 | `status` | string | not accepted on create | PATCH only; one of the project statuses |
 | `default_requires_verdict` | boolean | optional, default true | D12 |
+| `record_only_types` | array of ticket types, at most 20 | PATCH only; stored sorted and de-duplicated; default empty | D27 |
 | `default_min_tier` | integer | optional, default 2 | D14 |
 | `default_max_attempts` | integer | optional, default 5 | D14 |
 
@@ -137,7 +138,7 @@ Ticket body:
 | `max_attempts` | integer | optional, default from project | D14 |
 | `metadata` | object | optional, default `{}` | 2.10 |
 
-- When an agent creates a ticket, the store sets `requires_verdict` to true and takes `min_tier` and `max_attempts` from the project, ignoring those three request fields (4.8). For type `chat` the store takes `requires_verdict` from the project's `default_requires_verdict` instead (D25).
+- When an agent creates a ticket, the store sets `requires_verdict` to true and takes `min_tier` and `max_attempts` from the project, ignoring those three request fields (4.8). For type `chat`, and for any type in the project's `record_only_types`, the store takes `requires_verdict` from the project's `default_requires_verdict` instead (D25, D27).
 - Agents cannot call `PATCH /tickets/{id}`; it is 403 `forbidden` for every agent (D13).
 - `PATCH` appends one `updated` event listing every field whose value changed. A PATCH that changes nothing appends no event.
 - `PATCH` of `acceptance_criteria`, `machine_check_command` or `requires_verdict` does not touch existing runs; the next run copies the new values (3.9).

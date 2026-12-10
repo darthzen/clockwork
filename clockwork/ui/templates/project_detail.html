@@ -14,6 +14,7 @@
   <div class="wide"><dt>description</dt><dd>{{ p.description }}</dd></div>
   <div><dt>status</dt><dd>{{ p.status }}</dd></div>
   <div><dt>default_requires_verdict</dt><dd>{{ "true" if p.default_requires_verdict else "false" }}</dd></div>
+  <div><dt>record_only_types</dt><dd>{{ (p.record_only_types or []) | join(", ") or "—" }}</dd></div>
   <div><dt>default_min_tier</dt><dd>{{ p.default_min_tier }}</dd></div>
   <div><dt>default_max_attempts</dt><dd>{{ p.default_max_attempts }}</dd></div>
 </dl>
@@ -38,6 +39,7 @@
   </select></label>
   <label class="field">Default min tier<input name="default_min_tier" value="{{ p.default_min_tier }}" inputmode="numeric"></label>
   <label class="field">Default max attempts<input name="default_max_attempts" value="{{ p.default_max_attempts }}" inputmode="numeric"></label>
+  <label class="field"><span>Record-only types <span class="hint">agents' tickets of these types skip the verdict when the default above is false</span></span><input name="record_only_types" value="{{ (p.record_only_types or []) | join(", ") }}" placeholder="e.g. extract"></label>
   </div>
   <div class="form-actions"><button class="primary">Save</button></div>
 </form>

@@ -1,7 +1,7 @@
 # Clockwork
 
 A ticket store for work done by AI agents, with per-run cost and quality data.
-Decisions D1–D26 in DECISIONS.md are fixed; this spec implements them.
+Decisions D1–D27 in DECISIONS.md are fixed; this spec implements them.
 
 How to read this spec:
 

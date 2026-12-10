@@ -89,6 +89,9 @@ class ProjectPatchBody(_Base):
         default=None, ge=1, le=4)
     default_max_attempts: Annotated[int | None, BeforeValidator(_no_null)] = Field(
         default=None, ge=1, le=20)
+    record_only_types: Annotated[
+        list[Annotated[str, Field(pattern="^[a-z][a-z0-9_-]{0,31}$")]] | None,
+        BeforeValidator(_no_null), Field(max_length=20)] = None
 
 
 class PermissionBody(_Base):

@@ -635,6 +635,46 @@ def test_ac_25_agent_chat_ticket_closes_on_complete(client, new_user,
     assert g["requires_verdict"] is False
     assert g["runs"][0]["requires_verdict"] is False
 
+
+def test_d27_record_only_types(client, new_user, new_project, new_agent):
+    """D27: a type the project lists in record_only_types is treated like
+    chat when an agent creates it; unlisted types are still forced true;
+    the list is set by PATCH, sorted and de-duplicated, and validated."""
+    admin = new_user(role="admin")
+    off = _chat_project(client, admin, "RECOFF", False)
+    worker = new_agent()
+    url = "/api/v1/projects/{}".format(off["id"])
+    assert off["record_only_types"] == []
+
+    for bad in (["Extract"], [""], "extract", None, ["x"] * 21):
+        r = client.patch(url, headers=admin["headers"], json={"record_only_types": bad})
+        expect_error(r, 422, "validation_failed")
+    r = client.patch(url, headers=admin["headers"],
+                     json={"record_only_types": ["extract", "extract", "audit"]})
+    assert r.status_code == 200, r.text
+    assert r.json()["record_only_types"] == ["audit", "extract"]
+
+    r = create_ticket(client, worker["headers"], off["id"], type="extract",
+                      requires_verdict=True, assignee_agent_id=worker["id"])
+    assert r.status_code == 201, r.text
+    t = assert_ticket(r.json())
+    assert t["requires_verdict"] is False
+    run_id = client.post("/api/v1/tickets/{}/claim".format(t["id"]),
+                         headers=worker["headers"], json={}).json()["run"]["id"]
+    r = client.post("/api/v1/runs/{}/complete".format(run_id),
+                    headers=worker["headers"], json={"result_summary": "extracted"})
+    assert r.status_code == 200, r.text
+    assert r.json()["ticket"]["status"] == "done"
+
+    r = create_ticket(client, worker["headers"], off["id"], type="canon",
+                      requires_verdict=False)
+    assert assert_ticket(r.json())["requires_verdict"] is True
+
+    # a person's ticket is untouched by the list
+    r = create_ticket(client, admin["headers"], off["id"], type="extract",
+                      requires_verdict=True)
+    assert assert_ticket(r.json())["requires_verdict"] is True
+
 # --- AC-26: PATCH --------------------------------------------------------------
 
 

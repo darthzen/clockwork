@@ -10,7 +10,7 @@ FIXED = datetime(2026, 11, 30, 12, 0, 0, tzinfo=timezone.utc)
 PROJECT_KEYS = ["id", "key", "name", "description", "status",
                 "next_ticket_number", "default_requires_verdict",
                 "default_min_tier", "default_max_attempts",
-                "created_by", "created_at", "updated_by", "updated_at"]
+                "created_by", "created_at", "updated_by", "updated_at","record_only_types"]
 PERMISSION_KEYS = ["project_id", "user_id", "role", "created_by",
                    "created_at", "updated_by", "updated_at"]
 

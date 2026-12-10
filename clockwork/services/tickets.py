@@ -131,10 +131,14 @@ def create_ticket(store, principal, project, body: dict) -> dict:
                            {"status": "archived"})
         number = tx.next_ticket_number(p["id"])
         if principal.kind == "agent":
-            # D25 (4.8): a chat ticket records usage, not work, so it takes
-            # the project's verdict default; every other type is forced true.
+            # D25, D27 (4.8): a chat ticket, or one of a type the project
+            # lists in record_only_types, records something rather than
+            # holding work to judge, so it takes the project's verdict
+            # default; every other type is forced true.
+            record_only = (body["type"] == "chat"
+                           or body["type"] in (p.get("record_only_types") or []))
             requires_verdict = (p["default_requires_verdict"]
-                                if body["type"] == "chat" else True)
+                                if record_only else True)
             min_tier = p["default_min_tier"]
             max_attempts = p["default_max_attempts"]
         else:

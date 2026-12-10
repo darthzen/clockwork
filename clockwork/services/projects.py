@@ -80,6 +80,8 @@ def patch_project(store, principal, project_id: str, changes: dict) -> dict:
             values["default_min_tier"] = changes["default_min_tier"]
         if "default_max_attempts" in changes:
             values["default_max_attempts"] = changes["default_max_attempts"]
+        if "record_only_types" in changes:
+            values["record_only_types"] = sorted(set(changes["record_only_types"]))
         row = tx.update("projects", {"id": p["id"]}, values)
         return project(row)
 

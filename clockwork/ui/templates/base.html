@@ -1,27 +1,30 @@
 <!doctype html>
-<html>
+<html lang="en">
 <head>
   <meta charset="utf-8">
-  <title>Clockwork</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>{% block title %}Clockwork{% endblock %}</title>
   <link rel="stylesheet" href="/ui/static/app.css">
   <script src="/ui/static/htmx.min.js"></script>
 </head>
 <body>
   {% if user %}
+  {% set path = request.url.path %}
   <nav>
-    <a href="/ui/activity">Activity</a>
-    <a href="/ui/tickets">Tickets</a>
-    <a href="/ui/costs">Costs</a>
-    <a href="/ui/agents">Agents</a>
-    <a href="/ui/endpoints">Endpoints</a>
-    <a href="/ui/projects">Projects</a>
-    {% if show_users %}<a href="/ui/users">Users</a>{% endif %}
-    <a href="/ui/tokens">Tokens</a>
-    <form method="post" action="/ui/logout"><button>Log out</button></form>
+    <span class="brand"><svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="9"></circle><path d="M12 7v5l3 2"></path></svg>Clockwork</span>
+    <div class="links">
+      {% for href, text in [("/ui/activity", "Activity"), ("/ui/tickets", "Tickets"), ("/ui/costs", "Costs"), ("/ui/agents", "Agents"), ("/ui/endpoints", "Endpoints"), ("/ui/projects", "Projects")] %}
+      <a href="{{ href }}"{% if path == href or path.startswith(href + "/") %} class="current" aria-current="page"{% endif %}>{{ text }}</a>
+      {% endfor %}
+      {% if show_users %}<a href="/ui/users"{% if path.startswith("/ui/users") %} class="current" aria-current="page"{% endif %}>Users</a>{% endif %}
+      <a href="/ui/tokens"{% if path.startswith("/ui/tokens") %} class="current" aria-current="page"{% endif %}>Tokens</a>
+    </div>
+    <form method="post" action="/ui/logout"><span>{{ user.display_name or user.email }}</span><button class="small">Log out</button></form>
   </nav>
   {% endif %}
   {% if error %}
-  <div id="error-banner">{{ error }}</div>
+  <div id="error-banner" role="alert">{{ error }}</div>
   {% endif %}
   {% block body %}{% endblock %}
 </body>

@@ -1,74 +1,96 @@
 {% extends "base.html" %}
+{% block title %}{{ p.key }} · Projects · Clockwork{% endblock %}
 {% block body %}
-<h1>Project {{ p.key }}</h1>
-<dl id="project">
-  <dt>key</dt><dd>{{ p.key }}</dd>
-  <dt>name</dt><dd>{{ p.name }}</dd>
-  <dt>description</dt><dd>{{ p.description }}</dd>
-  <dt>status</dt><dd>{{ p.status }}</dd>
-  <dt>default_requires_verdict</dt><dd>{{ "true" if p.default_requires_verdict else "false" }}</dd>
-  <dt>default_min_tier</dt><dd>{{ p.default_min_tier }}</dd>
-  <dt>default_max_attempts</dt><dd>{{ p.default_max_attempts }}</dd>
+<main>
+<div class="crumbs"><a href="/ui/projects">Projects</a></div>
+<div class="page-head"><h1>Project {{ p.key }}</h1><span class="pill s-{{ p.status }}">{{ p.status }}</span>
+  <div class="tools"><a class="button" href="/ui/tickets?project={{ p.key }}">View tickets</a></div></div>
+<div class="detail-grid">
+<div class="panel">
+<h2>Settings</h2>
+<dl id="project" class="kv">
+  <div><dt>key</dt><dd>{{ p.key }}</dd></div>
+  <div><dt>name</dt><dd>{{ p.name }}</dd></div>
+  <div class="wide"><dt>description</dt><dd>{{ p.description }}</dd></div>
+  <div><dt>status</dt><dd>{{ p.status }}</dd></div>
+  <div><dt>default_requires_verdict</dt><dd>{{ "true" if p.default_requires_verdict else "false" }}</dd></div>
+  <div><dt>default_min_tier</dt><dd>{{ p.default_min_tier }}</dd></div>
+  <div><dt>default_max_attempts</dt><dd>{{ p.default_max_attempts }}</dd></div>
 </dl>
+</div>
 {% if is_admin %}
-<form method="post" action="/ui/projects/{{ p.key }}/edit" id="edit-project">
+<form method="post" action="/ui/projects/{{ p.key }}/edit" id="edit-project" class="panel">
   <input type="hidden" name="next" value="/ui/projects/{{ p.key }}">
-  <input name="name" value="{{ p.name }}">
-  <input name="description" value="{{ p.description }}">
+  <h2>Edit</h2>
+  <div class="form-grid">
+  <label class="field wide">Name<input name="name" value="{{ p.name }}"></label>
+  <label class="field wide">Description<input name="description" value="{{ p.description }}"></label>
+  <label class="field">Status
   <select name="status">
     <option value="active"{% if p.status == "active" %} selected{% endif %}>active</option>
     <option value="paused"{% if p.status == "paused" %} selected{% endif %}>paused</option>
     <option value="archived"{% if p.status == "archived" %} selected{% endif %}>archived</option>
-  </select>
+  </select></label>
+  <label class="field">Requires verdict by default
   <select name="default_requires_verdict">
     <option value="true"{% if p.default_requires_verdict %} selected{% endif %}>true</option>
     <option value="false"{% if not p.default_requires_verdict %} selected{% endif %}>false</option>
-  </select>
-  <input name="default_min_tier" value="{{ p.default_min_tier }}">
-  <input name="default_max_attempts" value="{{ p.default_max_attempts }}">
-  <button>Save</button>
+  </select></label>
+  <label class="field">Default min tier<input name="default_min_tier" value="{{ p.default_min_tier }}" inputmode="numeric"></label>
+  <label class="field">Default max attempts<input name="default_max_attempts" value="{{ p.default_max_attempts }}" inputmode="numeric"></label>
+  </div>
+  <div class="form-actions"><button class="primary">Save</button></div>
 </form>
+<div class="panel span-2">
+<h2>Permissions</h2>
+<div class="table-wrap">
 <table id="permissions">
   <tr>
-    <th>user</th>
-    <th>role</th>
+    <th>User</th>
+    <th>Role</th>
+    <th></th>
   </tr>
   {% for perm in permissions %}
   <tr class="permission">
-    <td>{{ perm.user_id }}</td>
-    <td>{{ perm.role }}</td>
+    <td class="mono-cell">{{ perm.user_id }}</td>
     <td>
-      <form method="post" action="/ui/projects/{{ p.key }}/permissions">
+      <form method="post" action="/ui/projects/{{ p.key }}/permissions" class="inline-form">
         <input type="hidden" name="next" value="/ui/projects/{{ p.key }}">
         <input type="hidden" name="user_id" value="{{ perm.user_id }}">
-        <select name="role">
+        <select name="role" aria-label="Role for {{ perm.user_id }}">
           <option value="viewer"{% if perm.role == "viewer" %} selected{% endif %}>viewer</option>
           <option value="member"{% if perm.role == "member" %} selected{% endif %}>member</option>
           <option value="admin"{% if perm.role == "admin" %} selected{% endif %}>admin</option>
           <option value="owner"{% if perm.role == "owner" %} selected{% endif %}>owner</option>
         </select>
-        <button>Change</button>
+        <button class="small">Change role</button>
       </form>
     </td>
-    <td>
+    <td class="num">
       <form method="post" action="/ui/projects/{{ p.key }}/permissions/{{ perm.user_id }}/delete">
         <input type="hidden" name="next" value="/ui/projects/{{ p.key }}">
-        <button>Remove</button>
+        <button class="small danger">Remove</button>
       </form>
     </td>
   </tr>
   {% endfor %}
 </table>
-<form method="post" action="/ui/projects/{{ p.key }}/permissions" id="add-permission">
+{% if not permissions %}<p class="empty">No project-specific permissions.</p>{% endif %}
+</div>
+<form method="post" action="/ui/projects/{{ p.key }}/permissions" id="add-permission" class="form-row" style="margin-top: 16px">
   <input type="hidden" name="next" value="/ui/projects/{{ p.key }}">
-  <input name="user_id" placeholder="user id">
+  <label class="field">User ID<input name="user_id" placeholder="user id"></label>
+  <label class="field">Role
   <select name="role">
     <option value="viewer">viewer</option>
     <option value="member">member</option>
     <option value="admin">admin</option>
     <option value="owner">owner</option>
-  </select>
-  <button>Add</button>
+  </select></label>
+  <button>Add permission</button>
 </form>
+</div>
 {% endif %}
+</div>
+</main>
 {% endblock %}

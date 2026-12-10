@@ -11,6 +11,8 @@ from clockwork.services.reports import DIMENSIONS
 from fastapi.responses import RedirectResponse
 from urllib.parse import urlencode
 from starlette.templating import Jinja2Templates
+from markdown_it import MarkdownIt
+from markupsafe import Markup
 
 from clockwork import clock, runtime
 from clockwork.api.deps import get_principal
@@ -49,8 +51,25 @@ def _usd(value) -> str:
     return "${:.4f}".format(value)
 
 
+# Markdown for ticket descriptions and acceptance criteria. Raw HTML is
+# off, so any tag in the text is escaped; markdown-it's link validation
+# drops javascript:, vbscript:, file: and data: (except images) URLs.
+# breaks=True keeps the line structure of plain-text briefs.
+_markdown = MarkdownIt("commonmark", {"html": False, "breaks": True})
+
+
+def _md(value) -> Markup:
+    return Markup(_markdown.render(value or ""))
+
+
+def _words(value) -> str:
+    return (value or "").replace("_", " ")
+
+
 templates.env.filters["minute"] = _minute
 templates.env.filters["usd"] = _usd
+templates.env.filters["markdown"] = _md
+templates.env.filters["words"] = _words
 
 
 def _session(request: Request) -> Principal | None:

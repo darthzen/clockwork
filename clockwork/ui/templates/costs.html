@@ -1,36 +1,42 @@
 {% extends "base.html" %}
+{% block title %}Costs · Clockwork{% endblock %}
 {% block body %}
+<main>
+<div class="page-head"><h1>Costs</h1></div>
 <div id="presets">
   {% for q, query in preset_links %}
   <a class="preset" href="/ui/costs?{{ query }}">{{ q }}</a>
   {% endfor %}
 </div>
 <form method="get" action="/ui/costs" id="report-form">
-  {% for dim in dimensions %}
+  {% for i in range([dims | length + 1, dimensions | length] | min) %}
+  <label class="field">{{ "Group by" if i == 0 else "then by" }}
   <select name="group_by">
-    <option value=""></option>
+    <option value="">—</option>
     {% for d in dimensions %}
-    <option value="{{ d }}"{% if d in dims %} selected{% endif %}>{{ d }}</option>
+    <option value="{{ d }}"{% if i < dims | length and dims[i] == d %} selected{% endif %}>{{ d }}</option>
     {% endfor %}
-  </select>
+  </select></label>
   {% endfor %}
-  <input name="from" value="{{ from_ }}">
-  <input name="to" value="{{ to }}">
-  <input name="project_id" value="{{ project_id }}">
-  <input name="agent_id" value="{{ agent_id }}">
-  <input name="endpoint_id" value="{{ endpoint_id }}">
-  <input name="model" value="{{ model }}">
+  <label class="field">From<input name="from" value="{{ from_ }}" placeholder="YYYY-MM-DD"></label>
+  <label class="field">To<input name="to" value="{{ to }}" placeholder="YYYY-MM-DD"></label>
+  <label class="field">Project ID<input name="project_id" value="{{ project_id }}"></label>
+  <label class="field">Agent ID<input name="agent_id" value="{{ agent_id }}"></label>
+  <label class="field">Endpoint ID<input name="endpoint_id" value="{{ endpoint_id }}"></label>
+  <label class="field">Model<input name="model" value="{{ model }}"></label>
+  <label class="field">Type
   <select name="type">
-    <option value=""></option>
+    <option value="">any</option>
     {% for v in ["task", "bug"] %}
     <option value="{{ v }}"{% if v == type_ %} selected{% endif %}>{{ v }}</option>
     {% endfor %}
-  </select>
-  <button>Report</button>
+  </select></label>
+  <button class="primary">Report</button>
 </form>
 {% if report_error %}
-<div id="error-banner">{{ report_error }}</div>
+<div id="error-banner" role="alert">{{ report_error }}</div>
 {% else %}
+<div class="panel table-wrap">
 <table id="report">
   <tr>
     {% for g in dims %}
@@ -38,7 +44,7 @@
     {% endfor %}
     <th>cost</th>
     {% for m in metric_names %}
-    <th>{{ m }}</th>
+    <th class="num">{{ m }}</th>
     {% endfor %}
   </tr>
   {% for r in rows %}
@@ -46,20 +52,27 @@
     {% for g in r.groups %}
     <td>{{ g }}</td>
     {% endfor %}
-    <td><div class="bar" style="width: {{ r.bar }}"></div></td>
+    <td class="bar-cell"><div class="bar-track"><div class="bar" style="width: {{ r.bar }}"></div></div></td>
     {% for c in r.cells %}
-    <td>{{ c }}</td>
+    <td class="num">{{ c }}</td>
     {% endfor %}
   </tr>
   {% endfor %}
   <tr id="totals">
+    {% for g in dims %}
+    <td>{{ "Total" if loop.first else "" }}</td>
+    {% endfor %}
+    <td></td>
     {% for c in totals %}
-    <td>{{ c }}</td>
+    <td class="num">{{ c }}</td>
     {% endfor %}
   </tr>
 </table>
+{% if not rows %}<p class="empty">No runs in this range.</p>{% endif %}
+</div>
 {% if report and report.truncated %}
 <p id="truncated">Showing the first 1000 groups.</p>
 {% endif %}
 {% endif %}
+</main>
 {% endblock %}

@@ -127,7 +127,7 @@ only pass or fail; none needs a judgment.
 | AC-76 | WP-13 | A tool call without a token returns a tool error whose text starts with `unauthenticated:`. `record_verdict` with a worker token on that worker's own run returns a tool error whose text starts with `self_verification:`. |
 | AC-77 | WP-13 | No tool has an argument for usage, tokens, cost or heartbeat. `claim_next` returns nulls for `ticket` and `run` when nothing is eligible. |
 | AC-78 | WP-14 | Without a session, `/ui/activity` redirects to `/ui/login`. A correct login sets the `cwk_session` cookie with `HttpOnly` and `SameSite=Strict` and redirects to `/ui/activity`. A wrong password shows "Wrong email or password." |
-| AC-79 | WP-14 | The Activity page shows a running run with its ticket ref and agent name, an `in_review` ticket under "Waiting for review", and a `needs_human` ticket under "Needs attention". |
+| AC-79 | WP-14 | The Activity page shows a running run with its ticket ref and agent name, and under "Needs you" an `in_review` ticket awaiting a verdict in the Verdict group, one awaiting a check in the Machine check group, a `needs_human` ticket under "Timed out or failed" and a `blocked` ticket under "Blocked"; the nav shows the count. |
 | AC-80 | WP-14 | The Tickets page lists ticket refs and honours its filters. `layout=board` renders one column per ticket status. No page of the UI contains a form that claims, completes or fails a run (D9). |
 | AC-81 | WP-14 | Each fragment route returns the same markup the full page includes. Tickets of a hidden project never appear on any page. |
 | AC-82 | WP-15 | The ticket detail page shows every run with its cost and the cost's source, the check result, the verdict, the comments and the events. |

@@ -92,7 +92,16 @@ def _render(request: Request, principal: Principal | None, name: str,
     row = principal.row if principal is not None else None
     user = ({"email": row["email"], "display_name": row["display_name"],
              "role": row["role"]} if row is not None else None)
-    context.update(user=user,
+    if "needs_you" in context:
+        nav_needs_you = context["needs_you"]["total"]
+    elif row is not None:
+        try:
+            nav_needs_you = _needs_you(principal)["total"]
+        except Exception:  # the count never breaks a page
+            nav_needs_you = None
+    else:
+        nav_needs_you = None
+    context.update(user=user, nav_needs_you=nav_needs_you,
                    show_users=bool(user and user["role"] in ("admin", "owner")),
                    error=request.query_params.get("error"))
     return templates.TemplateResponse(request, name, context)
@@ -139,14 +148,21 @@ def logout(request: Request):
     return response
 
 
-def _activity(principal: Principal) -> dict:
+NEEDS_YOU_GROUPS = (
+    ("verdict", "Verdict", "A run is done and waits for a person to pass or fail it."),
+    ("check", "Machine check", "A run is done and waits for its machine check result."),
+    ("timed_out", "Timed out or failed",
+     "Runs timed out or failed until the ticket ran out of attempts (needs human)."),
+    ("blocked", "Blocked", "The ticket is blocked."),
+)
+
+
+def _needs_you(principal: Principal, window: list | None = None) -> dict:
+    """Every ticket waiting on a person, grouped by why: a run awaiting a
+    verdict or a machine check (status in_review), a ticket out of attempts
+    (needs_human), a blocked ticket. ``window``: recent events, for the
+    reason of a needs_human ticket."""
     store = runtime.get_store()
-    running_runs = run_service.list_runs(store, principal, None, None, None,
-                                         "running", None, None, None, 200,
-                                         None)["items"]
-    in_progress = ticket_service.list_tickets(store, principal,
-                                              {"statuses": ["in_progress"]},
-                                              200, None)["items"]
     in_review = ticket_service.list_tickets(store, principal,
                                             {"statuses": ["in_review"]}, 200,
                                             None)["items"]
@@ -156,10 +172,47 @@ def _activity(principal: Principal) -> dict:
     awaiting_verdict = run_service.list_runs(store, principal, None, None,
                                              None, None, None, None, "verdict",
                                              200, None)["items"]
-    attention = ticket_service.list_tickets(store, principal,
-                                            {"statuses": ["needs_human",
-                                                          "blocked"]}, 200,
-                                            None)["items"]
+    stuck = ticket_service.list_tickets(store, principal,
+                                        {"statuses": ["needs_human",
+                                                      "blocked"]}, 200,
+                                        None)["items"]
+    check_ids = {r["ticket_id"] for r in awaiting_check}
+    confidence = {r["ticket_id"]: r.get("confidence") for r in awaiting_verdict}
+    newest_by_ref = {e["ticket_ref"]: e for e in (window or [])}
+    rows: dict = {key: [] for key, _, _ in NEEDS_YOU_GROUPS}
+    for t in in_review:
+        if t["id"] in check_ids:
+            key = "check"
+            detail = "then a verdict" if t["requires_verdict"] else ""
+        elif t["id"] in confidence:
+            key = "verdict"
+            c = confidence[t["id"]]
+            detail = "" if c is None else "confidence {:g}".format(c)
+        else:
+            continue
+        rows[key].append({"ref": t["ref"], "title": t["title"], "type": t["type"],
+                          "since": t["updated_at"], "detail": detail})
+    for t in stuck:
+        key = "blocked" if t["status"] == "blocked" else "timed_out"
+        reason = t["blocked_reason"]
+        if reason is None:
+            e = newest_by_ref.get(t["ref"])
+            reason = e["kind"] if e is not None else ""
+        rows[key].append({"ref": t["ref"], "title": t["title"], "type": t["type"],
+                          "since": t["updated_at"], "detail": reason})
+    groups = [{"key": key, "label": label, "hint": hint, "rows": rows[key]}
+              for key, label, hint in NEEDS_YOU_GROUPS]
+    return {"groups": groups, "total": sum(len(g["rows"]) for g in groups)}
+
+
+def _activity(principal: Principal) -> dict:
+    store = runtime.get_store()
+    running_runs = run_service.list_runs(store, principal, None, None, None,
+                                         "running", None, None, None, 200,
+                                         None)["items"]
+    in_progress = ticket_service.list_tickets(store, principal,
+                                              {"statuses": ["in_progress"]},
+                                              200, None)["items"]
     top = event_service.list_events(store, principal, "latest", None, 1)
     n = top["next_after"]
     window = event_service.list_events(store, principal,
@@ -182,32 +235,6 @@ def _activity(principal: Principal) -> dict:
             "cost": run["cost_usd"],
         })
 
-    check_ids = {r["ticket_id"] for r in awaiting_check}
-    verdict_ids = {r["ticket_id"] for r in awaiting_verdict}
-    review = []
-    for t in in_review:
-        if t["id"] in check_ids:
-            waiting = ("check, verdict" if t["requires_verdict"] else "check")
-        elif t["id"] in verdict_ids:
-            waiting = "verdict"
-        else:
-            waiting = ""
-        review.append({"ref": t["ref"], "title": t["title"],
-                       "since": t["updated_at"], "waiting": waiting})
-
-    newest_by_ref = {}
-    for e in window:
-        newest_by_ref[e["ticket_ref"]] = e
-    attention_rows = []
-    for t in attention:
-        reason = t["blocked_reason"]
-        if reason is None:
-            e = newest_by_ref.get(t["ref"])
-            reason = e["kind"] if e is not None else ""
-        attention_rows.append({"ref": t["ref"], "title": t["title"],
-                               "status": t["status"],
-                               "since": t["updated_at"], "reason": reason})
-
     events = []
     for e in reversed(window[-50:]):
         events.append({
@@ -219,8 +246,8 @@ def _activity(principal: Principal) -> dict:
                                  for k, v in sorted(e["detail"].items()))[:120],
         })
 
-    return {"running": running, "review": review,
-            "attention": attention_rows, "events": events}
+    return {"needs_you": _needs_you(principal, window), "running": running,
+            "events": events}
 
 
 @router.get("/activity")

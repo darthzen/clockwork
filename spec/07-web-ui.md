@@ -56,14 +56,15 @@ form, with the text "Copy this token now. It cannot be shown again."
 
 ### 7.3 The main views
 
-**Activity** answers "what is going on right now". Four blocks, top to bottom:
+**Activity** answers "what is going on right now". Three blocks, top to bottom:
 
 | block | rows | columns |
 |---|---|---|
+| Needs you | every ticket waiting on a person (D28), in four groups: **Verdict** (an `in_review` ticket whose run awaits a verdict), **Machine check** (an `in_review` ticket whose run awaits a check result), **Timed out or failed** (`needs_human`), **Blocked** (`blocked`); an empty group is not shown | ref, title, type, detail (the run's confidence; "then a verdict"; `blocked_reason` or the last event), since |
 | Running | every run in state `running` in visible projects, oldest first | ticket ref and title, agent, model, started, seconds since last heartbeat, tokens so far, cost so far |
-| Waiting for review | every `in_review` ticket | ref, title, waiting on (`check`, `verdict`, or both), since |
-| Needs attention | every `needs_human` and `blocked` ticket | ref, title, status, reason (`blocked_reason`, or the last event), since |
 | Recent events | the 50 newest events | time, ticket ref, kind, actor, one-line summary of `detail` |
+
+The nav's Activity link carries the Needs you count on every page when it is above zero.
 
 A heartbeat age above 60 seconds is highlighted.
 

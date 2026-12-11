@@ -1,3 +1,20 @@
+<section id="needs-you"><div class="sec-head"><h2>Needs you</h2><span class="count">{{ needs_you.total }}</span></div>
+  {% for g in needs_you.groups %}{% if g.rows %}
+  <div class="group" data-reason="{{ g.key }}"><h3>{{ g.label }} <span class="count">{{ g.rows | length }}</span></h3><p class="hint">{{ g.hint }}</p>
+  <div class="table-wrap">
+  <table>
+    <thead><tr><th>Ticket</th><th>Type</th><th>Detail</th><th>Since</th><th></th></tr></thead>
+    <tbody>
+    {% for r in g.rows %}
+    <tr data-reason="{{ g.key }}"><td class="ref-cell"><a href="/ui/tickets/{{ r.ref }}">{{ r.ref }}</a> {{ r.title }}</td><td class="mono-cell">{{ r.type }}</td><td>{{ r.detail }}</td><td class="time">{{ r.since | minute }}</td><td class="num"><a href="/ui/tickets/{{ r.ref }}">{% if g.key == "verdict" %}Decide →{% else %}Open →{% endif %}</a></td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  </div>
+  </div>
+  {% endif %}{% endfor %}
+  {% if not needs_you.total %}<p class="empty">Nothing is waiting on you.</p>{% endif %}
+</section>
 <section id="running"><div class="sec-head"><h2>Running</h2><span class="count">{{ running | length }}</span></div>
   <div class="table-wrap">
   <table>
@@ -10,32 +27,6 @@
   </table>
   </div>
   {% if not running %}<p class="empty">Nothing running.</p>{% endif %}
-</section>
-<section id="review"><div class="sec-head"><h2>Waiting for review</h2><span class="count">{{ review | length }}</span></div>
-  <div class="table-wrap">
-  <table>
-    <thead><tr><th>Ticket</th><th>Waiting on</th><th>Since</th><th></th></tr></thead>
-    <tbody>
-    {% for r in review %}
-    <tr><td class="ref-cell"><a href="/ui/tickets/{{ r.ref }}">{{ r.ref }}</a> {{ r.title }}</td><td class="waiting">{{ r.waiting }}</td><td class="time">{{ r.since | minute }}</td><td class="num"><a href="/ui/tickets/{{ r.ref }}">Review →</a></td></tr>
-    {% endfor %}
-    </tbody>
-  </table>
-  </div>
-  {% if not review %}<p class="empty">Nothing waiting for review.</p>{% endif %}
-</section>
-<section id="attention"><div class="sec-head"><h2>Needs attention</h2><span class="count">{{ attention | length }}</span></div>
-  <div class="table-wrap">
-  <table>
-    <thead><tr><th>Ticket</th><th>Status</th><th>Reason</th><th>Since</th></tr></thead>
-    <tbody>
-    {% for r in attention %}
-    <tr><td class="ref-cell"><a href="/ui/tickets/{{ r.ref }}">{{ r.ref }}</a> {{ r.title }}</td><td><span class="pill s-{{ r.status }}">{{ r.status | words }}</span></td><td>{{ r.reason }}</td><td class="time">{{ r.since | minute }}</td></tr>
-    {% endfor %}
-    </tbody>
-  </table>
-  </div>
-  {% if not attention %}<p class="empty">Nothing needs attention.</p>{% endif %}
 </section>
 <section id="events"><div class="sec-head"><h2>Recent events</h2></div>
   <div class="table-wrap">

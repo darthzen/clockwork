@@ -852,3 +852,27 @@ def test_needs_you_nav_count(client, store, new_user, new_agent, new_project,
     assert re.search(r'Activity <span class="nav-count"[^>]*>6</span>', text)
     nobody = new_user(role="none")
     assert 'class="nav-count"' not in page(client, nobody, "/ui/tickets")
+
+
+def test_needs_you_counts_past_one_page_and_caps_rows_per_type(
+        client, store, new_user, new_agent, new_project, new_ticket, monkeypatch):
+    from clockwork.ui import routes
+    monkeypatch.setattr(routes, "NEEDS_YOU_SHOWN", 2)
+    member = new_user(role="member")
+    p = new_project(key="BIG")
+    for n in range(4):
+        t = new_ticket(p, title="big render {}".format(n), type="render",
+                       requires_verdict=True)
+        a = new_agent()
+        complete(client, a, claim(client, a, t))
+    t = new_ticket(p, title="one canon", type="canon", requires_verdict=True)
+    a = new_agent()
+    complete(client, a, claim(client, a, t))
+    text = page(client, member, "/ui/activity")
+    b = block(text, "needs-you")
+    assert re.search(r'<h3>Verdict <span class="count">5</span>', b)
+    assert b.index("<h4>canon") < b.index("<h4>render")
+    assert b.count('<tr data-reason="verdict">') == 3
+    assert "2 more render" in b
+    assert 'href="/ui/tickets?status=in_review&amp;type=render"' in b
+    assert re.search(r'Activity <span class="nav-count"[^>]*>5</span>', text)

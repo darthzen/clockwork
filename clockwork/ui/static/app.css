@@ -473,3 +473,7 @@ details.reason-form form { display: flex; flex-direction: column; gap: 10px; pad
   .panel, #description, #runs, #comments, #check, #history, #actions { padding: 16px; }
 }
 td.open-count, td.progress-count { text-align: right; font-family: var(--mono); }
+.layout-toggle { display: inline-flex; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; margin-right: 8px; }
+.layout-toggle a { padding: 6px 12px; color: var(--muted); }
+.layout-toggle a:hover { text-decoration: none; background: var(--code); }
+.layout-toggle a.current { background: var(--accent-weak); color: var(--accent); font-weight: 600; }

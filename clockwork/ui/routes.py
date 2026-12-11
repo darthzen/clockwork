@@ -293,12 +293,36 @@ STATUSES = ("open", "in_progress", "in_review", "blocked", "done",
 PRIORITIES = ("urgent", "high", "medium", "low")
 
 TICKET_PARAMS = ("project", "status", "type", "priority", "label",
-                 "assignee", "ready", "layout", "cursor")
+                 "assignee", "ready", "cursor")
+FILTER_PARAMS = TICKET_PARAMS[:-1]
+LAYOUTS = ("table", "board")
+LAYOUT_COOKIE = "cwk_layout"
 
 
-def _tickets(principal: Principal, params: dict) -> dict:
+def _layout(request: Request) -> tuple[str, str | None]:
+    """The tickets layout is a view preference, not a filter: an explicit
+    ?layout= wins (and is remembered), else the cookie, else table.
+    Returns (layout, value to remember or None)."""
+    asked = request.query_params.get("layout", "")
+    if asked in LAYOUTS:
+        return asked, asked
+    if asked:
+        return "table", None
+    remembered = request.cookies.get(LAYOUT_COOKIE, "")
+    return (remembered if remembered in LAYOUTS else "table"), None
+
+
+def _remember_layout(response, value: str | None):
+    if value is not None:
+        response.set_cookie(LAYOUT_COOKIE, value, max_age=365 * 24 * 3600,
+                            path="/ui", samesite="lax", httponly=True,
+                            secure=runtime.get_settings().cookie_secure)
+    return response
+
+
+def _tickets(principal: Principal, params: dict, layout: str = "table",
+             explicit_layout: str = "") -> dict:
     store = runtime.get_store()
-    layout = "board" if params["layout"] == "board" else "table"
     limit = 200 if layout == "board" else 50
     filters: dict = {"statuses": [params["status"]] if params["status"] else None}
     if params["type"]:
@@ -349,7 +373,7 @@ def _tickets(principal: Principal, params: dict) -> dict:
             paged = dict(params)
             paged["cursor"] = result["next_cursor"]
             context["next_url"] = "/ui/tickets?" + urlencode(
-                [(k, v) for k, v in paged.items() if v])
+                [(k, paged[k]) for k in TICKET_PARAMS if paged[k]])
         else:
             context["next_url"] = None
     # project echoes the key of a project the caller can see. Anything else
@@ -363,7 +387,13 @@ def _tickets(principal: Principal, params: dict) -> dict:
     elif params["project"]:
         echo["project"] = "-"
     query_pairs = [(k, echo[k]) for k in TICKET_PARAMS if echo[k]]
+    if explicit_layout:
+        query_pairs.append(("layout", explicit_layout))
     context["query"] = urlencode(query_pairs)
+    # the toggle returns to the same filters (and first page)
+    context["back"] = "/ui/tickets" + (
+        "?" + urlencode([(k, echo[k]) for k in FILTER_PARAMS if echo[k]])
+        if any(echo[k] for k in FILTER_PARAMS) else "")
     return context
 
 
@@ -376,8 +406,11 @@ def tickets_fragment(request: Request):
     principal = _session(request)
     if principal is None:
         return _to_login()
-    return _render(request, principal, "fragments/tickets.html",
-                   **_tickets(principal, _ticket_params(request)))
+    layout, remember = _layout(request)
+    return _remember_layout(_render(
+        request, principal, "fragments/tickets.html",
+        **_tickets(principal, _ticket_params(request), layout,
+                   request.query_params.get("layout", ""))), remember)
 
 
 @router.get("/tickets")
@@ -385,8 +418,23 @@ def tickets(request: Request):
     principal = _session(request)
     if principal is None:
         return _to_login()
-    return _render(request, principal, "tickets.html",
-                   **_tickets(principal, _ticket_params(request)))
+    layout, remember = _layout(request)
+    return _remember_layout(_render(
+        request, principal, "tickets.html",
+        **_tickets(principal, _ticket_params(request), layout,
+                   request.query_params.get("layout", ""))), remember)
+
+
+@router.get("/layout")
+def set_layout(request: Request, to: str = "table", back: str = "/ui/tickets"):
+    """The table/board toggle: remember the layout, return to the same
+    filtered list. Only a tickets URL on this site is a valid return."""
+    if _session(request) is None:
+        return _to_login()
+    if not (back == "/ui/tickets" or back.startswith("/ui/tickets?")):
+        back = "/ui/tickets"
+    response = RedirectResponse(back, status_code=303)
+    return _remember_layout(response, to if to in LAYOUTS else "table")
 
 
 ACTIONS = {

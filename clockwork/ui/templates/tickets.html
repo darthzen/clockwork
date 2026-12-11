@@ -4,6 +4,9 @@
 <main>
 <div class="page-head"><h1>Tickets</h1>
   <div class="tools">
+    <div class="layout-toggle" role="group" aria-label="Layout">
+      {% for l in ["table", "board"] %}<a href="/ui/layout?to={{ l }}&amp;back={{ back | urlencode }}"{% if layout == l %} class="current" aria-current="true"{% endif %}>{{ l | capitalize }}</a>{% endfor %}
+    </div>
     <a class="button primary" href="/ui/tickets/new">New ticket</a>
   </div>
 </div>
@@ -45,11 +48,6 @@
     <option value="">Any</option>
     <option value="true"{% if params.ready == "true" %} selected{% endif %}>ready</option>
     <option value="false"{% if params.ready == "false" %} selected{% endif %}>not ready</option>
-  </select></label>
-  <label class="field">Layout
-  <select name="layout">
-    <option value="table"{% if params.layout != "board" %} selected{% endif %}>table</option>
-    <option value="board"{% if params.layout == "board" %} selected{% endif %}>board</option>
   </select></label>
   <button class="primary">Filter</button>
   <a href="/ui/tickets">Clear</a>

@@ -38,6 +38,7 @@ only.
 | `GET /ui/` | none | any user | redirect to `/ui/activity` |
 | `GET /ui/activity` | `activity.html` | any user | what is happening now (7.3) |
 | `GET /ui/tickets` | `tickets.html` | any user | filterable ticket list, table or board layout (7.3) |
+| `GET /ui/layout` | redirect | any user | sets the tickets layout cookie, returns to `back` (7.3) |
 | `GET /ui/tickets/new` | `ticket_form.html` | member+ in the chosen project | form with every field of the ticket body in 5.4 |
 | `GET /ui/tickets/{ref}` | `ticket_detail.html` | viewer+ | one ticket with its full history (7.3) |
 | `GET /ui/tickets/{ref}/edit` | `ticket_form.html` | member+ | the same form, pre-filled |
@@ -69,8 +70,12 @@ The nav's Activity link carries the Needs you count on every page when it is abo
 A heartbeat age above 60 seconds is highlighted.
 
 **Tickets** is a filterable list. Filters (a GET form): project, status,
-type, priority, label, assignee, ready. Two layouts over the same data,
-chosen with `?layout=`:
+type, priority, label, assignee, ready. Two layouts over the same data.
+The layout is a view preference, not a filter: a Table/Board toggle beside
+the page title (`GET /ui/layout?to=…&back=…`) stores it in the `cwk_layout`
+cookie and returns to the same filtered list, and changing filters keeps it.
+An explicit `?layout=` still wins and is remembered. `back` must be a
+`/ui/tickets` URL; anything else returns to `/ui/tickets`.
 
 - `table` (default): one row per ticket with ref, title, type, status, priority, tier (`min_tier`), attempts (`attempt_count` of `max_attempts`), assignee, labels, updated. 50 rows per page with a "next page" link carrying the cursor.
 - `board`: one column per ticket status in the order of 2.9, each listing its tickets as cards with ref, title, priority and assignee. The board is read-only; cards cannot be dragged (D9). It shows at most 200 tickets and says so when more exist.

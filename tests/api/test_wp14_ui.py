@@ -876,3 +876,52 @@ def test_needs_you_counts_past_one_page_and_caps_rows_per_type(
     assert "2 more render" in b
     assert 'href="/ui/tickets?status=in_review&amp;type=render"' in b
     assert re.search(r'Activity <span class="nav-count"[^>]*>5</span>', text)
+
+
+# --- layout is a view toggle, not a filter (owner, 2026-12-11) -------------------
+
+def test_layout_toggle_is_outside_the_filter_form(client, store, new_user, new_agent,
+                                                  new_project, new_ticket):
+    s = scene(client, store, new_user, new_agent, new_project, new_ticket)
+    t = page(client, s["member"], "/ui/tickets", project="VIS", status="open")
+    form = t[t.index('<form method="get" action="/ui/tickets" id="filters">'):]
+    form = form[:form.index("</form>")]
+    assert 'name="layout"' not in form
+    toggle = re.search(r'<div class="layout-toggle"[^>]*>(.*?)</div>', t, re.S).group(1)
+    hrefs = [html.unescape(h) for h in re.findall(r'href="([^"]*)"', toggle)]
+    back = urllib.parse.quote("/ui/tickets?project=VIS&status=open", safe="/")
+    assert hrefs == ["/ui/layout?to=table&back=" + back, "/ui/layout?to=board&back=" + back]
+
+
+def test_layout_toggle_keeps_filters_and_filters_keep_layout(
+        client, store, new_user, new_agent, new_project, new_ticket):
+    s = scene(client, store, new_user, new_agent, new_project, new_ticket)
+    member = s["member"]
+    r = client.get("/ui/layout", params={"to": "board",
+                                         "back": "/ui/tickets?project=VIS&status=open"},
+                   headers=ui(member), follow_redirects=False)
+    assert r.status_code == 303
+    assert r.headers["location"] == "/ui/tickets?project=VIS&status=open"
+    cookie = r.headers["set-cookie"]
+    assert cookie.startswith("cwk_layout=board")
+    headers = {"Cookie": ui(member)["Cookie"] + "; cwk_layout=board"}
+    # the filtered list comes back as a board; a new filter keeps the board
+    for params in ({"project": "VIS", "status": "open"}, {"project": "OTH"}):
+        t = client.get("/ui/tickets", params=params, headers=headers).text
+        assert 'id="board"' in t and 'id="ticket-table"' not in t
+        assert "layout=" not in re.search(r'<div id="tickets"[^>]*>', t).group(0)
+        frag = client.get("/ui/fragments/tickets", params=params, headers=headers).text
+        assert 'id="board"' in frag
+    # an explicit ?layout= wins and is remembered
+    r = client.get("/ui/tickets", params={"layout": "table"}, headers=headers)
+    assert 'id="ticket-table"' in r.text
+    assert r.headers["set-cookie"].startswith("cwk_layout=table")
+
+
+def test_layout_toggle_returns_only_to_the_tickets_list(client, new_user):
+    member = new_user(role="member")
+    for back in ("https://evil.example/", "//evil.example/ui/tickets", "/ui/users"):
+        r = client.get("/ui/layout", params={"to": "board", "back": back},
+                       headers=ui(member), follow_redirects=False)
+        assert r.headers["location"] == "/ui/tickets", back
+    to_login(client.get("/ui/layout", params={"to": "board"}, follow_redirects=False))

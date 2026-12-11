@@ -1,16 +1,20 @@
 <section id="needs-you"><div class="sec-head"><h2>Needs you</h2><span class="count">{{ needs_you.total }}</span></div>
-  {% for g in needs_you.groups %}{% if g.rows %}
-  <div class="group" data-reason="{{ g.key }}"><h3>{{ g.label }} <span class="count">{{ g.rows | length }}</span></h3><p class="hint">{{ g.hint }}</p>
+  {% for g in needs_you.groups %}{% if g.count %}
+  <div class="group" data-reason="{{ g.key }}"><h3>{{ g.label }} <span class="count">{{ g.count }}</span></h3><p class="hint">{{ g.hint }}</p>
+  {% for ty in g.types %}
+  <h4>{{ ty.type }} <span class="count">{{ ty.count }}</span></h4>
   <div class="table-wrap">
   <table>
     <thead><tr><th>Ticket</th><th>Type</th><th>Detail</th><th>Since</th><th></th></tr></thead>
     <tbody>
-    {% for r in g.rows %}
+    {% for r in ty.rows %}
     <tr data-reason="{{ g.key }}"><td class="ref-cell"><a href="/ui/tickets/{{ r.ref }}">{{ r.ref }}</a> {{ r.title }}</td><td class="mono-cell">{{ r.type }}</td><td>{{ r.detail }}</td><td class="time">{{ r.since | minute }}</td><td class="num"><a href="/ui/tickets/{{ r.ref }}">{% if g.key == "verdict" %}Decide →{% else %}Open →{% endif %}</a></td></tr>
     {% endfor %}
     </tbody>
   </table>
   </div>
+  {% if ty.more %}<p class="more"><a href="/ui/tickets?status={{ ty.status }}&amp;type={{ ty.type }}">{{ ty.more }} more {{ ty.type }} →</a></p>{% endif %}
+  {% endfor %}
   </div>
   {% endif %}{% endfor %}
   {% if not needs_you.total %}<p class="empty">Nothing is waiting on you.</p>{% endif %}

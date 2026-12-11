@@ -157,25 +157,33 @@ NEEDS_YOU_GROUPS = (
 )
 
 
+NEEDS_YOU_SHOWN = 25  # rows shown per ticket type within a group
+
+
 def _needs_you(principal: Principal, window: list | None = None) -> dict:
     """Every ticket waiting on a person, grouped by why: a run awaiting a
     verdict or a machine check (status in_review), a ticket out of attempts
     (needs_human), a blocked ticket. ``window``: recent events, for the
     reason of a needs_human ticket."""
     store = runtime.get_store()
-    in_review = ticket_service.list_tickets(store, principal,
-                                            {"statuses": ["in_review"]}, 200,
-                                            None)["items"]
-    awaiting_check = run_service.list_runs(store, principal, None, None, None,
-                                           None, None, None, "check", 200,
-                                           None)["items"]
-    awaiting_verdict = run_service.list_runs(store, principal, None, None,
-                                             None, None, None, None, "verdict",
-                                             200, None)["items"]
-    stuck = ticket_service.list_tickets(store, principal,
-                                        {"statuses": ["needs_human",
-                                                      "blocked"]}, 200,
-                                        None)["items"]
+
+    def every(page):  # follow next_cursor: the count must be the real one
+        items, cursor = [], None
+        while True:
+            out = page(cursor)
+            items.extend(out["items"])
+            cursor = out.get("next_cursor")
+            if not cursor:
+                return items
+
+    in_review = every(lambda c: ticket_service.list_tickets(
+        store, principal, {"statuses": ["in_review"]}, 200, c))
+    awaiting_check = every(lambda c: run_service.list_runs(
+        store, principal, None, None, None, None, None, None, "check", 200, c))
+    awaiting_verdict = every(lambda c: run_service.list_runs(
+        store, principal, None, None, None, None, None, None, "verdict", 200, c))
+    stuck = every(lambda c: ticket_service.list_tickets(
+        store, principal, {"statuses": ["needs_human", "blocked"]}, 200, c))
     check_ids = {r["ticket_id"] for r in awaiting_check}
     confidence = {r["ticket_id"]: r.get("confidence") for r in awaiting_verdict}
     newest_by_ref = {e["ticket_ref"]: e for e in (window or [])}
@@ -191,7 +199,8 @@ def _needs_you(principal: Principal, window: list | None = None) -> dict:
         else:
             continue
         rows[key].append({"ref": t["ref"], "title": t["title"], "type": t["type"],
-                          "since": t["updated_at"], "detail": detail})
+                          "status": t["status"], "since": t["updated_at"],
+                          "detail": detail})
     for t in stuck:
         key = "blocked" if t["status"] == "blocked" else "timed_out"
         reason = t["blocked_reason"]
@@ -199,10 +208,21 @@ def _needs_you(principal: Principal, window: list | None = None) -> dict:
             e = newest_by_ref.get(t["ref"])
             reason = e["kind"] if e is not None else ""
         rows[key].append({"ref": t["ref"], "title": t["title"], "type": t["type"],
-                          "since": t["updated_at"], "detail": reason})
-    groups = [{"key": key, "label": label, "hint": hint, "rows": rows[key]}
-              for key, label, hint in NEEDS_YOU_GROUPS]
-    return {"groups": groups, "total": sum(len(g["rows"]) for g in groups)}
+                          "status": t["status"], "since": t["updated_at"],
+                          "detail": reason})
+    groups = []
+    for key, label, hint in NEEDS_YOU_GROUPS:
+        by_type: dict = {}
+        for r in sorted(rows[key], key=lambda r: r["since"]):
+            by_type.setdefault(r["type"], []).append(r)
+        # smallest type first, so a handful of tickets is never buried
+        types = [{"type": ty, "count": len(rs), "rows": rs[:NEEDS_YOU_SHOWN],
+                  "more": max(len(rs) - NEEDS_YOU_SHOWN, 0),
+                  "status": rs[0]["status"]}
+                 for ty, rs in sorted(by_type.items(), key=lambda kv: (len(kv[1]), kv[0]))]
+        groups.append({"key": key, "label": label, "hint": hint,
+                       "count": len(rows[key]), "types": types})
+    return {"groups": groups, "total": sum(g["count"] for g in groups)}
 
 
 def _activity(principal: Principal) -> dict:

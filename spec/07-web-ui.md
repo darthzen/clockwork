@@ -60,7 +60,7 @@ form, with the text "Copy this token now. It cannot be shown again."
 
 | block | rows | columns |
 |---|---|---|
-| Needs you | every ticket waiting on a person (D28), in four groups: **Verdict** (an `in_review` ticket whose run awaits a verdict), **Machine check** (an `in_review` ticket whose run awaits a check result), **Timed out or failed** (`needs_human`), **Blocked** (`blocked`); an empty group is not shown | ref, title, type, detail (the run's confidence; "then a verdict"; `blocked_reason` or the last event), since |
+| Needs you | every ticket waiting on a person (D28), in four groups: **Verdict** (an `in_review` ticket whose run awaits a verdict), **Machine check** (an `in_review` ticket whose run awaits a check result), **Timed out or failed** (`needs_human`), **Blocked** (`blocked`); an empty group is not shown. Counts cover every such ticket, not one page. Within a group, rows are split by ticket type, smallest type first; each type shows its 25 oldest rows and links to the Tickets list for the rest | ref, title, type, detail (the run's confidence; "then a verdict"; `blocked_reason` or the last event), since |
 | Running | every run in state `running` in visible projects, oldest first | ticket ref and title, agent, model, started, seconds since last heartbeat, tokens so far, cost so far |
 | Recent events | the 50 newest events | time, ticket ref, kind, actor, one-line summary of `detail` |
 

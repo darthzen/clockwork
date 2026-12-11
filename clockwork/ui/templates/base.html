@@ -15,7 +15,7 @@
     <span class="brand"><svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="9"></circle><path d="M12 7v5l3 2"></path></svg>Clockwork</span>
     <div class="links">
       {% for href, text in [("/ui/activity", "Activity"), ("/ui/tickets", "Tickets"), ("/ui/costs", "Costs"), ("/ui/agents", "Agents"), ("/ui/endpoints", "Endpoints"), ("/ui/projects", "Projects")] %}
-      <a href="{{ href }}"{% if path == href or path.startswith(href + "/") %} class="current" aria-current="page"{% endif %}>{{ text }}</a>
+      <a href="{{ href }}"{% if path == href or path.startswith(href + "/") %} class="current" aria-current="page"{% endif %}>{{ text }}{% if href == "/ui/activity" and nav_needs_you %} <span class="nav-count" title="{{ nav_needs_you }} waiting on you">{{ nav_needs_you }}</span>{% endif %}</a>
       {% endfor %}
       {% if show_users %}<a href="/ui/users"{% if path.startswith("/ui/users") %} class="current" aria-current="page"{% endif %}>Users</a>{% endif %}
       <a href="/ui/tokens"{% if path.startswith("/ui/tokens") %} class="current" aria-current="page"{% endif %}>Tokens</a>

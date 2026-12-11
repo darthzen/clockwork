@@ -22,7 +22,7 @@ T0 = datetime(2026, 12, 1, 12, 0, 0, tzinfo=timezone.utc)
 STATUSES = ["open", "in_progress", "in_review", "blocked", "done",
             "needs_human", "cancelled"]
 
-HEADINGS = ["Running", "Waiting for review", "Needs attention", "Recent events"]
+HEADINGS = ["Needs you", "Running", "Recent events"]
 
 
 @pytest.fixture(autouse=True)
@@ -397,30 +397,34 @@ def test_ac_79_waiting_for_review(client, store, new_user, new_agent,
     a7 = new_agent()
     run7 = claim(client, a7, t7)
     complete(client, a7, run7)
-    b = block(page(client, member, "/ui/activity"), "review")
-    assert refs(b) == {"VIS-002", "VIS-006", "VIS-007", "OTH-002"}
+    b = block(page(client, member, "/ui/activity"), "needs-you")
     rows = b.split("<tr")
-    row6 = next(r for r in rows if "VIS-002" in r)
-    assert '<td class="waiting">verdict</td>' in row6
-    assert "VIS review" in row6
-    row6 = next(r for r in rows if "VIS-006" in r)
-    assert '<td class="waiting">check, verdict</td>' in row6
-    row7 = next(r for r in rows if "VIS-007" in r)
-    assert '<td class="waiting">check</td>' in row7
+    def reason(ref):
+        row = next(r for r in rows if ref in r)
+        return re.search(r'data-reason="(\w+)"', row).group(1), row
+    key, row = reason("VIS-002")
+    assert key == "verdict" and "VIS review" in row and "Decide" in row
+    assert reason("OTH-002")[0] == "verdict"
+    key, row = reason("VIS-006")
+    assert key == "check" and "then a verdict" in row
+    key, row = reason("VIS-007")
+    assert key == "check" and "then a verdict" not in row
+    assert "<h3>Verdict" in b and "<h3>Machine check" in b
 
 
 def test_ac_79_needs_attention(client, store, new_user, new_agent,
                                new_project, new_ticket):
     s = scene(client, store, new_user, new_agent, new_project, new_ticket)
-    b = block(page(client, s["member"], "/ui/activity"), "attention")
-    assert refs(b) == {"VIS-003", "VIS-004", "OTH-003", "OTH-004"}
+    b = block(page(client, s["member"], "/ui/activity"), "needs-you")
+    assert refs(b) == {"VIS-002", "OTH-002", "VIS-003", "VIS-004", "OTH-003", "OTH-004"}
     rows = b.split("<tr")
     row3 = next(r for r in rows if "VIS-003" in r)
-    assert "needs_human" in row3
+    assert 'data-reason="timed_out"' in row3
     assert "VIS human" in row3
     row4 = next(r for r in rows if "VIS-004" in r)
-    assert "blocked" in row4
+    assert 'data-reason="blocked"' in row4
     assert "VIS reason text" in row4
+    assert "<h3>Timed out or failed" in b and "<h3>Blocked" in b
 
 
 def test_ac_79_recent_events(client, store, new_user, new_agent,
@@ -463,9 +467,8 @@ def test_ac_79_hidden_project(client, store, new_user, new_agent,
     text = page(client, owner, "/ui/activity")
     b = block(text, "running")
     assert "HID-001" in b
-    b = block(text, "review")
+    b = block(text, "needs-you")
     assert "HID-002" in b
-    b = block(text, "attention")
     assert "HID-003" in b
     assert "HID-004" in b
     nobody = new_user(role="none")
@@ -488,7 +491,7 @@ def test_ac_79_empty(client, new_user):
         assert marker in text, marker
         positions.append(text.index(marker))
     assert positions == sorted(positions)
-    for section_id in ("running", "review", "attention", "events"):
+    for section_id in ("needs-you", "running", "events"):
         assert '<section id="' + section_id + '">' in text, section_id
     assert refs(text) == set()
 
@@ -698,7 +701,7 @@ def test_ac_81_activity_fragment_is_the_page_markup(client, store, new_user,
     assert frag.strip() != ""
     assert frag.strip() in full
     assert "VIS-001" in frag
-    for section_id in ("running", "review", "attention", "events"):
+    for section_id in ("needs-you", "running", "events"):
         assert '<section id="' + section_id + '">' in frag, section_id
     for needle in ("<html", "<nav", "<form", "<script"):
         assert needle not in frag, needle
@@ -837,3 +840,15 @@ def test_ac_81_pages_write_nothing(client, store, new_user, new_agent,
     r = client.get("/api/v1/tickets/VIS-001", headers=member["headers"])
     assert r.status_code == 200, r.text[:300]
     assert r.json()["updated_at"] == u
+
+
+def test_needs_you_nav_count(client, store, new_user, new_agent, new_project,
+                             new_ticket):
+    s = scene(client, store, new_user, new_agent, new_project, new_ticket)
+    member = s["member"]
+    text = page(client, member, "/ui/tickets")
+    total = block(page(client, member, "/ui/activity"), "needs-you").count("<tr data-reason=")
+    assert total == 6
+    assert re.search(r'Activity <span class="nav-count"[^>]*>6</span>', text)
+    nobody = new_user(role="none")
+    assert 'class="nav-count"' not in page(client, nobody, "/ui/tickets")

@@ -47,6 +47,8 @@ CREATE TABLE projects (
     next_ticket_number       integer NOT NULL DEFAULT 1,
     default_requires_verdict boolean NOT NULL DEFAULT true,
     -- record_only_types jsonb NOT NULL DEFAULT '[]' is added by migration 0003 (D27), as the last column
+    -- ai_review jsonb NOT NULL DEFAULT '{}' is added by migration 0004 (D29), after it; runs gain
+    -- handoff_reason text, handed_off_by text, handed_off_at timestamptz (0004) after confidence
     default_min_tier         integer NOT NULL DEFAULT 2 CHECK (default_min_tier BETWEEN 1 AND 4),
     default_max_attempts     integer NOT NULL DEFAULT 5 CHECK (default_max_attempts BETWEEN 1 AND 20),
     created_by               text NOT NULL,
@@ -491,6 +493,7 @@ is appended in addition to another. `created_by` is the actor.
 | `run_abandoned` | the run | `status_from`, `status_to`, `timeout_count` |
 | `check_recorded` | the run | `check_result_id`, `passed`, `status_from`, `status_to`, `attempt_count` |
 | `verdict_recorded` | the run | `verdict_id`, `passed`, `score`, `status_from`, `status_to`, `attempt_count` |
+| `handed_off` | the run | `reason` (first 500 characters) |
 | `escalated` | the run that caused it | `min_tier_from`, `min_tier_to` |
 | `reopened` | null | `status_from`, `status_to` |
 | `cancelled` | the released run, or null | `status_from`, `status_to` |

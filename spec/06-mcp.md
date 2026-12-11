@@ -110,6 +110,7 @@ to `None` and are then left out of the service call.
 | `list_runs` | `ticket_id`, `agent_id`, `state`, `awaiting`, `limit`, `cursor`, all optional | `GET /runs` | List runs. Use awaiting=verdict or awaiting=check to find runs waiting for you. |
 | `get_run` | `run_id` | `GET /runs/{id}` | Get one run with its result summary, artifacts, usage and signals. |
 | `record_check_result` | `run_id`, `exit_code`; optional `output_tail` | `POST /runs/{id}/check-result` | Record the exit code of the machine check you executed for a run. |
+| `hand_off_run` | `run_id`, `reason` | `POST /runs/{id}/handoff` | Hand a run you were asked to review to a person instead of deciding it yourself, and say why. The ticket stays in review and shows your reason. |
 | `record_verdict` | `run_id`, `passed`; optional `score`, `notes` | `POST /runs/{id}/verdict` | Record your independent verdict on a run: whether it meets the ticket's acceptance criteria. Leave score out to use the run's own confidence; give a score from 0 to 100 only when you have your own. |
 | `get_cost_report` | `group_by`; optional `date_from`, `date_to`, `project_id` | `GET /reports/cost` | Get cost and quality figures grouped by the dimensions in group_by, for example "model". |
 | `list_events` | `after`, `project_id`, `limit`, all optional | `GET /events` | List what changed since event number `after`. |

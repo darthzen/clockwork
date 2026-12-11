@@ -126,3 +126,23 @@ def record_verdict(store, principal, run_id: str, passed: bool,
         return {"verdict": present.verdict(row),
                 "ticket": tickets.ticket_object(tx, updated),
                 "run": tickets.run_objects(tx, [run])[0]}
+
+
+def hand_off(store, principal, run_id: str, reason: str) -> dict:
+    """POST /runs/{id}/handoff (D29). A verifier (not the run's own agent) or a
+    member hands a run awaiting a verdict to a person, saying why. The ticket
+    stays in review; the reason shows wherever the owner looks."""
+    with store.transaction(principal.ref) as tx:
+        ticket, run = _load_signal(tx, principal, run_id, "verifier")
+        if not run["requires_verdict"] or tx.get("verdicts", {"run_id": run["id"]}) is not None:
+            raise ApiError("not_in_review", "The run does not await a verdict.",
+                           {"status": ticket["status"]})
+        if run.get("handoff_reason") is not None:
+            raise ApiError("handoff_exists", "The run was already handed off.")
+        run = tx.update("runs", {"id": run["id"]}, {
+            "handoff_reason": reason, "handed_off_by": principal.ref,
+            "handed_off_at": tx.now})
+        tx.append_event(ticket, "handed_off", run_id=run["id"],
+                        detail={"reason": reason[:500]})
+        return {"ticket": tickets.ticket_object(tx, ticket),
+                "run": tickets.run_objects(tx, [run])[0]}

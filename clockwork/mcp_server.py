@@ -16,7 +16,8 @@ from clockwork.services import projects as project_service
 from clockwork.services import reports as report_service
 from clockwork.schemas import (BlockBody, CheckResultBody, ClaimNextBody,
                                CommentBody, CompleteBody, FailBody, ReleaseBody,
-                               TicketCreateBody, VerdictBody)
+                               TicketCreateBody, VerdictBody,
+                               HandoffBody)
 from clockwork.services import runs as run_service
 from clockwork.services import signals as signal_service
 from clockwork.services import tickets as ticket_service
@@ -190,6 +191,12 @@ def record_verdict(run_id: str, passed: StrictBool, ctx: Context,
                    notes: str | None = None) -> dict:
     """Record your independent verdict on a run: whether it meets the ticket's acceptance criteria. Leave score out to use the run's own confidence; give a score from 0 to 100 only when you have your own."""
     return call(ctx, _checked, signal_service.record_verdict, VerdictBody, {"passed": passed, "score": score, "notes": notes}, run_id)
+
+
+@mcp.tool()
+def hand_off_run(run_id: str, reason: str, ctx: Context) -> dict:
+    """Hand a run you were asked to review to a person instead of deciding it yourself, and say why. The ticket stays in review and shows your reason."""
+    return call(ctx, _checked, signal_service.hand_off, HandoffBody, {"reason": reason}, run_id)
 
 
 @mcp.tool()

@@ -42,7 +42,8 @@ RUN_KEYS = ["id", "ticket_id", "agent_id", "endpoint_id", "tier", "state",
             "inference_time_s", "throughput_tps", "shadow_cost_per_mtok",
             "rounds", "error", "success_claimed", "result_summary", "artifacts",
             "release_reason", "started_at", "finished_at", "created_by",
-            "created_at", "updated_by", "updated_at", "confidence", "ticket_ref",
+            "created_at", "updated_by", "updated_at", "confidence", "handoff_reason",
+            "handed_off_by", "handed_off_at", "ticket_ref",
             "agent_name", "check_result", "verdict"]
 
 
@@ -317,6 +318,7 @@ EXPECTED_DOCS = {
     'list_runs': 'List runs. Use awaiting=verdict or awaiting=check to find runs waiting for you.',
     'get_run': 'Get one run with its result summary, artifacts, usage and signals.',
     'record_check_result': 'Record the exit code of the machine check you executed for a run.',
+    'hand_off_run': "Hand a run you were asked to review to a person instead of deciding it yourself, and say why. The ticket stays in review and shows your reason.",
     'record_verdict': "Record your independent verdict on a run: whether it meets the ticket's acceptance criteria. Leave score out to use the run's own confidence; give a score from 0 to 100 only when you have your own.",
     'get_cost_report': 'Get cost and quality figures grouped by the dimensions in group_by, for example "model".',
     'list_events': 'List what changed since event number `after`.',
@@ -349,6 +351,7 @@ EXPECTED_ARGS = {
     "get_run": (frozenset({"run_id"}), frozenset()),
     "record_check_result": (frozenset({"run_id", "exit_code"}),
                             frozenset({"output_tail"})),
+    "hand_off_run": (frozenset({"run_id", "reason"}), frozenset()),
     "record_verdict": (frozenset({"run_id", "passed"}),
                        frozenset({"score", "notes"})),
     "get_cost_report": (frozenset({"group_by"}),
@@ -428,12 +431,12 @@ def mcp_err(port, headers, tool, code, **args):
 # --- AC-74: the tool list ----------------------------------------------------
 
 
-def test_ac_74_eighteen_names(client, mcp_port, new_user):
+def test_ac_74_nineteen_names(client, mcp_port, new_user):
     owner = new_user(role="owner")
     worker = api_agent(client, owner)
     names = [t.name for t in mcp_tools(mcp_port, bearer(worker))]
-    assert len(names) == 18
-    assert len(set(names)) == 18
+    assert len(names) == 19
+    assert len(set(names)) == 19
     assert set(names) == set(EXPECTED_DOCS)
 
 

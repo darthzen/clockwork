@@ -77,6 +77,7 @@ Project body:
 | `status` | string | not accepted on create | PATCH only; one of the project statuses |
 | `default_requires_verdict` | boolean | optional, default true | D12 |
 | `record_only_types` | array of ticket types, at most 20 | PATCH only; stored sorted and de-duplicated; default empty | D27 |
+| `ai_review` | object: ticket type → `{"reviewer": verifier agent name, "human_at_or_below": 0-100}`, at most 20 types | PATCH only; replaces the whole object; each reviewer must be an existing verifier agent, else 422 `validation_failed`; default empty | D29 |
 | `default_min_tier` | integer | optional, default 2 | D14 |
 | `default_max_attempts` | integer | optional, default 5 | D14 |
 
@@ -205,6 +206,7 @@ Behaviour:
 | endpoint | who | request | success | specific errors |
 |---|---|---|---|---|
 | `POST /runs/{id}/check-result` | runner, member+ | `{"exit_code": integer, "output_tail": string or absent}` | 201 `{"check_result": check result, "ticket": ticket, "run": run}` | 403 `self_verification`; 409 `not_in_review`, `check_not_defined`, `check_exists` |
+| `POST /runs/{id}/handoff` | verifier, member+ | `{"reason": string, 1-2000}` | 200 `{"ticket": ticket, "run": run}`; the ticket stays `in_review`, the run records `handoff_reason`, `handed_off_by`, `handed_off_at`, and a `handed_off` event is appended (D29) | 403 `self_verification`; 409 `not_in_review` (no verdict awaited), `handoff_exists` |
 | `POST /runs/{id}/verdict` | verifier, member+ | `{"passed": boolean, "score": number or absent, "notes": string or absent}`; an absent or null score takes the run's `confidence` (D26) | 201 `{"verdict": verdict, "ticket": ticket, "run": run}` | 403 `self_verification`; 409 `not_in_review`, `verdict_exists` |
 
 - The runner or verifier is the authenticated principal. No request field names it (D13).

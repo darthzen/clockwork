@@ -82,6 +82,18 @@ def patch_project(store, principal, project_id: str, changes: dict) -> dict:
             values["default_max_attempts"] = changes["default_max_attempts"]
         if "record_only_types" in changes:
             values["record_only_types"] = sorted(set(changes["record_only_types"]))
+        if "ai_review" in changes:
+            rules = {}
+            for type_, rule in sorted(changes["ai_review"].items()):
+                reviewer = tx.get("agents", {"name": rule["reviewer"]})
+                if reviewer is None or reviewer["role"] != "verifier":
+                    raise ApiError("validation_failed",
+                                   "An AI reviewer must be a verifier agent.",
+                                   {"fields": ["ai_review"], "type": type_,
+                                    "reviewer": rule["reviewer"]})
+                rules[type_] = {"reviewer": rule["reviewer"],
+                                "human_at_or_below": float(rule["human_at_or_below"])}
+            values["ai_review"] = rules
         row = tx.update("projects", {"id": p["id"]}, values)
         return project(row)
 

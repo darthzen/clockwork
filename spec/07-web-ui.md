@@ -57,15 +57,16 @@ form, with the text "Copy this token now. It cannot be shown again."
 
 ### 7.3 The main views
 
-**Activity** answers "what is going on right now". Three blocks, top to bottom:
+**Activity** answers "what is going on right now". Four blocks, top to bottom:
 
 | block | rows | columns |
 |---|---|---|
-| Needs you | every ticket waiting on a person (D28), in four groups: **Verdict** (an `in_review` ticket whose run awaits a verdict), **Machine check** (an `in_review` ticket whose run awaits a check result), **Timed out or failed** (`needs_human`), **Blocked** (`blocked`); an empty group is not shown. Counts cover every such ticket, not one page. Within a group, rows are split by ticket type, smallest type first; each type shows its 25 oldest rows and links to the Tickets list for the rest | ref, title, type, detail (the run's confidence; "then a verdict"; `blocked_reason` or the last event), since |
+| Needs you | every ticket waiting on a person (D28, D29), in groups: **Verdict** (an `in_review` run awaiting a verdict whose grade, the run's `confidence`, is at or below its type's `ai_review` threshold, whose type has no AI reviewer, that reported no grade, or that an AI reviewer handed off), **Timed out or failed** (`needs_human`), **Blocked** (`blocked`); an empty group is not shown. Counts cover every such ticket, not one page. Within a group, rows are split by ticket type, smallest type first; each type shows its 25 oldest rows and links to the Tickets list for the rest | ref, title, type, why it came to you (e.g. "Grade 65 ≤ 75; autoapprove passes only above 75", "No AI reviewer for render", "Handed to you by autoapprove: …"), since |
+| AI review | what waits on an AI reviewer or a machine: **AI reviewer** (graded above the threshold, no verdict yet), **Machine check** (awaiting a check result); same layout | ref, title, type, detail ("Grade 82 > 75; waiting on autoapprove"; "then a verdict"), since |
 | Running | every run in state `running` in visible projects, oldest first | ticket ref and title, agent, model, started, seconds since last heartbeat, tokens so far, cost so far |
 | Recent events | the 50 newest events | time, ticket ref, kind, actor, one-line summary of `detail` |
 
-The nav's Activity link carries the Needs you count on every page when it is above zero.
+The nav's Activity link carries the Needs you count (not AI review) on every page when it is above zero.
 
 A heartbeat age above 60 seconds is highlighted.
 

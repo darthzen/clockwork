@@ -397,7 +397,8 @@ def test_ac_79_waiting_for_review(client, store, new_user, new_agent,
     a7 = new_agent()
     run7 = claim(client, a7, t7)
     complete(client, a7, run7)
-    b = block(page(client, member, "/ui/activity"), "needs-you")
+    text = page(client, member, "/ui/activity")
+    b = block(text, "needs-you") + block(text, "ai-review")
     rows = b.split("<tr")
     def reason(ref):
         row = next(r for r in rows if ref in r)
@@ -409,7 +410,9 @@ def test_ac_79_waiting_for_review(client, store, new_user, new_agent,
     assert key == "check" and "then a verdict" in row
     key, row = reason("VIS-007")
     assert key == "check" and "then a verdict" not in row
-    assert "<h3>Verdict" in b and "<h3>Machine check" in b
+    assert "<h3>Verdict" in block(text, "needs-you")
+    assert "<h3>Machine check" in block(text, "ai-review")
+    assert "No AI reviewer for task" in block(text, "needs-you")
 
 
 def test_ac_79_needs_attention(client, store, new_user, new_agent,
@@ -925,3 +928,104 @@ def test_layout_toggle_returns_only_to_the_tickets_list(client, new_user):
                        headers=ui(member), follow_redirects=False)
         assert r.headers["location"] == "/ui/tickets", back
     to_login(client.get("/ui/layout", params={"to": "board"}, follow_redirects=False))
+
+
+# --- D29: AI review vs needs you ------------------------------------------------------
+
+_VERIFIERS = iter(range(1, 1000))
+
+
+def _verifier(client, owner):
+    """A verifier agent with a token, made through the API."""
+    name = "d29-reviewer-{}".format(next(_VERIFIERS))
+    r = client.post("/api/v1/agents", headers=owner["headers"],
+                    json={"name": name, "role": "verifier"})
+    assert r.status_code == 201, r.text
+    aid = r.json()["id"]
+    r = client.post("/api/v1/auth/tokens", headers=owner["headers"],
+                    json={"principal": "agent:" + aid, "name": "t"})
+    assert r.status_code == 201, r.text
+    token = r.json()["token"]
+    return {"id": aid, "name": name, "headers": {"Authorization": "Bearer " + token}}
+
+
+def test_d29_ai_review_routes_by_grade_and_hand_off(client, store, new_user, new_agent,
+                                                   new_project, new_ticket):
+    owner = new_user(role="owner")
+    p = new_project(key="AIR")
+    reviewer = _verifier(client, owner)
+    rname = reviewer["name"]
+    r = client.patch("/api/v1/projects/AIR", headers=owner["headers"],
+                     json={"ai_review": {"canon": {"reviewer": rname, "human_at_or_below": 75}}})
+    assert r.status_code == 200, r.text
+    assert r.json()["ai_review"] == {"canon": {"reviewer": rname, "human_at_or_below": 75.0}}
+    worker = new_agent()
+    bad = client.patch("/api/v1/projects/AIR", headers=owner["headers"],
+                       json={"ai_review": {"canon": {"reviewer": agent_name(client, owner, worker),
+                                                     "human_at_or_below": 75}}})
+    assert bad.status_code == 422, bad.text
+
+    def run_with(title, type_, confidence):
+        t = new_ticket(p, title=title, type=type_, requires_verdict=True)
+        a = new_agent()
+        run = claim(client, a, t)
+        body = {"result_summary": "done"}
+        if confidence is not None:
+            body["confidence"] = confidence
+        rr = client.post("/api/v1/runs/{}/complete".format(run["id"]),
+                         headers=a["headers"], json=body)
+        assert rr.status_code == 200, rr.text
+        return t, run, a
+
+    high, _, _ = run_with("canon high", "canon", 82)
+    low, _, _ = run_with("canon low", "canon", 65)
+    edge, _, _ = run_with("canon edge", "canon", 75)
+    nograde, _, _ = run_with("canon none", "canon", None)
+    other, _, _ = run_with("render any", "render", 90)
+    handed, hrun, hagent = run_with("canon handed", "canon", 95)
+
+    # the run's own agent may not hand off; the reviewer may, once
+    r = client.post("/api/v1/runs/{}/handoff".format(hrun["id"]), headers=hagent["headers"],
+                    json={"reason": "x"})
+    assert r.status_code == 403, r.text
+    r = client.post("/api/v1/runs/{}/handoff".format(hrun["id"]), headers=reviewer["headers"],
+                    json={"reason": "hands look wrong in the quote"})
+    assert r.status_code == 200, r.text
+    assert r.json()["run"]["handoff_reason"] == "hands look wrong in the quote"
+    assert r.json()["ticket"]["status"] == "in_review"
+    r = client.post("/api/v1/runs/{}/handoff".format(hrun["id"]), headers=reviewer["headers"],
+                    json={"reason": "again"})
+    assert r.status_code == 409, r.text
+
+    text = page(client, owner, "/ui/activity")
+    you, ai = block(text, "needs-you"), block(text, "ai-review")
+    assert refs(ai) == {high["ref"]}
+    assert "Grade 82 &gt; 75; waiting on " + rname in ai
+    for t, why in ((low, "Grade 65 ≤ 75"), (edge, "Grade 75 ≤ 75"),
+                   (nograde, "No grade reported"), (other, "No AI reviewer for render"),
+                   (handed, "Handed to you by " + rname + " (grade 95): hands look wrong")):
+        row = next(x for x in you.split("<tr") if t["ref"] in x)
+        assert why in html.unescape(row), (t["ref"], row)
+    assert re.search(r'Activity <span class="nav-count"[^>]*>5</span>', text)
+
+    # the reviewer passes the high one: it leaves both lists
+    r = client.post("/api/v1/runs/{}/verdict".format(
+        client.get("/api/v1/tickets/" + high["ref"], headers=owner["headers"]).json()["claimant_run_id"]),
+        headers=reviewer["headers"], json={"passed": True})
+    assert r.status_code == 201, r.text
+    text = page(client, owner, "/ui/activity")
+    assert high["ref"] not in block(text, "needs-you") + block(text, "ai-review")
+
+
+def test_d29_project_page_edits_ai_review(client, new_user, new_agent, new_project):
+    owner = new_user(role="owner")
+    new_project(key="AIE")
+    rname = _verifier(client, owner)["name"]
+    r = client.post("/ui/projects/AIE/edit", headers=ui(owner), follow_redirects=False,
+                    data={"description": "", "ai_review": "canon={}:75".format(rname),
+                          "next": "/ui/projects/AIE"})
+    assert r.status_code == 303, r.text
+    got = client.get("/api/v1/projects/AIE", headers=owner["headers"]).json()["ai_review"]
+    assert got == {"canon": {"reviewer": rname, "human_at_or_below": 75.0}}
+    t = page(client, owner, "/ui/projects/AIE")
+    assert "canon → {}, you decide at or below 75".format(rname) in html.unescape(t)

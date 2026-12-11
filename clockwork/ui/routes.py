@@ -148,22 +148,67 @@ def logout(request: Request):
     return response
 
 
+NEEDS_YOU_SHOWN = 25  # rows shown per ticket type within a group
+
+# D28/D29: what waits on a person, and what waits on an AI reviewer or a
+# machine. Only NEEDS_YOU is counted in the nav.
 NEEDS_YOU_GROUPS = (
-    ("verdict", "Verdict", "A run is done and waits for a person to pass or fail it."),
-    ("check", "Machine check", "A run is done and waits for its machine check result."),
+    ("verdict", "Verdict",
+     "Your decision: the AI grade is at or below the threshold, no AI reviews "
+     "this type, the run reported no grade, or the AI handed it to you."),
     ("timed_out", "Timed out or failed",
      "Runs timed out or failed until the ticket ran out of attempts (needs human)."),
     ("blocked", "Blocked", "The ticket is blocked."),
 )
+AI_REVIEW_GROUPS = (
+    ("ai", "AI reviewer", "Graded above the threshold; the AI reviewer decides."),
+    ("check", "Machine check", "A run is done and waits for its machine check result."),
+)
 
 
-NEEDS_YOU_SHOWN = 25  # rows shown per ticket type within a group
+def _route_verdict(rule: dict | None, run: dict, type_: str) -> tuple[str, str]:
+    """D29: (group, why) for a run awaiting a verdict."""
+    c = run.get("confidence")
+    grade = "" if c is None else "{:g}".format(c)
+    if run.get("handoff_reason"):
+        who = (run.get("handed_off_by") or "").split(":", 1)[-1]
+        if rule is not None and run.get("handed_off_by", "").startswith("agent:"):
+            who = rule["reviewer"]
+        return "verdict", "Handed to you by {}{}: {}".format(
+            who, " (grade {})".format(grade) if grade else "", run["handoff_reason"])
+    if rule is None:
+        return "verdict", "No AI reviewer for {}{}".format(
+            type_, "; confidence {}".format(grade) if grade else "")
+    limit = "{:g}".format(rule["human_at_or_below"])
+    if c is None:
+        return "verdict", "No grade reported; {} needs one above {}".format(
+            rule["reviewer"], limit)
+    if c <= rule["human_at_or_below"]:
+        return "verdict", "Grade {} ≤ {}; {} passes only above {}".format(
+            grade, limit, rule["reviewer"], limit)
+    return "ai", "Grade {} > {}; waiting on {}".format(grade, limit, rule["reviewer"])
+
+
+def _grouped(spec, rows: dict) -> tuple[list, int]:
+    groups = []
+    for key, label, hint in spec:
+        by_type: dict = {}
+        for r in sorted(rows[key], key=lambda r: r["since"]):
+            by_type.setdefault(r["type"], []).append(r)
+        # smallest type first, so a handful of tickets is never buried
+        types = [{"type": ty, "count": len(rs), "rows": rs[:NEEDS_YOU_SHOWN],
+                  "more": max(len(rs) - NEEDS_YOU_SHOWN, 0),
+                  "status": rs[0]["status"]}
+                 for ty, rs in sorted(by_type.items(), key=lambda kv: (len(kv[1]), kv[0]))]
+        groups.append({"key": key, "label": label, "hint": hint,
+                       "count": len(rows[key]), "types": types})
+    return groups, sum(g["count"] for g in groups)
 
 
 def _needs_you(principal: Principal, window: list | None = None) -> dict:
-    """Every ticket waiting on a person, grouped by why: a run awaiting a
-    verdict or a machine check (status in_review), a ticket out of attempts
-    (needs_human), a blocked ticket. ``window``: recent events, for the
+    """Every ticket waiting on someone, split into what needs a person
+    (``groups``, ``total``) and what waits on an AI reviewer or a machine
+    check (``ai_groups``, ``ai_total``). ``window``: recent events, for the
     reason of a needs_human ticket."""
     store = runtime.get_store()
 
@@ -184,18 +229,19 @@ def _needs_you(principal: Principal, window: list | None = None) -> dict:
         store, principal, None, None, None, None, None, None, "verdict", 200, c))
     stuck = every(lambda c: ticket_service.list_tickets(
         store, principal, {"statuses": ["needs_human", "blocked"]}, 200, c))
+    rules = {p["id"]: (p.get("ai_review") or {}) for p in project_service.list_projects(
+        store, principal, None, 200, None)["items"]}
     check_ids = {r["ticket_id"] for r in awaiting_check}
-    confidence = {r["ticket_id"]: r.get("confidence") for r in awaiting_verdict}
+    verdict_runs = {r["ticket_id"]: r for r in awaiting_verdict}
     newest_by_ref = {e["ticket_ref"]: e for e in (window or [])}
-    rows: dict = {key: [] for key, _, _ in NEEDS_YOU_GROUPS}
+    rows: dict = {key: [] for key, _, _ in NEEDS_YOU_GROUPS + AI_REVIEW_GROUPS}
     for t in in_review:
         if t["id"] in check_ids:
             key = "check"
             detail = "then a verdict" if t["requires_verdict"] else ""
-        elif t["id"] in confidence:
-            key = "verdict"
-            c = confidence[t["id"]]
-            detail = "" if c is None else "confidence {:g}".format(c)
+        elif t["id"] in verdict_runs:
+            rule = rules.get(t["project_id"], {}).get(t["type"])
+            key, detail = _route_verdict(rule, verdict_runs[t["id"]], t["type"])
         else:
             continue
         rows[key].append({"ref": t["ref"], "title": t["title"], "type": t["type"],
@@ -210,19 +256,10 @@ def _needs_you(principal: Principal, window: list | None = None) -> dict:
         rows[key].append({"ref": t["ref"], "title": t["title"], "type": t["type"],
                           "status": t["status"], "since": t["updated_at"],
                           "detail": reason})
-    groups = []
-    for key, label, hint in NEEDS_YOU_GROUPS:
-        by_type: dict = {}
-        for r in sorted(rows[key], key=lambda r: r["since"]):
-            by_type.setdefault(r["type"], []).append(r)
-        # smallest type first, so a handful of tickets is never buried
-        types = [{"type": ty, "count": len(rs), "rows": rs[:NEEDS_YOU_SHOWN],
-                  "more": max(len(rs) - NEEDS_YOU_SHOWN, 0),
-                  "status": rs[0]["status"]}
-                 for ty, rs in sorted(by_type.items(), key=lambda kv: (len(kv[1]), kv[0]))]
-        groups.append({"key": key, "label": label, "hint": hint,
-                       "count": len(rows[key]), "types": types})
-    return {"groups": groups, "total": sum(g["count"] for g in groups)}
+    groups, total = _grouped(NEEDS_YOU_GROUPS, rows)
+    ai_groups, ai_total = _grouped(AI_REVIEW_GROUPS, rows)
+    return {"groups": groups, "total": total,
+            "ai_groups": ai_groups, "ai_total": ai_total}
 
 
 def _activity(principal: Principal) -> dict:
@@ -1180,9 +1217,12 @@ def project_edit(request: Request, key: str, name: str = Form(""),
                  default_min_tier: str = Form(""),
                  default_max_attempts: str = Form(""),
                  record_only_types: str | None = Form(None),
+                 ai_review: str | None = Form(None),
                  next: str = Form("")):
     def fn(store, principal):
         changes = {"description": description}
+        if ai_review is not None:
+            changes["ai_review"] = _parse_ai_review(ai_review)
         if record_only_types is not None:
             changes["record_only_types"] = [
                 t for t in re.split(r"[\s,]+", record_only_types.strip()) if t]
@@ -1198,6 +1238,22 @@ def project_edit(request: Request, key: str, name: str = Form(""),
         return project_service.patch_project(store, principal, key,
                                              body.model_dump(exclude_unset=True))
     return _act(request, _next(next), "/ui/projects/" + key, fn)
+
+
+def _parse_ai_review(text: str) -> dict:
+    """``canon=autoapprove:75, other=reviewer:60`` -> the D29 mapping."""
+    rules = {}
+    for part in re.split(r"[\s,]+", text.strip()):
+        if not part:
+            continue
+        m = re.fullmatch(r"([^=]+)=([^:]+):([0-9.]+)", part)
+        if m is None:
+            raise ApiError("validation_failed",
+                           "Write AI review rules as type=reviewer:threshold.",
+                           {"fields": ["ai_review"]})
+        rules[m.group(1)] = {"reviewer": m.group(2),
+                             "human_at_or_below": float(m.group(3))}
+    return rules
 
 
 @router.post("/projects/{key}/permissions")

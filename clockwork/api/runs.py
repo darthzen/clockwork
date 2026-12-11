@@ -7,7 +7,8 @@ from clockwork.api.deps import get_principal
 from clockwork.auth import Principal
 from clockwork.schemas import (CheckResultBody, ClaimNextBody, CompleteBody,
                                EmptyBody, FailBody, HeartbeatBody,
-                               ReleaseBody, RunUsageBody, VerdictBody)
+                               ReleaseBody, RunUsageBody, VerdictBody,
+                               HandoffBody)
 from clockwork.services import runs as service
 from clockwork.services import signals as signal_service
 
@@ -107,6 +108,12 @@ def verdict(run_id: str, body: VerdictBody,
             principal: Principal = Depends(get_principal)) -> dict:
     return signal_service.record_verdict(runtime.get_store(), principal, run_id,
                                   body.passed, body.score, body.notes)
+
+
+@router.post("/runs/{run_id}/handoff")
+def handoff(run_id: str, body: HandoffBody,
+            principal: Principal = Depends(get_principal)) -> dict:
+    return signal_service.hand_off(runtime.get_store(), principal, run_id, body.reason)
 
 
 @router.post("/runs/{run_id}/verify")

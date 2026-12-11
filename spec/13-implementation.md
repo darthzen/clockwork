@@ -65,6 +65,7 @@ clockwork/
             0001_init.sql
             0002_run_confidence.sql
             0003_record_only_types.sql
+            0004_ai_review.sql
     services/
         __init__.py
         projects.py      projects, permissions
@@ -125,7 +126,7 @@ STATUS = {
     "key_taken": 409, "email_taken": 409, "name_taken": 409, "ticket_not_open": 409,
     "project_not_active": 409, "agent_inactive": 409, "dependencies_unmet": 409,
     "dependency_cycle": 409, "run_not_running": 409, "not_in_review": 409,
-    "check_not_defined": 409, "check_exists": 409, "verdict_exists": 409,
+    "check_not_defined": 409, "check_exists": 409, "verdict_exists": 409, "handoff_exists": 409,
     "invalid_transition": 409, "last_owner": 409,
     "validation_failed": 422,
     "internal": 500,

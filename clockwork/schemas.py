@@ -78,6 +78,13 @@ class ProjectCreateBody(_Base):
     default_max_attempts: int = Field(default=5, ge=1, le=20)
 
 
+class AiReviewRule(_Base):
+    """D29: the verifier agent that reviews a ticket type, and the grade (the
+    run's confidence) at or below which the run goes to a person."""
+    reviewer: str = Field(min_length=1, max_length=100, pattern="^[a-z0-9][a-z0-9_-]*$")
+    human_at_or_below: float = Field(ge=0, le=100)
+
+
 class ProjectPatchBody(_Base):
     name: Annotated[str | None, BeforeValidator(_no_null)] = Field(
         default=None, min_length=1, max_length=100)
@@ -92,6 +99,15 @@ class ProjectPatchBody(_Base):
     record_only_types: Annotated[
         list[Annotated[str, Field(pattern="^[a-z][a-z0-9_-]{0,31}$")]] | None,
         BeforeValidator(_no_null), Field(max_length=20)] = None
+    # D29: ticket type -> {reviewer: verifier agent name, human_at_or_below: 0-100}
+    ai_review: Annotated[
+        dict[Annotated[str, Field(pattern="^[a-z][a-z0-9_-]{0,31}$")], AiReviewRule] | None,
+        BeforeValidator(_no_null), Field(max_length=20)] = None
+
+
+class HandoffBody(_Base):
+    """D29: an AI reviewer hands a run to a person, saying why."""
+    reason: str = Field(min_length=1, max_length=2000)
 
 
 class PermissionBody(_Base):

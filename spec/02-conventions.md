@@ -114,6 +114,7 @@ person. `details` is `null` or an object described in the table.
 | `check_not_defined` | 409 | a check result for a run that has no machine check command | null |
 | `check_exists` | 409 | the run already has a check result | null |
 | `verdict_exists` | 409 | the run already has a verdict | null |
+| `handoff_exists` | 409 | the run was already handed off (D29) | null |
 | `invalid_transition` | 409 | a ticket action from a status that does not allow it (4.2) | `{"status": "done"}` |
 | `last_owner` | 409 | the change would leave no active user with the global role `owner` | null |
 | `validation_failed` | 422 | a field is missing, has the wrong type, or breaks a rule | `{"fields": [{"field": "title", "message": "required"}]}` |
@@ -162,7 +163,7 @@ constraints (section 3).
 | endpoint kind | `cloud`, `local` |
 | provider api | `none`, `openrouter` |
 | token kind | `session`, `api` |
-| event kind | `created`, `updated`, `commented`, `claimed`, `released`, `blocked`, `unblocked`, `run_completed`, `run_failed`, `run_abandoned`, `check_recorded`, `verdict_recorded`, `escalated`, `reopened`, `cancelled`, `cost_verified` |
+| event kind | `created`, `updated`, `commented`, `claimed`, `released`, `blocked`, `unblocked`, `run_completed`, `run_failed`, `run_abandoned`, `check_recorded`, `verdict_recorded`, `escalated`, `reopened`, `cancelled`, `cost_verified`, `handed_off` |
 | mismatch reason | `model`, `cost` |
 
 Ticket `type` is not an enumeration. It is a free label matching
